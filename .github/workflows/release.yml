@@ -43,22 +43,24 @@ jobs:
       - name: Build Rust Project (MUSL)
         run: cargo build --release --target x86_64-unknown-linux-musl
 
-      - name: Prepare Binary for AppImage
-        run: |
-          mkdir -p target/release
-          cp target/x86_64-unknown-linux-musl/release/headset-tui target/release/
-
       - name: Build AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
-        run: cargo appimage
+        # cargo-appimage 2.4.0 ignores appimagetool's exit status, so verify
+        # the output exists here instead of failing later in the rename step.
+        run: |
+          cargo appimage --target=x86_64-unknown-linux-musl
+          if [ -z "$(find target/appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)" ]; then
+            echo "::error::appimagetool produced no AppImage (see log above)"
+            exit 1
+          fi
 
       - name: Rename AppImage with Tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          cd target/appimage
-          mv headset-tui.AppImage "headset-tui-${RELEASE_TAG}.AppImage"
+          appimage="$(find target/appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          mv "$appimage" "target/appimage/headset-tui-${RELEASE_TAG}.AppImage"
 
       - name: Create Release and Upload AppImage
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
