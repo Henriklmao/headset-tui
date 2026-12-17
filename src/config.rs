@@ -2,6 +2,7 @@
 
 use crate::cli::Mode;
 use crate::headset::SIDETONE_MAX;
+use crate::keybinding::{KeyBinding, SpecialKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -10,30 +11,31 @@ use std::path::{Path, PathBuf};
 
 /// Keybindings.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
 pub struct KeyConfig {
-    pub dec1: char,
-    pub dec10: char,
-    pub inc1: char,
-    pub inc10: char,
-    pub full: char,
-    pub none: char,
-    pub quit: char,
-    pub config: char,
-    pub verbose: char,
+    pub dec1: KeyBinding,
+    pub dec10: KeyBinding,
+    pub inc1: KeyBinding,
+    pub inc10: KeyBinding,
+    pub full: KeyBinding,
+    pub none: KeyBinding,
+    pub quit: KeyBinding,
+    pub config: KeyBinding,
+    pub verbose: KeyBinding,
 }
 
 impl Default for KeyConfig {
     fn default() -> Self {
         Self {
-            dec1: 'a',
-            dec10: 's',
-            inc1: 'd',
-            inc10: 'w',
-            full: 'f',
-            none: 'e',
-            quit: 'q',
-            config: 'c',
-            verbose: 'v',
+            dec1: KeyBinding::Char('a'),
+            dec10: KeyBinding::Char('s'),
+            inc1: KeyBinding::Char('d'),
+            inc10: KeyBinding::Char('w'),
+            full: KeyBinding::Char('f'),
+            none: KeyBinding::Char('e'),
+            quit: KeyBinding::Char('q'),
+            config: KeyBinding::Char('c'),
+            verbose: KeyBinding::Char('v'),
         }
     }
 }
@@ -96,8 +98,8 @@ impl KeyField {
         }
     }
 
-    /// The character currently bound to this field.
-    pub fn get(self, keys: &KeyConfig) -> char {
+    /// The binding currently assigned to this field.
+    pub fn get(self, keys: &KeyConfig) -> KeyBinding {
         match self {
             KeyField::Dec1 => keys.dec1,
             KeyField::Dec10 => keys.dec10,
@@ -112,7 +114,7 @@ impl KeyField {
     }
 
     /// Bind `value` to this field.
-    pub fn set(self, keys: &mut KeyConfig, value: char) {
+    pub fn set(self, keys: &mut KeyConfig, value: KeyBinding) {
         match self {
             KeyField::Dec1 => keys.dec1 = value,
             KeyField::Dec10 => keys.dec10 = value,
@@ -127,23 +129,33 @@ impl KeyField {
     }
 }
 
-/// Characters reserved for the built-in sidetone shortcuts.
-pub const RESERVED_BINDINGS: [char; 4] = ['h', 'j', 'k', 'l'];
-
-/// Normalize a binding so uppercase and lowercase input compare equal.
-pub fn normalise_binding(character: char) -> char {
-    character.to_lowercase().next().unwrap_or(character)
+/// Whether a binding is reserved for a built-in fixed shortcut.
+pub fn is_reserved_binding(binding: KeyBinding) -> bool {
+    match binding.normalised() {
+        KeyBinding::Char(character) => {
+            matches!(character, 'h' | 'j' | 'k' | 'l' | '+' | '-' | '1'..='5')
+        }
+        KeyBinding::Special(key) => matches!(
+            key,
+            SpecialKey::Left
+                | SpecialKey::Right
+                | SpecialKey::Up
+                | SpecialKey::Down
+                | SpecialKey::Esc
+        ),
+        KeyBinding::Ctrl(_) => false,
+    }
 }
 
 /// Why a key cannot be assigned to a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyConflict {
-    /// The key is one of the fixed sidetone shortcuts.
-    Reserved { field: KeyField, key: char },
-    /// Another action already uses the key.
+    /// The binding is reserved for a fixed shortcut.
+    Reserved { field: KeyField, key: KeyBinding },
+    /// Another action already uses the binding.
     Duplicate {
         field: KeyField,
-        key: char,
+        key: KeyBinding,
         other: KeyField,
     },
 }
@@ -154,7 +166,7 @@ impl fmt::Display for KeyConflict {
             KeyConflict::Reserved { field, key } => {
                 write!(
                     f,
-                    "{}: '{key}' is reserved for sidetone control",
+                    "{}: '{key}' is reserved for a fixed shortcut",
                     field.name()
                 )
             }
@@ -174,15 +186,15 @@ impl std::error::Error for KeyConflict {}
 
 impl KeyConfig {
     /// Check whether `key` can be assigned to `field`.
-    pub fn binding_available(&self, field: KeyField, key: char) -> Result<(), KeyConflict> {
-        let key = normalise_binding(key);
+    pub fn binding_available(&self, field: KeyField, key: KeyBinding) -> Result<(), KeyConflict> {
+        let key = key.normalised();
 
-        if RESERVED_BINDINGS.contains(&key) {
+        if is_reserved_binding(key) {
             return Err(KeyConflict::Reserved { field, key });
         }
 
         for other in KeyField::ALL {
-            if other != field && normalise_binding(other.get(self)) == key {
+            if other != field && other.get(self).normalised() == key {
                 return Err(KeyConflict::Duplicate { field, key, other });
             }
         }
@@ -192,12 +204,12 @@ impl KeyConfig {
 
     /// The first conflicting binding in the configuration, if any.
     pub fn conflict(&self) -> Option<KeyConflict> {
-        let mut seen: Vec<(char, KeyField)> = Vec::new();
+        let mut seen: Vec<(KeyBinding, KeyField)> = Vec::new();
 
         for field in KeyField::ALL {
-            let key = normalise_binding(field.get(self));
+            let key = field.get(self).normalised();
 
-            if RESERVED_BINDINGS.contains(&key) {
+            if is_reserved_binding(key) {
                 return Some(KeyConflict::Reserved { field, key });
             }
 
@@ -218,9 +230,9 @@ impl KeyConfig {
 
 /// Persisted configuration.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct Config {
     pub keys: KeyConfig,
-    #[serde(default)]
     pub default_sidetone: u8,
 }
 
@@ -374,8 +386,10 @@ pub fn interactive_config_at(
             };
 
             let trimmed = line.trim();
-            if let Some(character) = trimmed.chars().next() {
-                field.set(&mut config.keys, normalise_binding(character));
+            if let Some(character) = trimmed.chars().next()
+                && !character.is_control()
+            {
+                field.set(&mut config.keys, KeyBinding::from_char(character));
             }
         }
 
@@ -432,6 +446,7 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::cli::Mode;
+    use crate::keybinding::normalise_char;
     use std::fs;
     use std::io::Cursor;
     use tempfile::tempdir;
@@ -454,17 +469,21 @@ verbose = \"s\"
 quit = \"r\"
 ";
 
+    fn ch(character: char) -> KeyBinding {
+        KeyBinding::Char(character)
+    }
+
     fn custom_keys() -> KeyConfig {
         KeyConfig {
-            dec1: 'z',
-            dec10: 'y',
-            inc1: 'x',
-            inc10: 'w',
-            full: 'v',
-            none: 'u',
-            config: 't',
-            verbose: 's',
-            quit: 'r',
+            dec1: ch('z'),
+            dec10: ch('y'),
+            inc1: ch('x'),
+            inc10: ch('w'),
+            full: ch('v'),
+            none: ch('u'),
+            config: ch('t'),
+            verbose: ch('s'),
+            quit: ch('r'),
         }
     }
 
@@ -614,15 +633,15 @@ quit = \"r\"
     fn key_config_default_has_expected_bindings() {
         let keys = KeyConfig::default();
 
-        assert_eq!(keys.dec1, 'a');
-        assert_eq!(keys.dec10, 's');
-        assert_eq!(keys.inc1, 'd');
-        assert_eq!(keys.inc10, 'w');
-        assert_eq!(keys.full, 'f');
-        assert_eq!(keys.none, 'e');
-        assert_eq!(keys.quit, 'q');
-        assert_eq!(keys.config, 'c');
-        assert_eq!(keys.verbose, 'v');
+        assert_eq!(keys.dec1, ch('a'));
+        assert_eq!(keys.dec10, ch('s'));
+        assert_eq!(keys.inc1, ch('d'));
+        assert_eq!(keys.inc10, ch('w'));
+        assert_eq!(keys.full, ch('f'));
+        assert_eq!(keys.none, ch('e'));
+        assert_eq!(keys.quit, ch('q'));
+        assert_eq!(keys.config, ch('c'));
+        assert_eq!(keys.verbose, ch('v'));
     }
 
     #[test]
@@ -640,9 +659,25 @@ quit = \"r\"
         let mut keys = KeyConfig::default();
 
         for (index, field) in KeyField::ALL.iter().enumerate() {
-            let value = char::from(b'a' + index as u8);
+            let value = ch(char::from(b'a' + index as u8));
             field.set(&mut keys, value);
             assert_eq!(field.get(&keys), value, "{field:?}");
+        }
+    }
+
+    #[test]
+    fn key_fields_have_unique_names_and_non_empty_labels() {
+        let mut names: Vec<&str> = KeyField::ALL.iter().map(|field| field.name()).collect();
+        names.sort_unstable();
+        let unique = {
+            let mut sorted = names.clone();
+            sorted.dedup();
+            sorted
+        };
+
+        assert_eq!(names, unique);
+        for field in KeyField::ALL {
+            assert!(!field.label().is_empty(), "{field:?}");
         }
     }
 
@@ -667,10 +702,10 @@ quit = \"r\"
     // ------------------------------------------------------- key conflicts
 
     #[test]
-    fn normalise_binding_lowercases() {
-        assert_eq!(normalise_binding('A'), 'a');
-        assert_eq!(normalise_binding('z'), 'z');
-        assert_eq!(normalise_binding('Ä'), 'ä');
+    fn normalise_char_lowercases() {
+        assert_eq!(normalise_char('A'), 'a');
+        assert_eq!(normalise_char('z'), 'z');
+        assert_eq!(normalise_char('Ä'), 'ä');
     }
 
     #[test]
@@ -681,7 +716,7 @@ quit = \"r\"
     #[test]
     fn duplicate_bindings_are_detected() {
         let keys = KeyConfig {
-            dec10: 'a',
+            dec10: ch('a'),
             ..KeyConfig::default()
         };
 
@@ -689,7 +724,7 @@ quit = \"r\"
             keys.conflict(),
             Some(KeyConflict::Duplicate {
                 field: KeyField::Dec10,
-                key: 'a',
+                key: ch('a'),
                 other: KeyField::Dec1,
             })
         );
@@ -698,8 +733,8 @@ quit = \"r\"
     #[test]
     fn uppercase_duplicates_are_detected() {
         let keys = KeyConfig {
-            dec1: 'A',
-            dec10: 'a',
+            dec1: KeyBinding::Char('A'),
+            dec10: ch('a'),
             ..KeyConfig::default()
         };
 
@@ -707,15 +742,30 @@ quit = \"r\"
             keys.conflict(),
             Some(KeyConflict::Duplicate {
                 field: KeyField::Dec10,
-                key: 'a',
+                key: ch('a'),
                 other: KeyField::Dec1,
             })
         );
     }
 
+    fn reserved_bindings() -> Vec<KeyBinding> {
+        let mut bindings: Vec<KeyBinding> = ['h', 'j', 'k', 'l', '+', '-', '1', '2', '3', '4', '5']
+            .into_iter()
+            .map(KeyBinding::Char)
+            .collect();
+        bindings.extend([
+            KeyBinding::Special(SpecialKey::Left),
+            KeyBinding::Special(SpecialKey::Right),
+            KeyBinding::Special(SpecialKey::Up),
+            KeyBinding::Special(SpecialKey::Down),
+            KeyBinding::Special(SpecialKey::Esc),
+        ]);
+        bindings
+    }
+
     #[test]
     fn reserved_bindings_are_detected() {
-        for key in RESERVED_BINDINGS {
+        for key in reserved_bindings() {
             let keys = KeyConfig {
                 quit: key,
                 ..KeyConfig::default()
@@ -725,9 +775,9 @@ quit = \"r\"
                 keys.conflict(),
                 Some(KeyConflict::Reserved {
                     field: KeyField::Quit,
-                    key,
+                    key: key.normalised(),
                 }),
-                "reserved key {key:?}"
+                "reserved key {key}"
             );
         }
     }
@@ -735,7 +785,7 @@ quit = \"r\"
     #[test]
     fn binding_available_accepts_an_unused_key() {
         assert_eq!(
-            KeyConfig::default().binding_available(KeyField::Dec1, 'z'),
+            KeyConfig::default().binding_available(KeyField::Dec1, ch('z')),
             Ok(())
         );
     }
@@ -743,10 +793,10 @@ quit = \"r\"
     #[test]
     fn binding_available_rejects_another_fields_key() {
         assert_eq!(
-            KeyConfig::default().binding_available(KeyField::Quit, 'a'),
+            KeyConfig::default().binding_available(KeyField::Quit, ch('a')),
             Err(KeyConflict::Duplicate {
                 field: KeyField::Quit,
-                key: 'a',
+                key: ch('a'),
                 other: KeyField::Dec1,
             })
         );
@@ -754,14 +804,14 @@ quit = \"r\"
 
     #[test]
     fn binding_available_rejects_reserved_keys() {
-        for key in RESERVED_BINDINGS {
+        for key in reserved_bindings() {
             assert_eq!(
                 KeyConfig::default().binding_available(KeyField::Dec1, key),
                 Err(KeyConflict::Reserved {
                     field: KeyField::Dec1,
-                    key,
+                    key: key.normalised(),
                 }),
-                "reserved key {key:?}"
+                "reserved key {key}"
             );
         }
     }
@@ -770,8 +820,11 @@ quit = \"r\"
     fn binding_available_allows_the_fields_own_key() {
         let keys = KeyConfig::default();
 
-        assert_eq!(keys.binding_available(KeyField::Dec1, 'a'), Ok(()));
-        assert_eq!(keys.binding_available(KeyField::Dec1, 'A'), Ok(()));
+        assert_eq!(keys.binding_available(KeyField::Dec1, ch('a')), Ok(()));
+        assert_eq!(
+            keys.binding_available(KeyField::Dec1, KeyBinding::Char('A')),
+            Ok(())
+        );
     }
 
     #[test]
@@ -779,15 +832,15 @@ quit = \"r\"
         assert_eq!(
             KeyConflict::Reserved {
                 field: KeyField::Quit,
-                key: 'j',
+                key: ch('j'),
             }
             .to_string(),
-            "quit: 'j' is reserved for sidetone control"
+            "quit: 'j' is reserved for a fixed shortcut"
         );
         assert_eq!(
             KeyConflict::Duplicate {
                 field: KeyField::Quit,
-                key: 'a',
+                key: ch('a'),
                 other: KeyField::Dec1,
             }
             .to_string(),
@@ -852,6 +905,61 @@ quit = \"r\"
 
         assert_eq!(config.default_sidetone, 0);
         assert_eq!(config.keys, custom_keys());
+    }
+
+    #[test]
+    fn read_fills_missing_key_fields_from_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keys]\ndec1 = \"z\"\ndec10 = \"y\"\n").unwrap();
+
+        let config = read(&path).expect("partial key section should load");
+
+        assert_eq!(config.keys.dec1, ch('z'));
+        assert_eq!(config.keys.dec10, ch('y'));
+        assert_eq!(config.keys.inc1, ch('d'));
+        assert_eq!(config.keys.quit, ch('q'));
+        assert_eq!(config.keys.verbose, ch('v'));
+    }
+
+    #[test]
+    fn read_fills_a_missing_keys_section_from_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "default_sidetone = 42\n").unwrap();
+
+        let config = read(&path).expect("config without keys should load");
+
+        assert_eq!(config.default_sidetone, 42);
+        assert_eq!(config.keys, KeyConfig::default());
+    }
+
+    #[test]
+    fn read_accepts_canonical_binding_strings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[keys]\nfull = \"space\"\nnone = \"ctrl+n\"\nverbose = \"f5\"\nquit = \"+\"\n",
+        )
+        .unwrap();
+
+        let config = read(&path).expect("canonical binding strings should load");
+
+        assert_eq!(config.keys.full, KeyBinding::Special(SpecialKey::Space));
+        assert_eq!(config.keys.none, KeyBinding::Ctrl('n'));
+        assert_eq!(config.keys.verbose, KeyBinding::Special(SpecialKey::F(5)));
+        assert_eq!(config.keys.quit, KeyBinding::Char('+'));
+        assert_eq!(config.keys.dec1, ch('a'));
+    }
+
+    #[test]
+    fn read_rejects_invalid_binding_strings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keys]\ndec1 = \"alt+n\"\n").unwrap();
+
+        assert_eq!(read(&path), None);
     }
 
     #[test]
@@ -1074,15 +1182,15 @@ quit = \"r\"
         assert_eq!(
             config.keys,
             KeyConfig {
-                dec1: 'a',
-                dec10: 'b',
-                inc1: 'd',
-                inc10: 'x',
-                full: 'f',
-                none: 'e',
-                config: 'c',
-                verbose: 'v',
-                quit: 'q',
+                dec1: ch('a'),
+                dec10: ch('b'),
+                inc1: ch('d'),
+                inc10: ch('x'),
+                full: ch('f'),
+                none: ch('e'),
+                config: ch('c'),
+                verbose: ch('v'),
+                quit: ch('q'),
             }
         );
         assert!(!output.contains("Changes discarded"));
@@ -1163,8 +1271,8 @@ quit = \"r\"
 
         assert!(output.contains("Invalid keybindings: dec10: 's' is already bound to dec1"));
         let config = read(&path).expect("dialog should write the file");
-        assert_eq!(config.keys.dec1, 'b');
-        assert_eq!(config.keys.dec10, 's');
+        assert_eq!(config.keys.dec1, ch('b'));
+        assert_eq!(config.keys.dec10, ch('s'));
     }
 
     #[test]
@@ -1181,8 +1289,8 @@ quit = \"r\"
 
         let output = run_dialog(&path, &lines);
 
-        assert!(output.contains("Invalid keybindings: dec1: 'h' is reserved for sidetone control"));
-        assert_eq!(read(&path).unwrap().keys.dec1, 'b');
+        assert!(output.contains("Invalid keybindings: dec1: 'h' is reserved for a fixed shortcut"));
+        assert_eq!(read(&path).unwrap().keys.dec1, ch('b'));
     }
 
     #[test]
@@ -1196,8 +1304,8 @@ quit = \"r\"
         run_dialog(&path, &lines);
 
         let config = read(&path).expect("dialog should write the file");
-        assert_eq!(config.keys.dec1, 's');
-        assert_eq!(config.keys.dec10, 'a');
+        assert_eq!(config.keys.dec1, ch('s'));
+        assert_eq!(config.keys.dec10, ch('a'));
     }
 
     #[test]
@@ -1284,7 +1392,7 @@ quit = \"r\"
         let path = dir.path().join("config.toml");
         let stored = Config {
             keys: KeyConfig {
-                dec1: 'z',
+                dec1: ch('z'),
                 ..KeyConfig::default()
             },
             default_sidetone: 42,

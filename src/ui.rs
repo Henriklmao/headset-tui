@@ -1,5 +1,5 @@
 use crate::app::UiState;
-use crate::config::{KeyConfig, KeyField};
+use crate::config::KeyConfig;
 use crate::config_editor::{ConfigEditor, Row};
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
@@ -155,18 +155,19 @@ pub fn draw_with_modal(
     }
 
     // Help text
+    let key_label = |binding: crate::keybinding::KeyBinding| binding.to_string().to_uppercase();
     let help_text = format!(
         "[{}] Dec-1 [{}] Dec-10 [{}] Inc-1 [{}] Inc-10 [{}] Full [{}] None [{}] Verbose [{}] Config [{}] Quit\n\
          ←/h -1   →/l +1   ↓/j -10   ↑/k +10",
-        keys.dec1.to_uppercase(),
-        keys.dec10.to_uppercase(),
-        keys.inc1.to_uppercase(),
-        keys.inc10.to_uppercase(),
-        keys.full.to_uppercase(),
-        keys.none.to_uppercase(),
-        keys.verbose.to_uppercase(),
-        keys.config.to_uppercase(),
-        keys.quit.to_uppercase(),
+        key_label(keys.dec1),
+        key_label(keys.dec10),
+        key_label(keys.inc1),
+        key_label(keys.inc10),
+        key_label(keys.full),
+        key_label(keys.none),
+        key_label(keys.verbose),
+        key_label(keys.config),
+        key_label(keys.quit),
     );
 
     let help = Paragraph::new(help_text)
@@ -182,9 +183,9 @@ pub fn draw_with_modal(
 /// Draw the configuration form centered over the main screen.
 fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     let area = f.area();
-    let rows = ConfigEditor::ROWS.len() as u16;
+    let rows = ConfigEditor::rows();
     let width = area.width.saturating_sub(4).min(78);
-    let height = (rows + 7).min(area.height.saturating_sub(2));
+    let height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -203,9 +204,40 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    let mut lines = Vec::new();
+    let message_lines = usize::from(editor.message.is_some());
+    let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
+    let total = rows.len();
+    let scrolling = total > list_height;
+    let content_height = if scrolling {
+        list_height.saturating_sub(2).max(1)
+    } else {
+        total
+    };
 
-    for (index, row) in ConfigEditor::ROWS.iter().enumerate() {
+    let mut start = 0usize;
+    if scrolling && editor.selected() >= content_height {
+        start = editor.selected() + 1 - content_height;
+    }
+    if scrolling {
+        start = start.min(total.saturating_sub(content_height));
+    }
+    if editor.selected() < start {
+        start = editor.selected();
+    }
+    let end = (start + content_height).min(total);
+    let show_up = scrolling && start > 0;
+    let show_down = scrolling && end < total;
+    let draw_indicators = scrolling && list_height >= 3;
+
+    let mut lines = Vec::new();
+    let indicator_style = Style::default().fg(Color::DarkGray);
+
+    if draw_indicators {
+        let top = if show_up { "▲ more up" } else { "" };
+        lines.push(Line::from(Span::styled(top, indicator_style)));
+    }
+
+    for (index, row) in rows.iter().enumerate().skip(start).take(end - start) {
         let selected = index == editor.selected();
         let line_style = if selected {
             Style::default()
@@ -226,11 +258,8 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
                 format!("{:<38} {value}", "Default sidetone level (0-128):")
             }
             Row::Key(field) => {
-                let label = format!("{} ({}):", field.label(), key_field_name(*field));
-                format!(
-                    "{label:<38} [{}]",
-                    field.get(&editor.config.keys).to_uppercase()
-                )
+                let label = format!("{} ({}):", field.label(), field.name());
+                format!("{label:<38} [{}]", field.get(&editor.config.keys))
             }
             Row::Save => "Save changes".to_string(),
             Row::Cancel => "Cancel".to_string(),
@@ -240,6 +269,11 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
         // one continuous bar.
         let padded = format!("{text:<width$}", width = inner.width as usize);
         lines.push(Line::from(Span::styled(padded, line_style)));
+    }
+
+    if draw_indicators {
+        let bottom = if show_down { "▼ more down" } else { "" };
+        lines.push(Line::from(Span::styled(bottom, indicator_style)));
     }
 
     if let Some(message) = &editor.message {
@@ -265,25 +299,12 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn key_field_name(field: KeyField) -> &'static str {
-    match field {
-        KeyField::Dec1 => "dec1",
-        KeyField::Dec10 => "dec10",
-        KeyField::Inc1 => "inc1",
-        KeyField::Inc10 => "inc10",
-        KeyField::Full => "full",
-        KeyField::None => "none",
-        KeyField::Config => "config",
-        KeyField::Verbose => "verbose",
-        KeyField::Quit => "quit",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::Mode;
     use crate::config::Config;
+    use crate::keybinding::KeyBinding;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -378,17 +399,21 @@ mod tests {
         cell_at(buffer, needle).fg
     }
 
+    fn ch(character: char) -> KeyBinding {
+        KeyBinding::Char(character)
+    }
+
     fn custom_keys() -> KeyConfig {
         KeyConfig {
-            dec1: 'j',
-            dec10: 'k',
-            inc1: 'l',
-            inc10: 'i',
-            full: 'o',
-            none: 'u',
-            quit: 'x',
-            config: 'y',
-            verbose: 'h',
+            dec1: ch('j'),
+            dec10: ch('k'),
+            inc1: ch('l'),
+            inc10: ch('i'),
+            full: ch('o'),
+            none: ch('u'),
+            quit: ch('x'),
+            config: ch('y'),
+            verbose: ch('h'),
         }
     }
 
@@ -596,7 +621,7 @@ mod tests {
         state.verbose_mode = true;
         state.sidetone_reported = false;
         let keys = KeyConfig {
-            dec1: 'j',
+            dec1: ch('j'),
             ..KeyConfig::default()
         };
 
@@ -665,13 +690,13 @@ mod tests {
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
 
         assert!(rendered.contains("[0]"));
-        assert!(rendered.contains("[A]"));
+        assert!(rendered.contains("[a]"));
     }
 
     #[test]
     fn config_modal_marks_unsaved_changes() {
         let mut editor = editor();
-        editor.config.keys.dec1 = 'z';
+        editor.config.keys.dec1 = ch('z');
 
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
 
@@ -694,7 +719,20 @@ mod tests {
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
 
         assert!(rendered.contains("Configuration"));
-        assert!(rendered.contains("Save changes"));
+        assert!(rendered.contains("Default sidetone level"));
+        assert!(rendered.contains("more down"));
+        assert!(rendered.contains("F2 save"));
+    }
+
+    #[test]
+    fn config_modal_scrolls_to_the_selected_row_in_a_small_terminal() {
+        let mut editor = editor();
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
+
+        assert!(rendered.contains("Cancel"));
+        assert!(rendered.contains("more up"));
+        assert!(!rendered.contains("Default sidetone level"));
     }
 
     #[test]

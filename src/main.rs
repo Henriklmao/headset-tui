@@ -4,6 +4,7 @@ mod config;
 mod config_editor;
 mod headset;
 mod input;
+mod keybinding;
 mod ui;
 mod waybar;
 

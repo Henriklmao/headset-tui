@@ -208,6 +208,7 @@ headset:
 | `src/waybar.rs` | Waybar JSON output |
 | `src/app.rs` | UI state, key actions, sidetone toggle persistence |
 | `src/config.rs` | config/state paths, reading/writing TOML, config dialog |
+| `src/keybinding.rs` | canonical key binding strings (`a`, `space`, `ctrl+n`, `f5`) |
 | `src/input.rs` | key events to actions |
 | `src/ui.rs` | ratatui rendering |
 | `src/main.rs` | wiring and the terminal event loop |
