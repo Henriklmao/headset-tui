@@ -78,6 +78,14 @@ fn battery_tooltip(status: &HeadsetStatus) -> String {
         lines.push(format!("Full in: {}", format_minutes(minutes)));
     }
 
+    if let Some(muted) = status.mic_muted {
+        lines.push(if muted {
+            "Mic: muted".to_string()
+        } else {
+            "Mic: unmuted".to_string()
+        });
+    }
+
     lines.join("\n")
 }
 
@@ -254,6 +262,40 @@ mod tests {
         let output = status_output(&status);
 
         assert_eq!(output.tooltip.as_deref(), Some("󱊣 90%"));
+    }
+
+    #[test]
+    fn tooltip_appends_mic_muted_when_reported() {
+        let mut status = status(BatteryState::Good, 90);
+        status.mic_muted = Some(true);
+
+        let output = status_output(&status);
+
+        assert_eq!(
+            output.tooltip.as_deref(),
+            Some("󱊣 90%\nTest Device\nMic: muted")
+        );
+    }
+
+    #[test]
+    fn tooltip_appends_mic_unmuted_when_reported() {
+        let mut status = status(BatteryState::Good, 90);
+        status.mic_muted = Some(false);
+
+        let output = status_output(&status);
+
+        assert_eq!(
+            output.tooltip.as_deref(),
+            Some("󱊣 90%\nTest Device\nMic: unmuted")
+        );
+    }
+
+    #[test]
+    fn tooltip_omits_mic_line_without_mic_status() {
+        let output = status_output(&status(BatteryState::Good, 90));
+
+        assert_eq!(output.tooltip.as_deref(), Some("󱊣 90%\nTest Device"));
+        assert!(!output.tooltip.unwrap().contains("Mic:"));
     }
 
     #[test]
