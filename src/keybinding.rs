@@ -111,7 +111,7 @@ pub fn normalise_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
 }
 
-fn is_forbidden_binding_char(character: char) -> bool {
+pub(crate) fn is_forbidden_binding_char(character: char) -> bool {
     character.is_control()
         || character.is_whitespace()
         || matches!(
