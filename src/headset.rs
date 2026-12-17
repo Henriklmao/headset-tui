@@ -139,6 +139,36 @@ impl BatteryState {
     }
 }
 
+/// Active noise cancelling mode passed to `headsetcontrol --anc`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AncMode {
+    Off,
+    NoiseCancelling,
+    Ambient,
+}
+
+#[allow(dead_code)]
+impl AncMode {
+    /// Numeric argument accepted by `headsetcontrol --anc`.
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            AncMode::Off => "0",
+            AncMode::NoiseCancelling => "1",
+            AncMode::Ambient => "2",
+        }
+    }
+
+    /// Short human readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            AncMode::Off => "Off",
+            AncMode::NoiseCancelling => "Noise cancelling",
+            AncMode::Ambient => "Ambient",
+        }
+    }
+}
+
 /// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
@@ -188,6 +218,14 @@ impl HeadsetStatus {
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_lights(&self, on: bool) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -247,6 +285,49 @@ impl HeadsetControl {
 
         command
     }
+
+    /// A device write command with quiet stdout/stderr; `args` are appended
+    /// after the test/device selection flags.
+    fn write_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[allow(dead_code)]
+    fn lights_command(&self, on: bool) -> Command {
+        self.write_command(&["-l", if on { "1" } else { "0" }])
+    }
+
+    #[allow(dead_code)]
+    fn volume_command(&self, level: u8) -> Command {
+        self.write_command(&["--volume", &level.to_string()])
+    }
+
+    #[allow(dead_code)]
+    fn anc_command(&self, mode: AncMode) -> Command {
+        self.write_command(&["--anc", mode.as_arg()])
+    }
+
+    #[allow(dead_code)]
+    fn equalizer_preset_command(&self, preset: u8) -> Command {
+        self.write_command(&["-p", &preset.to_string()])
+    }
+
+    fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
+        let status = command
+            .status()
+            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(HeadsetError::CommandFailed(status.code().unwrap_or(-1)))
+        }
+    }
 }
 
 /// Choose the device for a command, probing status in test mode if needed.
@@ -294,20 +375,23 @@ impl Headset for HeadsetControl {
     }
 
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
-        let status = self
-            .command()
-            .arg("-s")
-            .arg(level.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+        Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
+    }
 
-        if status.success() {
-            Ok(())
-        } else {
-            Err(HeadsetError::CommandFailed(status.code().unwrap_or(-1)))
-        }
+    fn set_lights(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.lights_command(on))
+    }
+
+    fn set_volume(&self, level: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.volume_command(level))
+    }
+
+    fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.anc_command(mode))
+    }
+
+    fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.equalizer_preset_command(preset))
     }
 }
 
@@ -596,10 +680,15 @@ pub mod mock {
     use super::*;
     use std::cell::RefCell;
 
-    /// Records every sidetone write and returns a canned status.
+    /// Records every device write and returns a canned status.
     pub struct MockHeadset {
         status: RefCell<Result<HeadsetStatus, HeadsetError>>,
         pub sidetone_calls: RefCell<Vec<u8>>,
+        pub lights_calls: RefCell<Vec<bool>>,
+        pub volume_calls: RefCell<Vec<u8>>,
+        pub anc_calls: RefCell<Vec<AncMode>>,
+        pub equalizer_preset_calls: RefCell<Vec<u8>>,
+        /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
 
@@ -608,6 +697,10 @@ pub mod mock {
             Self {
                 status: RefCell::new(status),
                 sidetone_calls: RefCell::new(Vec::new()),
+                lights_calls: RefCell::new(Vec::new()),
+                volume_calls: RefCell::new(Vec::new()),
+                anc_calls: RefCell::new(Vec::new()),
+                equalizer_preset_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -669,6 +762,46 @@ pub mod mock {
 
         fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
             self.sidetone_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_lights(&self, on: bool) -> Result<(), HeadsetError> {
+            self.lights_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_volume(&self, level: u8) -> Result<(), HeadsetError> {
+            self.volume_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError> {
+            self.anc_calls.borrow_mut().push(mode);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
+            self.equalizer_preset_calls.borrow_mut().push(preset);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -1804,6 +1937,71 @@ mod tests {
         assert!(args_of(&new.command()).is_empty());
     }
 
+    #[test]
+    fn write_commands_use_the_expected_flags() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(args_of(&headset.lights_command(true)), vec!["-l", "1"]);
+        assert_eq!(args_of(&headset.lights_command(false)), vec!["-l", "0"]);
+        assert_eq!(args_of(&headset.volume_command(77)), vec!["--volume", "77"]);
+        assert_eq!(args_of(&headset.volume_command(0)), vec!["--volume", "0"]);
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Off)),
+            vec!["--anc", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::NoiseCancelling)),
+            vec!["--anc", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Ambient)),
+            vec!["--anc", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(3)),
+            vec!["-p", "3"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(0)),
+            vec!["-p", "0"]
+        );
+    }
+
+    #[test]
+    fn write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.lights_command(true)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-l", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.volume_command(96)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--volume", "96"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Ambient)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--anc", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(2)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-p", "2"]
+        );
+    }
+
+    #[test]
+    fn anc_mode_args_and_labels_are_stable() {
+        for (mode, arg, label) in [
+            (AncMode::Off, "0", "Off"),
+            (AncMode::NoiseCancelling, "1", "Noise cancelling"),
+            (AncMode::Ambient, "2", "Ambient"),
+        ] {
+            assert_eq!(mode.as_arg(), arg, "{mode:?}");
+            assert_eq!(mode.label(), label, "{mode:?}");
+        }
+    }
+
     // --- device resolution -------------------------------------------------
 
     #[test]
@@ -1971,6 +2169,47 @@ mod tests {
             Err(HeadsetError::CommandFailed(1))
         );
         assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+    }
+
+    #[test]
+    fn mock_records_extended_device_writes() {
+        let headset = mock::MockHeadset::available();
+
+        headset.set_lights(true).unwrap();
+        headset.set_lights(false).unwrap();
+        headset.set_volume(77).unwrap();
+        headset.set_anc(AncMode::Ambient).unwrap();
+        headset.set_equalizer_preset(2).unwrap();
+
+        assert_eq!(*headset.lights_calls.borrow(), vec![true, false]);
+        assert_eq!(*headset.volume_calls.borrow(), vec![77]);
+        assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::Ambient]);
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![2]);
+    }
+
+    #[test]
+    fn mock_can_fail_extended_device_writes() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+
+        assert_eq!(
+            headset.set_lights(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(headset.set_volume(64), Err(HeadsetError::CommandFailed(1)));
+        assert_eq!(
+            headset.set_anc(AncMode::NoiseCancelling),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_equalizer_preset(1),
+            Err(HeadsetError::CommandFailed(1))
+        );
+
+        assert_eq!(*headset.lights_calls.borrow(), vec![true]);
+        assert_eq!(*headset.volume_calls.borrow(), vec![64]);
+        assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::NoiseCancelling]);
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1]);
     }
 
     #[test]
