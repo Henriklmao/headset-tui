@@ -5,6 +5,83 @@ use crate::headset::{BatteryState, Headset, HeadsetError, HeadsetStatus, SIDETON
 use crate::input::Action;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Quiet period after the last sidetone change before it is written.
+pub const WRITE_DEBOUNCE: Duration = Duration::from_millis(60);
+
+/// Maximum time a pending sidetone write may wait while keys keep arriving.
+pub const WRITE_MAX_LATENCY: Duration = Duration::from_millis(200);
+
+/// Pending sidetone write queue with debounce support.
+///
+/// Key presses update [`UiState::sidetone`] immediately through
+/// [`apply_action`], while the device write waits until [`flush`] is called.
+/// Only the final desired level is sent, and a change that returns to the
+/// last written level is skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidetoneWriter {
+    pending: Option<u8>,
+    baseline: u8,
+}
+
+impl SidetoneWriter {
+    pub fn new(initial: u8) -> Self {
+        Self {
+            pending: None,
+            baseline: initial.min(SIDETONE_MAX),
+        }
+    }
+
+    /// The level waiting to be written, if any.
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<u8> {
+        self.pending
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Remember a new desired level, replacing an earlier pending one.
+    pub fn request(&mut self, level: u8) {
+        self.pending = Some(level.min(SIDETONE_MAX));
+    }
+
+    /// Update the level the device is believed to have after a status read.
+    pub fn sync_baseline(&mut self, level: u8) {
+        self.baseline = level.min(SIDETONE_MAX);
+    }
+
+    /// Send the pending level to the device if it actually changed.
+    ///
+    /// Returns whether a write was attempted. Success clears `last_error`;
+    /// failure records it.
+    pub fn flush(&mut self, state: &mut UiState, headset: &dyn Headset) -> bool {
+        let Some(level) = self.pending.take() else {
+            return false;
+        };
+
+        if !state.has_sidetone || level == self.baseline {
+            return false;
+        }
+
+        self.baseline = level;
+
+        match headset.set_sidetone(level) {
+            Ok(()) => state.last_error = None,
+            Err(err) => state.last_error = Some(err.to_string()),
+        }
+
+        true
+    }
+}
+
+/// Whether a pending write should be flushed now.
+pub fn write_due(first_pending: Instant, last_change: Instant, now: Instant) -> bool {
+    now.duration_since(last_change) >= WRITE_DEBOUNCE
+        || now.duration_since(first_pending) >= WRITE_MAX_LATENCY
+}
 
 /// State rendered by the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,18 +152,18 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
 
 /// Apply one key action and report what the event loop should do next.
 ///
-/// The sidetone shown in the UI always follows the key press, even when the
-/// headset rejects the write: the gauge is a level selector, not a read-back of
-/// the device (HeadsetControl cannot read sidetone on all devices). A rejected
-/// write is stored in [`UiState::last_error`] so the TUI can show it.
-pub fn apply_action(action: Action, state: &mut UiState, headset: &dyn Headset) -> Outcome {
+/// The sidetone shown in the UI always follows the key press: the gauge is a
+/// level selector, not a read-back of the device (HeadsetControl cannot read
+/// sidetone on all devices). The device write is queued in `writer` so rapid
+/// key repeats collapse into one write; the event loop flushes it later.
+pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWriter) -> Outcome {
     match action {
-        Action::DecBy1 => shift(state, headset, -1),
-        Action::DecBy10 => shift(state, headset, -10),
-        Action::IncBy1 => shift(state, headset, 1),
-        Action::IncBy10 => shift(state, headset, 10),
-        Action::SetFull => set_sidetone_level(state, headset, SIDETONE_MAX),
-        Action::SetNone => set_sidetone_level(state, headset, 0),
+        Action::DecBy1 => shift(state, writer, -1),
+        Action::DecBy10 => shift(state, writer, -10),
+        Action::IncBy1 => shift(state, writer, 1),
+        Action::IncBy10 => shift(state, writer, 10),
+        Action::SetFull => set_sidetone_level(state, writer, SIDETONE_MAX),
+        Action::SetNone => set_sidetone_level(state, writer, 0),
         Action::ToggleVerbose => state.verbose_mode = !state.verbose_mode,
         Action::Config => return Outcome::OpenConfig,
         Action::Quit => return Outcome::Quit,
@@ -96,30 +173,26 @@ pub fn apply_action(action: Action, state: &mut UiState, headset: &dyn Headset) 
     Outcome::Continue
 }
 
-fn shift(state: &mut UiState, headset: &dyn Headset, delta: i16) {
+fn shift(state: &mut UiState, writer: &mut SidetoneWriter, delta: i16) {
     let level = (i16::from(state.sidetone) + delta).clamp(0, i16::from(SIDETONE_MAX)) as u8;
-    set_sidetone_level(state, headset, level);
+    set_sidetone_level(state, writer, level);
 }
 
-/// Set the sidetone level, update the gauge and remember any backend failure.
+/// Set the sidetone level and update the gauge, queuing the device write.
 ///
-/// Devices without sidetone support are left untouched: no write is attempted
+/// Devices without sidetone support are left untouched: no write is queued
 /// and the gauge keeps its previous value.
-pub fn set_sidetone_level(state: &mut UiState, headset: &dyn Headset, level: u8) {
+pub fn set_sidetone_level(state: &mut UiState, writer: &mut SidetoneWriter, level: u8) {
     let level = level.min(SIDETONE_MAX);
 
     if !state.has_sidetone || state.sidetone == level {
         return;
     }
 
-    match headset.set_sidetone(level) {
-        Ok(()) => state.last_error = None,
-        Err(err) => state.last_error = Some(err.to_string()),
-    }
-
     state.sidetone = level;
     // The displayed value now comes from this write, not a device read.
     state.sidetone_reported = false;
+    writer.request(level);
 }
 
 /// Pick the level shown when the TUI starts.
@@ -232,6 +305,15 @@ mod tests {
 
     fn ui_state(sidetone: u8) -> UiState {
         UiState::new(sidetone, Mode::Normal)
+    }
+
+    /// Apply one action and flush immediately, matching the old synchronous
+    /// behaviour for single-action tests.
+    fn apply_action(action: Action, state: &mut UiState, headset: &dyn Headset) -> Outcome {
+        let mut writer = SidetoneWriter::new(state.sidetone);
+        let outcome = super::apply_action(action, state, &mut writer);
+        writer.flush(state, headset);
+        outcome
     }
 
     // -- UiState::new ------------------------------------------------------
@@ -685,11 +767,132 @@ mod tests {
     fn set_sidetone_level_clamps_above_max() {
         let headset = MockHeadset::available();
         let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(state.sidetone);
 
-        set_sidetone_level(&mut state, &headset, 200);
+        set_sidetone_level(&mut state, &mut writer, 200);
+        writer.flush(&mut state, &headset);
 
         assert_eq!(state.sidetone, SIDETONE_MAX);
         assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+    }
+
+    // -- debounce writer ---------------------------------------------------
+
+    #[test]
+    fn rapid_increments_collapse_into_one_write() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(state.sidetone);
+
+        for _ in 0..5 {
+            super::apply_action(Action::IncBy1, &mut state, &mut writer);
+        }
+
+        assert_eq!(state.sidetone, 15);
+        assert!(headset.calls().is_empty());
+        assert_eq!(writer.pending(), Some(15));
+
+        assert!(writer.flush(&mut state, &headset));
+        assert_eq!(headset.calls(), vec![15]);
+        assert_eq!(writer.pending(), None);
+    }
+
+    #[test]
+    fn returning_to_the_written_level_skips_the_write() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(state.sidetone);
+
+        super::apply_action(Action::IncBy1, &mut state, &mut writer);
+        super::apply_action(Action::DecBy1, &mut state, &mut writer);
+
+        assert_eq!(state.sidetone, 10);
+        assert_eq!(writer.pending(), Some(10));
+        assert!(!writer.flush(&mut state, &headset));
+        assert!(headset.calls().is_empty());
+        assert_eq!(writer.pending(), None);
+    }
+
+    #[test]
+    fn flush_records_errors_and_success_clears_them() {
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+        let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(state.sidetone);
+
+        super::apply_action(Action::IncBy1, &mut state, &mut writer);
+        assert!(writer.flush(&mut state, &headset));
+        assert_eq!(headset.calls(), vec![11]);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("headsetcontrol exited with status 1")
+        );
+
+        headset.fail_set = false;
+        super::apply_action(Action::IncBy1, &mut state, &mut writer);
+        assert!(writer.flush(&mut state, &headset));
+        assert_eq!(headset.calls(), vec![11, 12]);
+        assert_eq!(state.last_error, None);
+    }
+
+    #[test]
+    fn flush_without_pending_write_does_nothing() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(128);
+        let mut writer = SidetoneWriter::new(state.sidetone);
+
+        super::apply_action(Action::IncBy1, &mut state, &mut writer);
+
+        assert!(!writer.has_pending());
+        assert!(!writer.flush(&mut state, &headset));
+        assert!(headset.calls().is_empty());
+        assert_eq!(state.sidetone, 128);
+    }
+
+    #[test]
+    fn flush_skips_unsupported_devices() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+        state.has_sidetone = false;
+        let mut writer = SidetoneWriter::new(state.sidetone);
+        writer.request(20);
+
+        assert!(!writer.flush(&mut state, &headset));
+        assert!(headset.calls().is_empty());
+        assert_eq!(state.sidetone, 10);
+        assert_eq!(writer.pending(), None);
+    }
+
+    #[test]
+    fn syncing_the_baseline_avoids_rewriting_a_reported_level() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(10);
+        writer.sync_baseline(50);
+
+        writer.request(50);
+        assert!(!writer.flush(&mut state, &headset));
+        assert!(headset.calls().is_empty());
+
+        writer.request(51);
+        assert!(writer.flush(&mut state, &headset));
+        assert_eq!(headset.calls(), vec![51]);
+    }
+
+    #[test]
+    fn write_due_respects_debounce_and_max_latency() {
+        let first = Instant::now();
+
+        assert!(!write_due(first, first, first + Duration::from_millis(59)));
+        assert!(write_due(first, first, first + WRITE_DEBOUNCE));
+
+        let late_change = first + Duration::from_millis(180);
+        assert!(!write_due(
+            first,
+            late_change,
+            first + WRITE_MAX_LATENCY - Duration::from_millis(1)
+        ));
+        assert!(write_due(first, late_change, first + WRITE_MAX_LATENCY));
     }
 
     #[test]
