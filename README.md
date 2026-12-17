@@ -39,6 +39,9 @@ Changing sidetone outside the app on a headset that cannot report it cannot be
 detected; setting it once through the app (or the Waybar toggle) makes that
 level the remembered one.
 
+If HeadsetControl does not report sidetone support at all, the TUI shows the
+sidetone controls as unavailable and never sends a sidetone write.
+
 ## Installation
 
 Make sure that you have a [Nerdfont](https://www.nerdfonts.com/) installed and configured in Waybar to see the icons.

@@ -137,7 +137,7 @@ fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
         }
         // The device cannot report its level. Re-apply the remembered level so
         // the sidetone survives a headset power cycle or a new TUI session.
-        None if saved.is_some() || config.default_sidetone > 0 => {
+        None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
             match headset.set_sidetone(initial) {
                 Ok(()) => {
                     if let Err(err) = save_sidetone_state(&level_path, &state_path, initial) {
@@ -223,7 +223,7 @@ fn run_app(
                             // A changed default is an explicit choice, so make
                             // it visible immediately instead of only on the
                             // next start. This includes 0 (sidetone off).
-                            if default_changed {
+                            if default_changed && state.has_sidetone {
                                 app::set_sidetone_level(state, headset, config.default_sidetone);
 
                                 if let Err(err) =
