@@ -408,6 +408,7 @@ mod tests {
     fn status(has_sidetone: bool) -> HeadsetStatus {
         HeadsetStatus {
             device_name: "HyperX Cloud".to_string(),
+            device_id: None,
             battery_level: 73,
             battery_state: BatteryState::Good,
             time_to_empty_min: None,

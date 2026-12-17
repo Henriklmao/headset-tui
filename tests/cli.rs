@@ -83,6 +83,15 @@ fn help_documents_the_sidetone_change_values() {
 }
 
 #[test]
+fn help_documents_the_device_modifier() {
+    let text = stdout(&run(&["--help"]));
+    assert!(text.contains("--device <VID:PID>"));
+    assert!(text.contains("--device=VID:PID"));
+    assert!(text.contains("config.toml"));
+    assert!(text.contains("f00b:a00c"));
+}
+
+#[test]
 fn help_documents_the_test_modifier() {
     let text = stdout(&run(&["--help"]));
     assert!(text.contains("--test"));
@@ -160,6 +169,49 @@ fn test_device_is_not_a_program_argument() {
     let output = run(&["--test-device"]);
     assert_eq!(exit_code(&output), 2);
     assert!(stderr(&output).contains("unknown argument '--test-device'"));
+}
+
+// --- Device selection -----------------------------------------------------
+
+#[test]
+fn missing_device_value_exits_with_code_two() {
+    let output = run(&["--device"]);
+    assert_eq!(exit_code(&output), 2);
+    assert!(stdout(&output).is_empty());
+    let text = stderr(&output);
+    assert!(text.contains("missing value for --device"));
+    assert!(text.contains("Run 'headset-tui --help' for usage."));
+}
+
+#[test]
+fn invalid_device_value_exits_with_code_two() {
+    for args in [
+        &["--device", "bogus"][..],
+        &["--device=10000:1"][..],
+        &["--device", "f00b:a00c:1"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(exit_code(&output), 2, "{args:?}");
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        let text = stderr(&output);
+        assert!(text.contains("invalid device"), "{args:?}: {text}");
+        assert!(text.contains("VID:PID"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn conflicting_device_values_exit_with_code_two() {
+    let output = run(&["--device", "f00b:a00c", "--device", "1b1c:0a4f", "--help"]);
+    assert_eq!(exit_code(&output), 2);
+    let text = stderr(&output);
+    assert!(text.contains("conflicting --device values: f00b:a00c, 1b1c:0a4f"));
+}
+
+#[test]
+fn duplicate_identical_device_values_are_accepted() {
+    let output = run(&["--device", "f00b:a00c", "--device=0xF00B:0xA00C", "--help"]);
+    assert_eq!(exit_code(&output), 0);
+    assert!(stderr(&output).is_empty());
 }
 
 // --- Missing and invalid command values -----------------------------------

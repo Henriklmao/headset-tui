@@ -4,12 +4,106 @@ use crate::cli::Mode;
 use serde::Deserialize;
 use std::fmt;
 use std::process::{Command, Stdio};
+use std::str::FromStr;
 
 /// Flag passed to `headsetcontrol` to make it use its built-in mock device.
 pub const TEST_DEVICE_FLAG: &str = "--test-device";
 
 /// Highest sidetone level HeadsetControl accepts.
 pub const SIDETONE_MAX: u8 = 128;
+
+/// USB vendor/product pair identifying a headset.
+///
+/// Textual form is the `vid:pid` hex pair HeadsetControl expects, e.g.
+/// `1038:12ad` or `0x1038:0x12ad`. The canonical [`Display`](fmt::Display)
+/// output is always `{:04x}:{:04x}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceId {
+    pub vendor: u16,
+    pub product: u16,
+}
+
+impl DeviceId {
+    pub const fn new(vendor: u16, product: u16) -> Self {
+        Self { vendor, product }
+    }
+}
+
+/// Why a textual device ID could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIdParseError {
+    value: String,
+}
+
+impl fmt::Display for DeviceIdParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid device '{}': expected VID:PID in hex (e.g. 1038:12ad)",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for DeviceIdParseError {}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04x}:{:04x}", self.vendor, self.product)
+    }
+}
+
+fn parse_hex_component(part: &str) -> Option<u16> {
+    let digits = part
+        .strip_prefix("0x")
+        .or_else(|| part.strip_prefix("0X"))
+        .unwrap_or(part);
+
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+
+    u16::from_str_radix(digits, 16).ok()
+}
+
+impl FromStr for DeviceId {
+    type Err = DeviceIdParseError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let error = || DeviceIdParseError {
+            value: input.to_string(),
+        };
+
+        let Some((vendor, product)) = input.split_once(':') else {
+            return Err(error());
+        };
+
+        let vendor = parse_hex_component(vendor).ok_or_else(error)?;
+        let product = parse_hex_component(product).ok_or_else(error)?;
+
+        Ok(Self { vendor, product })
+    }
+}
+
+impl serde::Serialize for DeviceId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DeviceId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 /// Battery state as reported (or derived) by HeadsetControl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +143,8 @@ impl BatteryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
     pub device_name: String,
+    /// USB vendor/product ID reported by HeadsetControl, when present.
+    pub device_id: Option<DeviceId>,
     pub battery_level: i32,
     pub battery_state: BatteryState,
     /// Estimated minutes until the battery is empty, when reported.
@@ -74,17 +170,46 @@ pub trait Headset {
 #[derive(Debug, Clone, Copy)]
 pub struct HeadsetControl {
     mode: Mode,
+    device: Option<DeviceId>,
 }
 
 impl HeadsetControl {
     pub fn new(mode: Mode) -> Self {
-        Self { mode }
+        Self::with_device(mode, None)
+    }
+
+    pub fn with_device(mode: Mode, device: Option<DeviceId>) -> Self {
+        Self { mode, device }
+    }
+
+    /// Select the backend and initial status for a command.
+    ///
+    /// An explicit device (from `--device` or `config.toml`) is used as is.
+    /// In test mode without one, the first device from a status query is used
+    /// so all later calls pass `-d` for the mock device.
+    pub fn resolve(
+        mode: Mode,
+        explicit: Option<DeviceId>,
+    ) -> Result<(Self, Option<HeadsetStatus>), HeadsetError> {
+        if explicit.is_none() && !mode.is_test() {
+            return Ok((Self::new(mode), None));
+        }
+
+        let mut probed = None;
+        let device = choose_device(mode, explicit, || {
+            let status = Self::with_device(mode, None).status()?;
+            probed = Some(status.clone());
+            Ok(status)
+        })?;
+
+        Ok((Self::with_device(mode, device), probed))
     }
 
     /// The command used for every HeadsetControl call.
     ///
     /// In test mode `--test-device` is prepended so HeadsetControl talks to its
-    /// simulated device instead of real hardware.
+    /// simulated device instead of real hardware. A selected device is passed
+    /// as `-d <vid:pid>` before any command flags.
     pub fn command(&self) -> Command {
         let mut command = Command::new("headsetcontrol");
 
@@ -92,8 +217,36 @@ impl HeadsetControl {
             command.arg(TEST_DEVICE_FLAG);
         }
 
+        if let Some(device) = self.device {
+            command.arg("-d").arg(device.to_string());
+        }
+
         command
     }
+}
+
+/// Choose the device for a command, probing status in test mode if needed.
+///
+/// Without an explicit selection, test mode takes the device ID from the first
+/// device of the status response so writes can pass `-d` even when HeadsetControl
+/// also lists real hardware. Errors from the probe are returned unchanged.
+pub fn choose_device<F>(
+    mode: Mode,
+    explicit: Option<DeviceId>,
+    probe: F,
+) -> Result<Option<DeviceId>, HeadsetError>
+where
+    F: FnOnce() -> Result<HeadsetStatus, HeadsetError>,
+{
+    if let Some(device) = explicit {
+        return Ok(Some(device));
+    }
+
+    if mode.is_test() {
+        return Ok(probe()?.device_id);
+    }
+
+    Ok(None)
 }
 
 impl Headset for HeadsetControl {
@@ -143,6 +296,10 @@ struct HeadsetControlOutput {
 #[derive(Debug, Deserialize)]
 struct Device {
     product: String,
+    #[serde(default)]
+    id_vendor: Option<serde_json::Value>,
+    #[serde(default)]
+    id_product: Option<serde_json::Value>,
     #[serde(default)]
     capabilities_str: Vec<String>,
     battery: Battery,
@@ -195,6 +352,21 @@ fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
     value.and_then(|minutes| u32::try_from(minutes).ok())
 }
 
+/// Parse a JSON `id_vendor`/`id_product` value as a 16-bit USB ID.
+///
+/// HeadsetControl emits strings such as `"0xf00b"`; plain hex strings and
+/// numbers are accepted too. Missing or malformed values yield `None` so a
+/// single unusual field does not invalidate the whole status document.
+fn parse_usb_id(value: Option<&serde_json::Value>) -> Option<u16> {
+    match value? {
+        serde_json::Value::Number(number) => {
+            number.as_u64().and_then(|value| u16::try_from(value).ok())
+        }
+        serde_json::Value::String(text) => parse_hex_component(text.trim()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SidetoneReading {
     #[serde(default)]
@@ -208,8 +380,17 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
 
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
 
+    let device_id = match (
+        parse_usb_id(device.id_vendor.as_ref()),
+        parse_usb_id(device.id_product.as_ref()),
+    ) {
+        (Some(vendor), Some(product)) => Some(DeviceId::new(vendor, product)),
+        _ => None,
+    };
+
     Ok(HeadsetStatus {
         device_name: device.product.clone(),
+        device_id,
         battery_level: device.battery.level,
         battery_state: BatteryState::from_headsetcontrol(
             &device.battery.status,
@@ -292,6 +473,7 @@ pub mod mock {
         pub fn available() -> Self {
             Self::new(Ok(HeadsetStatus {
                 device_name: "Test Device".to_string(),
+                device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,
@@ -305,6 +487,7 @@ pub mod mock {
         pub fn readable_sidetone(level: u8) -> Self {
             Self::new(Ok(HeadsetStatus {
                 device_name: "Test Device".to_string(),
+                device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,
@@ -362,6 +545,94 @@ mod tests {
         let headset = mock::MockHeadset::missing();
 
         assert_eq!(headset.status(), Err(HeadsetError::NoDevice));
+    }
+
+    // --- DeviceId ----------------------------------------------------------
+
+    #[test]
+    fn device_id_parses_hex_with_optional_prefix() {
+        for (input, vendor, product) in [
+            ("f00b:a00c", 0xf00b, 0xa00c),
+            ("1038:12ad", 0x1038, 0x12ad),
+            ("0xf00b:0xa00c", 0xf00b, 0xa00c),
+            ("0XF00B:0XA00C", 0xf00b, 0xa00c),
+            ("1:2", 1, 2),
+            ("0001:0002", 1, 2),
+            ("ffff:ffff", 0xffff, 0xffff),
+        ] {
+            assert_eq!(
+                input.parse::<DeviceId>().unwrap(),
+                DeviceId::new(vendor, product),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_id_display_is_canonical_lowercase_four_digits() {
+        for (vendor, product, expected) in [
+            (0xf00b, 0xa00c, "f00b:a00c"),
+            (1, 2, "0001:0002"),
+            (0x1038, 0x12ad, "1038:12ad"),
+            (0xffff, 0xffff, "ffff:ffff"),
+        ] {
+            assert_eq!(DeviceId::new(vendor, product).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn device_id_rejects_malformed_input() {
+        for input in [
+            "",
+            "f00b",
+            "f00b:",
+            ":a00c",
+            "f00b:a00c:1",
+            "f00b:a00c:",
+            "10000:1",
+            "f00b:10000",
+            "g00b:a00c",
+            "f00b:a00g",
+            " f00b:a00c",
+            "f00b:a00c ",
+            "f00b :a00c",
+            "-1:2",
+            "+1:2",
+            "0x:1",
+            "1:0x",
+            "0x12345:1",
+            "f00b:a00c/extra",
+        ] {
+            assert!(
+                input.parse::<DeviceId>().is_err(),
+                "{input:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn device_id_parse_error_mentions_the_input() {
+        let error = "nope".parse::<DeviceId>().unwrap_err();
+        assert!(error.to_string().contains("invalid device 'nope'"));
+        assert!(error.to_string().contains("VID:PID"));
+    }
+
+    #[test]
+    fn device_id_serde_roundtrips_as_a_canonical_string() {
+        let device = DeviceId::new(0x1038, 0x12ad);
+
+        let json = serde_json::to_string(&device).unwrap();
+        assert_eq!(json, "\"1038:12ad\"");
+        assert_eq!(serde_json::from_str::<DeviceId>(&json).unwrap(), device);
+
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct Wrapper {
+            device: DeviceId,
+        }
+
+        let parsed: Wrapper = toml::from_str("device = \"0x1038:0x12AD\"").unwrap();
+        assert_eq!(parsed.device, device);
+        assert!(toml::from_str::<Wrapper>("device = \"bogus\"").is_err());
     }
 
     // --- BatteryState::from_headsetcontrol ---------------------------------
@@ -475,8 +746,8 @@ mod tests {
           "device": "SteelSeries Arctis Nova Pro Wireless",
           "vendor": "SteelSeries",
           "product": "Arctis Nova Pro Wireless",
-          "vendor_id": "1038",
-          "product_id": "12e0",
+          "id_vendor": "0x1038",
+          "id_product": "0x12e0",
           "capabilities": ["CAP_SIDETONE", "CAP_BATTERY_STATUS", "CAP_NOTIFICATIONS"],
           "capabilities_str": ["battery", "sidetone", "notifications"],
           "battery": {
@@ -493,12 +764,81 @@ mod tests {
         let status = parse_status(REALISTIC_JSON.as_bytes()).unwrap();
 
         assert_eq!(status.device_name, "Arctis Nova Pro Wireless");
+        assert_eq!(status.device_id, Some(DeviceId::new(0x1038, 0x12e0)));
         assert_eq!(status.battery_level, 82);
         assert_eq!(status.battery_state, BatteryState::Good);
         assert_eq!(status.time_to_empty_min, None);
         assert_eq!(status.time_to_full_min, None);
         assert!(status.has_sidetone);
         assert_eq!(status.sidetone_level, None);
+    }
+
+    const TEST_DEVICE_FIXTURE: &str = r#"
+    {
+      "devices": [
+        {
+          "status": "success",
+          "device": "HeadsetControl Test device",
+          "product": "Test Device",
+          "id_vendor": "0xf00b",
+          "id_product": "0xa00c",
+          "capabilities_str": ["sidetone", "battery"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 42}
+        },
+        {
+          "status": "partial",
+          "device": "Corsair Headset Device",
+          "product": "CORSAIR HS70 Pro Wireless Gaming Headset",
+          "id_vendor": "0x1b1c",
+          "id_product": "0x0a4f",
+          "capabilities_str": ["sidetone", "battery"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 80}
+        }
+      ]
+    }
+    "#;
+
+    #[test]
+    fn parse_status_reads_device_id_from_test_device_fixture() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(status.device_name, "Test Device");
+        assert_eq!(status.device_id, Some(DeviceId::new(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn parse_status_tolerates_missing_or_malformed_device_ids() {
+        for (ids, expected) in [
+            ("", None),
+            (r#""id_vendor": "0xf00b","#, None),
+            (r#""id_product": "0xa00c","#, None),
+            (r#""id_vendor": "nope", "id_product": "0xa00c","#, None),
+            (r#""id_vendor": "0x10000", "id_product": "0xa00c","#, None),
+            (
+                r#""id_vendor": 61451, "id_product": 40972,"#,
+                Some((0xf00b, 0xa00c)),
+            ),
+            (
+                r#""id_vendor": "f00b", "id_product": "A00C","#,
+                Some((0xf00b, 0xa00c)),
+            ),
+        ] {
+            let json = format!(
+                r#"{{
+                  "devices": [
+                    {{
+                      "product": "ID Test",
+                      {ids}
+                      "battery": {{"status": "BATTERY_AVAILABLE", "level": 50}}
+                    }}
+                  ]
+                }}"#
+            );
+
+            let status = parse_status(json.as_bytes()).unwrap();
+            let expected = expected.map(|(vendor, product)| DeviceId::new(vendor, product));
+            assert_eq!(status.device_id, expected, "{ids}");
+        }
     }
 
     #[test]
@@ -947,6 +1287,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn command_in_normal_mode_with_device_passes_dash_d() {
+        let device = DeviceId::new(0x1038, 0x12ad);
+        let headset = HeadsetControl::with_device(Mode::Normal, Some(device));
+
+        assert_eq!(args_of(&headset.command()), vec!["-d", "1038:12ad"]);
+    }
+
+    #[test]
+    fn command_in_test_mode_with_device_has_test_flag_then_device() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.command()),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c"]
+        );
+    }
+
+    #[test]
+    fn command_places_device_before_other_flags() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+        let mut command = headset.command();
+        command.arg("-o").arg("json");
+
+        assert_eq!(
+            args_of(&command),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-o", "json"]
+        );
+    }
+
+    #[test]
+    fn new_and_with_device_none_produce_the_same_command() {
+        let new = HeadsetControl::new(Mode::Normal);
+        let explicit_none = HeadsetControl::with_device(Mode::Normal, None);
+
+        assert_eq!(args_of(&new.command()), args_of(&explicit_none.command()));
+        assert!(args_of(&new.command()).is_empty());
+    }
+
+    // --- device resolution -------------------------------------------------
+
+    #[test]
+    fn test_mode_without_explicit_device_uses_first_status_device_id() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        let device = choose_device(Mode::Test, None, || Ok(status)).unwrap();
+
+        assert_eq!(device, Some(DeviceId::new(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn explicit_device_wins_without_probing_status() {
+        let explicit = DeviceId::new(0x1b1c, 0x0a4f);
+
+        for mode in [Mode::Normal, Mode::Test] {
+            let device = choose_device(mode, Some(explicit), || {
+                panic!("status must not be queried with an explicit device")
+            })
+            .unwrap();
+            assert_eq!(device, Some(explicit), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn normal_mode_without_explicit_device_does_not_probe_status() {
+        let device = choose_device(Mode::Normal, None, || {
+            panic!("normal mode must not probe for a device")
+        })
+        .unwrap();
+
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn test_mode_propagates_probe_errors() {
+        let error =
+            choose_device(Mode::Test, None, || parse_status(br#"{"devices": []}"#)).unwrap_err();
+
+        assert_eq!(error, HeadsetError::NoDevice);
+
+        let error = choose_device(Mode::Test, None, || {
+            Err::<HeadsetStatus, _>(HeadsetError::CommandFailed(1))
+        })
+        .unwrap_err();
+        assert_eq!(error, HeadsetError::CommandFailed(1));
+    }
+
+    #[test]
+    fn test_mode_without_a_reported_id_falls_back_to_no_device_flag() {
+        let status = parse_status(
+            br#"{"devices": [{"product": "No ID", "battery": {"status": "BATTERY_AVAILABLE", "level": 50}}]}"#,
+        )
+        .unwrap();
+
+        let device = choose_device(Mode::Test, None, || Ok(status)).unwrap();
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn resolve_with_explicit_device_returns_a_backend_for_it() {
+        let device = DeviceId::new(0x1038, 0x12ad);
+
+        let (headset, status) = HeadsetControl::resolve(Mode::Normal, Some(device)).unwrap();
+
+        assert!(status.is_none());
+        assert_eq!(args_of(&headset.command()), vec!["-d", "1038:12ad"]);
+    }
+
     // --- constants ---------------------------------------------------------
 
     #[test]
@@ -1010,6 +1460,7 @@ mod tests {
             headset.status().unwrap(),
             HeadsetStatus {
                 device_name: "Test Device".to_string(),
+                device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,

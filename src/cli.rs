@@ -1,6 +1,6 @@
 //! Command line parsing.
 
-use crate::headset::SIDETONE_MAX;
+use crate::headset::{DeviceId, SIDETONE_MAX};
 use std::fmt;
 
 /// Runtime mode.
@@ -63,6 +63,7 @@ impl Command {
 pub struct Cli {
     pub mode: Mode,
     pub command: Command,
+    pub device: Option<DeviceId>,
 }
 
 /// Why a command line could not be parsed.
@@ -81,6 +82,10 @@ pub enum ParseError {
         min: u8,
         max: u8,
     },
+    /// A device ID was not a valid hex `VID:PID` pair.
+    InvalidDevice(String),
+    /// Two different device IDs were requested.
+    ConflictingDevices { first: DeviceId, second: DeviceId },
 }
 
 impl fmt::Display for ParseError {
@@ -102,6 +107,13 @@ impl fmt::Display for ParseError {
                 f,
                 "invalid value '{value}' for {flag}: expected a number between {min} and {max}"
             ),
+            ParseError::InvalidDevice(value) => write!(
+                f,
+                "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"
+            ),
+            ParseError::ConflictingDevices { first, second } => {
+                write!(f, "conflicting --device values: {first}, {second}")
+            }
         }
     }
 }
@@ -148,17 +160,37 @@ where
     }
 }
 
+fn parse_device(value: &str) -> Result<DeviceId, ParseError> {
+    value
+        .parse()
+        .map_err(|_| ParseError::InvalidDevice(value.to_string()))
+}
+
+fn set_device(selected: &mut Option<DeviceId>, value: DeviceId) -> Result<(), ParseError> {
+    match *selected {
+        Some(existing) if existing != value => Err(ParseError::ConflictingDevices {
+            first: existing,
+            second: value,
+        }),
+        _ => {
+            *selected = Some(value);
+            Ok(())
+        }
+    }
+}
+
 impl Cli {
     /// Parse the arguments that follow the binary name.
     ///
-    /// `--test` is a modifier and may appear anywhere; every other known flag
-    /// selects one command.
+    /// `--test` and `--device` are modifiers and may appear anywhere; every
+    /// other known flag selects one command.
     pub fn parse<I, S>(args: I) -> Result<Self, ParseError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut mode = Mode::Normal;
+        let mut device = None;
         let mut commands: Vec<Command> = Vec::new();
         let mut args = args
             .into_iter()
@@ -167,6 +199,19 @@ impl Cli {
 
         while let Some(argument) = args.next() {
             let argument = argument.as_str();
+
+            if let Some(value) = argument.strip_prefix("--device=") {
+                set_device(&mut device, parse_device(value)?)?;
+                continue;
+            }
+
+            if argument == "--device" {
+                let Some(value) = take_optional_value(&mut args) else {
+                    return Err(ParseError::MissingValue("--device"));
+                };
+                set_device(&mut device, parse_device(&value)?)?;
+                continue;
+            }
 
             let command = if let Some(value) = argument.strip_prefix("--increase=") {
                 Command::Increase(parse_value("--increase", value, 1, SIDETONE_MAX)?)
@@ -234,7 +279,11 @@ impl Cli {
             }
         };
 
-        Ok(Cli { mode, command })
+        Ok(Cli {
+            mode,
+            command,
+            device,
+        })
     }
 }
 
@@ -263,6 +312,12 @@ OPTIONS:
                         Works with every command, e.g.
                         `headset-tui --test`, `headset-tui --waybar-status --test`
                         or `headset-tui --config --test`.
+    --device <VID:PID>  Select a headset by USB VID:PID in hex
+                        (1-4 digits each, optional 0x prefix, e.g. 1038:12ad
+                        or 0x1038:0x12ad). Also accepts --device=VID:PID.
+                        Overrides the `device` setting in config.toml. Without
+                        an explicit device, --test uses the mock device ID
+                        reported by HeadsetControl (e.g. f00b:a00c).
 
 NOTE:
     --test requires HeadsetControl with the --test-device option.
@@ -694,6 +749,7 @@ mod tests {
             Cli {
                 mode: Mode::Test,
                 command: Command::Increase(1),
+                device: None,
             }
         );
         assert_eq!(
@@ -701,6 +757,7 @@ mod tests {
             Cli {
                 mode: Mode::Test,
                 command: Command::Decrease(1),
+                device: None,
             }
         );
     }
@@ -884,6 +941,146 @@ mod tests {
             args.push("--test");
             assert!(parse(&args).is_ok(), "{flag}");
         }
+    }
+
+    // --- `--device` modifier ----------------------------------------------
+
+    fn device_id(vendor: u16, product: u16) -> DeviceId {
+        DeviceId::new(vendor, product)
+    }
+
+    #[test]
+    fn device_defaults_to_none() {
+        assert_eq!(parse(&[]).unwrap().device, None);
+        assert_eq!(parse(&["--config"]).unwrap().device, None);
+    }
+
+    #[test]
+    fn device_accepts_a_following_value() {
+        let cli = parse(&["--device", "1038:12ad"]).unwrap();
+        assert_eq!(cli.device, Some(device_id(0x1038, 0x12ad)));
+    }
+
+    #[test]
+    fn device_accepts_an_equals_value() {
+        let cli = parse(&["--device=0xF00B:0xA00C"]).unwrap();
+        assert_eq!(cli.device, Some(device_id(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn device_applies_to_every_command() {
+        for flag in COMMAND_FLAGS {
+            let mut args = vec!["--device", "1038:12ad"];
+            args.extend(command_args(flag));
+            let cli = parse(&args).unwrap();
+            assert_eq!(cli.command.flag(), Some(flag), "{flag}");
+            assert_eq!(
+                cli.device,
+                Some(device_id(0x1038, 0x12ad)),
+                "{flag} should keep the selected device"
+            );
+        }
+    }
+
+    #[test]
+    fn device_position_does_not_matter() {
+        for permutation in permutations(&["--test", "--device=1038:12ad", "--waybar-status"]) {
+            let cli = parse(&permutation).unwrap();
+            assert_eq!(cli.mode, Mode::Test, "{permutation:?}");
+            assert_eq!(cli.command, Command::WaybarStatus, "{permutation:?}");
+            assert_eq!(
+                cli.device,
+                Some(device_id(0x1038, 0x12ad)),
+                "{permutation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_is_not_consumed_as_an_optional_step_count() {
+        let cli = parse(&["--increase", "--device", "f00b:a00c"]).unwrap();
+        assert_eq!(cli.command, Command::Increase(1));
+        assert_eq!(cli.device, Some(device_id(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn duplicate_identical_device_values_are_harmless() {
+        let cli = parse(&[
+            "--device",
+            "f00b:a00c",
+            "--device=0xF00B:0xA00C",
+            "--config",
+        ])
+        .unwrap();
+        assert_eq!(cli.device, Some(device_id(0xf00b, 0xa00c)));
+        assert_eq!(cli.command, Command::Config);
+    }
+
+    #[test]
+    fn differing_device_values_conflict() {
+        let first = device_id(0xf00b, 0xa00c);
+        let second = device_id(0x1b1c, 0x0a4f);
+        assert_eq!(
+            parse(&["--device", "f00b:a00c", "--device", "1b1c:0a4f"]),
+            Err(ParseError::ConflictingDevices { first, second })
+        );
+        assert_eq!(
+            parse(&["--device=1b1c:0a4f", "--device", "f00b:a00c"]),
+            Err(ParseError::ConflictingDevices {
+                first: second,
+                second: first,
+            })
+        );
+    }
+
+    #[test]
+    fn device_requires_a_value() {
+        assert_eq!(
+            parse(&["--device"]),
+            Err(ParseError::MissingValue("--device"))
+        );
+        assert_eq!(
+            parse(&["--device", "--test"]),
+            Err(ParseError::MissingValue("--device"))
+        );
+        assert_eq!(
+            parse(&["--device", "--config"]),
+            Err(ParseError::MissingValue("--device"))
+        );
+    }
+
+    #[test]
+    fn device_rejects_invalid_values() {
+        for value in [
+            "",
+            "f00b",
+            "zzzz:a00c",
+            "10000:1",
+            "f00b:a00c:1",
+            " f00b:a00c",
+        ] {
+            assert_eq!(
+                parse(&["--device", value]),
+                Err(ParseError::InvalidDevice(value.to_string())),
+                "{value:?}"
+            );
+            if !value.starts_with(' ') {
+                let argument = format!("--device={value}");
+                assert_eq!(
+                    parse(&[argument.as_str()]),
+                    Err(ParseError::InvalidDevice(value.to_string())),
+                    "={value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_does_not_hide_unknown_arguments() {
+        assert_eq!(
+            parse(&["--device", "1038:12ad", "--bogus"]),
+            Err(ParseError::UnknownArgument("--bogus".to_string()))
+        );
     }
 
     // --- De-duplication ---------------------------------------------------
@@ -1119,6 +1316,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_device_display_names_the_value() {
+        let error = ParseError::InvalidDevice("bogus".to_string());
+        assert_eq!(
+            error.to_string(),
+            "invalid device 'bogus': expected VID:PID in hex (e.g. 1038:12ad)"
+        );
+    }
+
+    #[test]
+    fn conflicting_devices_display_both_values() {
+        let error = ParseError::ConflictingDevices {
+            first: device_id(0xf00b, 0xa00c),
+            second: device_id(0x1b1c, 0x0a4f),
+        };
+        assert_eq!(
+            error.to_string(),
+            "conflicting --device values: f00b:a00c, 1b1c:0a4f"
+        );
+    }
+
+    #[test]
     fn conflicting_commands_display_for_three_flags() {
         let error = ParseError::ConflictingCommands(vec![
             "--config",
@@ -1242,6 +1460,16 @@ mod tests {
         assert!(text.contains("default 1"));
         assert!(text.contains("1-128"));
         assert!(text.contains("0-128"));
+    }
+
+    #[test]
+    fn help_text_documents_the_device_modifier() {
+        let text = help_text();
+        assert!(text.contains("--device <VID:PID>"));
+        assert!(text.contains("--device=VID:PID"));
+        assert!(text.contains("VID:PID in hex"));
+        assert!(text.contains("config.toml"));
+        assert!(text.contains("f00b:a00c"));
     }
 
     #[test]

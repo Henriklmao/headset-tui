@@ -1,7 +1,7 @@
 //! Configuration and file locations.
 
 use crate::cli::Mode;
-use crate::headset::SIDETONE_MAX;
+use crate::headset::{DeviceId, SIDETONE_MAX};
 use crate::keybinding::{KeyBinding, SpecialKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -319,6 +319,9 @@ pub struct Config {
     pub default_sidetone: u8,
     #[serde(default = "default_presets")]
     pub presets: [u8; 5],
+    /// Optional headset selected by USB vendor/product ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 impl Default for Config {
@@ -327,8 +330,14 @@ impl Default for Config {
             keys: KeyConfig::default(),
             default_sidetone: 0,
             presets: default_presets(),
+            device: None,
         }
     }
+}
+
+/// Effective device for a run: a `--device` value overrides `config.device`.
+pub fn resolve_device(cli_device: Option<DeviceId>, config: &Config) -> Option<DeviceId> {
+    cli_device.or(config.device)
 }
 
 /// `~/.config/headset-tui`.
@@ -801,6 +810,7 @@ quit = \"r\"
         assert_eq!(config.default_sidetone, 0);
         assert_eq!(config.presets, [0, 32, 64, 96, 128]);
         assert_eq!(config.presets, DEFAULT_PRESETS);
+        assert_eq!(config.device, None);
     }
 
     #[test]
@@ -1076,8 +1086,57 @@ quit = \"r\"
                 keys: custom_keys(),
                 default_sidetone: 37,
                 presets: DEFAULT_PRESETS,
+                device: None,
             })
         );
+    }
+
+    #[test]
+    fn read_parses_configured_device_in_hex() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "device = \"0x1038:0x12AD\"\n").unwrap();
+
+        let config = read(&path).expect("configured device should load");
+
+        assert_eq!(config.device, Some(DeviceId::new(0x1038, 0x12ad)));
+        assert_eq!(config.keys, KeyConfig::default());
+    }
+
+    #[test]
+    fn old_config_without_device_has_no_device() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, FULL_TOML).unwrap();
+
+        let config = read(&path).expect("old config without device should load");
+
+        assert_eq!(config.device, None);
+    }
+
+    #[test]
+    fn read_rejects_invalid_device_strings() {
+        for value in ["\"bogus\"", "\"12345:1\"", "1234"] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, format!("device = {value}\n")).unwrap();
+
+            assert_eq!(read(&path), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn cli_device_overrides_config_device() {
+        let config_device = DeviceId::new(0x1038, 0x12ad);
+        let cli_device = DeviceId::new(0xf00b, 0xa00c);
+        let config = Config {
+            device: Some(config_device),
+            ..Config::default()
+        };
+
+        assert_eq!(resolve_device(Some(cli_device), &config), Some(cli_device));
+        assert_eq!(resolve_device(None, &config), Some(config_device));
+        assert_eq!(resolve_device(None, &Config::default()), None);
     }
 
     #[test]
@@ -1220,11 +1279,31 @@ quit = \"r\"
             keys: custom_keys(),
             default_sidetone: 77,
             presets: [1, 2, 3, 4, 5],
+            device: Some(DeviceId::new(0x1038, 0x12ad)),
         };
 
         save_to_path(&path, &config).unwrap();
 
         assert_eq!(read(&path), Some(config));
+    }
+
+    #[test]
+    fn save_write_device_only_when_configured() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        save_to_path(&path, &Config::default()).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("device"));
+
+        let configured = Config {
+            device: Some(DeviceId::new(0xf00b, 0xa00c)),
+            ..Config::default()
+        };
+        save_to_path(&path, &configured).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("device = \"f00b:a00c\""));
+        assert_eq!(read(&path), Some(configured));
     }
 
     #[test]
