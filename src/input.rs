@@ -1,5 +1,6 @@
-use crate::config::{KeyConfig, normalise_binding};
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crate::config::{KeyConfig, KeyField};
+use crate::keybinding::{KeyBinding, SpecialKey, normalise_char};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,23 @@ pub enum Action {
     Config,
     Quit,
     None,
+}
+
+impl KeyField {
+    /// The action this configurable field triggers.
+    pub fn action(self) -> Action {
+        match self {
+            KeyField::Dec1 => Action::DecBy1,
+            KeyField::Dec10 => Action::DecBy10,
+            KeyField::Inc1 => Action::IncBy1,
+            KeyField::Inc10 => Action::IncBy10,
+            KeyField::Full => Action::SetFull,
+            KeyField::None => Action::SetNone,
+            KeyField::Config => Action::Config,
+            KeyField::Verbose => Action::ToggleVerbose,
+            KeyField::Quit => Action::Quit,
+        }
+    }
 }
 
 /// Poll the terminal for up to 100 ms and return a raw key event.
@@ -31,62 +49,109 @@ pub fn poll_key() -> Option<KeyEvent> {
     }
 }
 
+fn has_unsupported_modifiers(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
+fn special_key_code(code: KeyCode, special: SpecialKey) -> bool {
+    match special {
+        SpecialKey::Space => matches!(code, KeyCode::Char(' ')),
+        SpecialKey::Enter => code == KeyCode::Enter,
+        SpecialKey::Tab => code == KeyCode::Tab,
+        SpecialKey::BackTab => code == KeyCode::BackTab,
+        SpecialKey::Backspace => code == KeyCode::Backspace,
+        SpecialKey::Delete => code == KeyCode::Delete,
+        SpecialKey::Insert => code == KeyCode::Insert,
+        SpecialKey::Home => code == KeyCode::Home,
+        SpecialKey::End => code == KeyCode::End,
+        SpecialKey::PageUp => code == KeyCode::PageUp,
+        SpecialKey::PageDown => code == KeyCode::PageDown,
+        SpecialKey::Esc => code == KeyCode::Esc,
+        SpecialKey::Left => code == KeyCode::Left,
+        SpecialKey::Right => code == KeyCode::Right,
+        SpecialKey::Up => code == KeyCode::Up,
+        SpecialKey::Down => code == KeyCode::Down,
+        SpecialKey::F(number) => code == KeyCode::F(number),
+    }
+}
+
+fn binding_matches(key: &KeyEvent, binding: KeyBinding) -> bool {
+    match binding.normalised() {
+        KeyBinding::Char(expected) => {
+            !has_unsupported_modifiers(key.modifiers)
+                && matches!(key.code, KeyCode::Char(character) if normalise_char(character) == expected)
+        }
+        KeyBinding::Ctrl(expected) => {
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                || key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+            {
+                return false;
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) && !expected.is_alphabetic() {
+                return false;
+            }
+            matches!(key.code, KeyCode::Char(character) if normalise_char(character) == expected)
+        }
+        KeyBinding::Special(special) => {
+            !has_unsupported_modifiers(key.modifiers) && special_key_code(key.code, special)
+        }
+    }
+}
+
+/// Fixed shortcuts that are always available and win over configured bindings.
+fn fixed_action(key: &KeyEvent) -> Option<Action> {
+    if has_unsupported_modifiers(key.modifiers) {
+        return None;
+    }
+
+    match key.code {
+        KeyCode::Left => Some(Action::DecBy1),
+        KeyCode::Right => Some(Action::IncBy1),
+        KeyCode::Up => Some(Action::IncBy10),
+        KeyCode::Down => Some(Action::DecBy10),
+        KeyCode::Esc => Some(Action::Quit),
+        KeyCode::Char(character) => match normalise_char(character) {
+            'h' => Some(Action::DecBy1),
+            'j' => Some(Action::DecBy10),
+            'k' => Some(Action::IncBy10),
+            'l' => Some(Action::IncBy1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Map a key event to an action.
 ///
 /// The arrow keys and `h`/`j`/`k`/`l` are fixed sidetone shortcuts. They win
 /// over configured bindings, and the configuration editors refuse to assign
 /// them to an action.
 pub fn key_to_action(key: KeyEvent, keys: &KeyConfig) -> Action {
-    match key.code {
-        KeyCode::Left => return Action::DecBy1,
-        KeyCode::Right => return Action::IncBy1,
-        KeyCode::Up => return Action::IncBy10,
-        KeyCode::Down => return Action::DecBy10,
-        KeyCode::Esc => return Action::Quit,
-        KeyCode::Char(character) => match normalise_binding(character) {
-            'h' => return Action::DecBy1,
-            'j' => return Action::DecBy10,
-            'k' => return Action::IncBy10,
-            'l' => return Action::IncBy1,
-            _ => {}
-        },
-        _ => return Action::None,
-    }
-
-    let KeyCode::Char(character) = key.code else {
+    // Releases are not key presses (crossterm reports Releases on some
+    // terminals and platforms); repeats are handled like fresh presses.
+    if key.kind == KeyEventKind::Release {
         return Action::None;
-    };
-
-    let character = normalise_binding(character);
-    let binding_matches = |binding: char| character == normalise_binding(binding);
-
-    if binding_matches(keys.dec1) {
-        Action::DecBy1
-    } else if binding_matches(keys.dec10) {
-        Action::DecBy10
-    } else if binding_matches(keys.inc1) {
-        Action::IncBy1
-    } else if binding_matches(keys.inc10) {
-        Action::IncBy10
-    } else if binding_matches(keys.full) {
-        Action::SetFull
-    } else if binding_matches(keys.none) {
-        Action::SetNone
-    } else if binding_matches(keys.quit) {
-        Action::Quit
-    } else if binding_matches(keys.verbose) {
-        Action::ToggleVerbose
-    } else if binding_matches(keys.config) {
-        Action::Config
-    } else {
-        Action::None
     }
+
+    if let Some(action) = fixed_action(&key) {
+        return action;
+    }
+
+    for field in KeyField::ALL {
+        if binding_matches(&key, field.get(keys)) {
+            return field.action();
+        }
+    }
+
+    Action::None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -96,17 +161,21 @@ mod tests {
         key(KeyCode::Char(character))
     }
 
+    fn ch(character: char) -> KeyBinding {
+        KeyBinding::Char(character)
+    }
+
     fn custom_keys() -> KeyConfig {
         KeyConfig {
-            dec1: 'z',
-            dec10: 'x',
-            inc1: 'o',
-            inc10: 'i',
-            full: 'p',
-            none: 'u',
-            quit: 'y',
-            config: 'n',
-            verbose: 'm',
+            dec1: ch('z'),
+            dec10: ch('x'),
+            inc1: ch('o'),
+            inc10: ch('i'),
+            full: ch('p'),
+            none: ch('u'),
+            quit: ch('y'),
+            config: ch('n'),
+            verbose: ch('m'),
         }
     }
 
@@ -150,6 +219,13 @@ mod tests {
             ('V', Action::ToggleVerbose),
         ] {
             assert_eq!(key_to_action(press(character), &keys), expected);
+            assert_eq!(
+                key_to_action(
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT),
+                    &keys
+                ),
+                expected
+            );
         }
     }
 
@@ -215,7 +291,7 @@ mod tests {
         // The editors reject this configuration, but an older file may still
         // contain it. The fixed shortcut keeps working.
         let keys = KeyConfig {
-            quit: 'h',
+            quit: ch('h'),
             ..KeyConfig::default()
         };
 
@@ -281,7 +357,7 @@ mod tests {
     #[test]
     fn rebound_quit_key_replaces_q() {
         let keys = KeyConfig {
-            quit: 'x',
+            quit: ch('x'),
             ..KeyConfig::default()
         };
 
@@ -293,7 +369,7 @@ mod tests {
     #[test]
     fn space_can_be_bound() {
         let keys = KeyConfig {
-            full: ' ',
+            full: KeyBinding::Special(SpecialKey::Space),
             ..KeyConfig::default()
         };
 
@@ -308,8 +384,8 @@ mod tests {
     #[test]
     fn unicode_character_can_be_bound() {
         let keys = KeyConfig {
-            dec1: 'ä',
-            inc1: 'ö',
+            dec1: ch('ä'),
+            inc1: ch('ö'),
             ..KeyConfig::default()
         };
 
@@ -323,11 +399,11 @@ mod tests {
 
     #[test]
     fn uppercase_bindings_from_a_hand_edited_config_still_match() {
-        // The interactive config lowercases input, but a config edited by hand
+        // The interactive config normalises input, but a config edited by hand
         // may contain uppercase characters.
         let keys = KeyConfig {
-            dec1: 'A',
-            quit: 'X',
+            dec1: KeyBinding::Char('A'),
+            quit: KeyBinding::Char('X'),
             ..KeyConfig::default()
         };
 
@@ -338,40 +414,179 @@ mod tests {
     }
 
     #[test]
-    fn modifiers_do_not_change_the_mapped_action() {
-        // `key_to_action` only looks at `key.code`; every modifier combination
-        // maps to the same action as the unmodified character. (A real terminal
-        // still reports Shift+A as `KeyCode::Char('A')`, which is also handled.)
+    fn control_alt_and_super_do_not_trigger_plain_bindings() {
         let keys = KeyConfig::default();
 
         for modifiers in [
             KeyModifiers::CONTROL,
             KeyModifiers::ALT,
-            KeyModifiers::SHIFT,
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
             KeyModifiers::SUPER,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
         ] {
             assert_eq!(
                 key_to_action(KeyEvent::new(KeyCode::Char('a'), modifiers), &keys),
-                Action::DecBy1
+                Action::None
             );
             assert_eq!(
                 key_to_action(KeyEvent::new(KeyCode::Char('Q'), modifiers), &keys),
-                Action::Quit
+                Action::None
             );
             assert_eq!(
                 key_to_action(KeyEvent::new(KeyCode::Esc, modifiers), &keys),
-                Action::Quit
+                Action::None
+            );
+            assert_eq!(
+                key_to_action(KeyEvent::new(KeyCode::Left, modifiers), &keys),
+                Action::None
             );
         }
     }
 
     #[test]
+    fn control_c_and_control_d_no_longer_trigger_default_actions() {
+        let keys = KeyConfig::default();
+
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::None
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn explicit_ctrl_bindings_work() {
+        let keys = KeyConfig {
+            config: KeyBinding::Ctrl('n'),
+            inc1: KeyBinding::Ctrl('x'),
+            ..KeyConfig::default()
+        };
+
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::Config
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(
+                    KeyCode::Char('N'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                &keys
+            ),
+            Action::Config
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::IncBy1
+        );
+        assert_eq!(key_to_action(press('n'), &keys), Action::None);
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(
+                    KeyCode::Char('n'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                &keys
+            ),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn shifted_ctrl_non_letters_do_not_match() {
+        let keys = KeyConfig {
+            full: KeyBinding::Ctrl('+'),
+            ..KeyConfig::default()
+        };
+
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('+'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::SetFull
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(
+                    KeyCode::Char('+'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                &keys
+            ),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn special_keys_can_be_bound() {
+        let keys = KeyConfig {
+            full: KeyBinding::Special(SpecialKey::F(5)),
+            none: KeyBinding::Special(SpecialKey::Enter),
+            config: KeyBinding::Special(SpecialKey::Tab),
+            ..KeyConfig::default()
+        };
+
+        assert_eq!(key_to_action(key(KeyCode::F(5)), &keys), Action::SetFull);
+        assert_eq!(key_to_action(key(KeyCode::Enter), &keys), Action::SetNone);
+        assert_eq!(key_to_action(key(KeyCode::Tab), &keys), Action::Config);
+        assert_eq!(
+            key_to_action(KeyEvent::new(KeyCode::F(5), KeyModifiers::SHIFT), &keys),
+            Action::SetFull
+        );
+        assert_eq!(
+            key_to_action(KeyEvent::new(KeyCode::F(5), KeyModifiers::CONTROL), &keys),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn release_events_are_ignored() {
+        let keys = KeyConfig::default();
+        let release = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        assert_eq!(key_to_action(release, &keys), Action::None);
+    }
+
+    #[test]
+    fn repeat_events_behave_like_presses() {
+        let keys = KeyConfig::default();
+        let repeat = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        assert_eq!(key_to_action(repeat, &keys), Action::DecBy1);
+    }
+
+    #[test]
     fn legacy_duplicate_bindings_resolve_in_check_order() {
-        // The lookup is a fixed if/else chain: DecBy1 is checked before Quit, so
+        // The lookup walks KeyField::ALL: DecBy1 is checked before Quit, so
         // binding the same character twice keeps the first action.
         let keys = KeyConfig {
-            quit: 'a',
+            quit: ch('a'),
             ..KeyConfig::default()
         };
 

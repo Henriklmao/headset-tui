@@ -3,8 +3,9 @@
 //! The editor is a small form rendered as a modal over the main screen. It owns
 //! a copy of the configuration, so cancelling never touches the file on disk.
 
-use crate::config::{Config, KeyField, normalise_binding};
+use crate::config::{Config, KeyField};
 use crate::headset::SIDETONE_MAX;
+use crate::keybinding::KeyBinding;
 use crossterm::event::{KeyCode, KeyEvent};
 
 /// One selectable row in the editor.
@@ -40,21 +41,14 @@ pub struct ConfigEditor {
 }
 
 impl ConfigEditor {
-    /// Rows in display order.
-    pub const ROWS: [Row; 12] = [
-        Row::DefaultSidetone,
-        Row::Key(KeyField::Dec1),
-        Row::Key(KeyField::Dec10),
-        Row::Key(KeyField::Inc1),
-        Row::Key(KeyField::Inc10),
-        Row::Key(KeyField::Full),
-        Row::Key(KeyField::None),
-        Row::Key(KeyField::Config),
-        Row::Key(KeyField::Verbose),
-        Row::Key(KeyField::Quit),
-        Row::Save,
-        Row::Cancel,
-    ];
+    /// Rows in display order, built from the single key field table.
+    pub fn rows() -> Vec<Row> {
+        let mut rows = vec![Row::DefaultSidetone];
+        rows.extend(KeyField::ALL.iter().copied().map(Row::Key));
+        rows.push(Row::Save);
+        rows.push(Row::Cancel);
+        rows
+    }
 
     pub fn new(config: Config) -> Self {
         let original = config.clone();
@@ -78,7 +72,7 @@ impl ConfigEditor {
 
     /// The currently selected row.
     pub fn selected_row(&self) -> Row {
-        Self::ROWS[self.selected]
+        Self::rows()[self.selected]
     }
 
     /// Whether the sidetone value is currently being typed.
@@ -97,11 +91,11 @@ impl ConfigEditor {
     }
 
     fn next(&mut self) {
-        self.selected = (self.selected + 1) % Self::ROWS.len();
+        self.selected = (self.selected + 1) % Self::rows().len();
     }
 
     fn previous(&mut self) {
-        self.selected = (self.selected + Self::ROWS.len() - 1) % Self::ROWS.len();
+        self.selected = (self.selected + Self::rows().len() - 1) % Self::rows().len();
     }
 
     /// Apply one key press to the form.
@@ -124,7 +118,7 @@ impl ConfigEditor {
                 EditorOutcome::Continue
             }
             KeyCode::End => {
-                self.selected = Self::ROWS.len() - 1;
+                self.selected = Self::rows().len() - 1;
                 EditorOutcome::Continue
             }
             KeyCode::Enter => self.activate(),
@@ -178,7 +172,7 @@ impl ConfigEditor {
                 }
             }
             Row::Key(field) => {
-                let key = normalise_binding(character);
+                let key = KeyBinding::from_char(character);
                 match self.config.keys.binding_available(field, key) {
                     Ok(()) => {
                         field.set(&mut self.config.keys, key);
@@ -283,6 +277,7 @@ impl ConfigEditor {
 mod tests {
     use super::*;
     use crate::config::KeyConfig;
+    use crate::keybinding::SpecialKey;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -293,12 +288,16 @@ mod tests {
         press(KeyCode::Char(value))
     }
 
+    fn ch(character: char) -> KeyBinding {
+        KeyBinding::Char(character)
+    }
+
     fn editor() -> ConfigEditor {
         ConfigEditor::new(Config::default())
     }
 
     fn select(editor: &mut ConfigEditor, row: Row) {
-        editor.selected = ConfigEditor::ROWS
+        editor.selected = ConfigEditor::rows()
             .iter()
             .position(|candidate| *candidate == row)
             .expect("row exists");
@@ -318,10 +317,15 @@ mod tests {
 
     #[test]
     fn rows_are_in_the_expected_order() {
-        assert_eq!(ConfigEditor::ROWS[0], Row::DefaultSidetone);
-        assert_eq!(ConfigEditor::ROWS[1], Row::Key(KeyField::Dec1));
-        assert_eq!(ConfigEditor::ROWS[10], Row::Save);
-        assert_eq!(ConfigEditor::ROWS[11], Row::Cancel);
+        let rows = ConfigEditor::rows();
+
+        assert_eq!(rows[0], Row::DefaultSidetone);
+        assert_eq!(rows[1], Row::Key(KeyField::Dec1));
+        assert_eq!(rows[1 + KeyField::ALL.len()], Row::Save);
+        assert_eq!(rows[2 + KeyField::ALL.len()], Row::Cancel);
+        for (index, field) in KeyField::ALL.iter().enumerate() {
+            assert_eq!(rows[index + 1], Row::Key(*field));
+        }
     }
 
     #[test]
@@ -386,7 +390,7 @@ mod tests {
 
         editor.handle_key(character('z'));
 
-        assert_eq!(editor.config.keys.dec1, 'z');
+        assert_eq!(editor.config.keys.dec1, ch('z'));
         assert!(editor.is_dirty());
     }
 
@@ -397,7 +401,7 @@ mod tests {
 
         editor.handle_key(character('X'));
 
-        assert_eq!(editor.config.keys.inc1, 'x');
+        assert_eq!(editor.config.keys.inc1, ch('x'));
     }
 
     #[test]
@@ -407,7 +411,10 @@ mod tests {
 
         editor.handle_key(character(' '));
 
-        assert_eq!(editor.config.keys.full, ' ');
+        assert_eq!(
+            editor.config.keys.full,
+            KeyBinding::Special(SpecialKey::Space)
+        );
     }
 
     #[test]
@@ -417,7 +424,7 @@ mod tests {
 
         editor.handle_key(character('\u{1}'));
 
-        assert_eq!(editor.config.keys.dec1, 'a');
+        assert_eq!(editor.config.keys.dec1, ch('a'));
         assert!(!editor.is_dirty());
     }
 
@@ -428,8 +435,8 @@ mod tests {
 
         editor.handle_key(character('z'));
 
-        assert_eq!(editor.config.keys.dec10, 's');
-        assert_eq!(editor.config.keys.inc1, 'd');
+        assert_eq!(editor.config.keys.dec10, ch('s'));
+        assert_eq!(editor.config.keys.inc1, ch('d'));
     }
 
     #[test]
@@ -449,8 +456,8 @@ mod tests {
 
         editor.handle_key(character('a'));
 
-        assert_eq!(editor.config.keys.quit, 'q');
-        assert_eq!(editor.config.keys.dec1, 'a');
+        assert_eq!(editor.config.keys.quit, ch('q'));
+        assert_eq!(editor.config.keys.dec1, ch('a'));
         assert_eq!(
             editor.message.as_deref(),
             Some("quit: 'a' is already bound to dec1")
@@ -465,10 +472,10 @@ mod tests {
 
         editor.handle_key(character('j'));
 
-        assert_eq!(editor.config.keys.quit, 'q');
+        assert_eq!(editor.config.keys.quit, ch('q'));
         assert_eq!(
             editor.message.as_deref(),
-            Some("quit: 'j' is reserved for sidetone control")
+            Some("quit: 'j' is reserved for a fixed shortcut")
         );
         assert!(!editor.is_dirty());
     }
@@ -483,14 +490,14 @@ mod tests {
 
         editor.handle_key(character('z'));
 
-        assert_eq!(editor.config.keys.quit, 'z');
+        assert_eq!(editor.config.keys.quit, ch('z'));
         assert_eq!(editor.message, None);
     }
 
     #[test]
     fn an_invalid_config_cannot_be_saved() {
         let mut config = Config::default();
-        config.keys.dec10 = 'a';
+        config.keys.dec10 = ch('a');
         let mut editor = ConfigEditor::new(config);
 
         assert_eq!(
@@ -508,7 +515,7 @@ mod tests {
     fn fixing_one_conflict_keeps_other_conflicts_visible() {
         let config = Config {
             keys: KeyConfig {
-                dec1: 'h',
+                dec1: ch('h'),
                 ..KeyConfig::default()
             },
             ..Config::default()
@@ -519,7 +526,7 @@ mod tests {
         editor.handle_key(character('z'));
         assert_eq!(
             editor.message.as_deref(),
-            Some("dec1: 'h' is reserved for sidetone control")
+            Some("dec1: 'h' is reserved for a fixed shortcut")
         );
 
         select(&mut editor, Row::Key(KeyField::Dec1));
@@ -530,7 +537,7 @@ mod tests {
     #[test]
     fn fixing_a_loaded_conflict_allows_saving() {
         let mut config = Config::default();
-        config.keys.dec10 = 'a';
+        config.keys.dec10 = ch('a');
         let mut editor = ConfigEditor::new(config);
 
         select(&mut editor, Row::Key(KeyField::Dec10));
@@ -670,7 +677,7 @@ mod tests {
         let outcome = editor.handle_key(press(KeyCode::Enter));
 
         match outcome {
-            EditorOutcome::Save(config) => assert_eq!(config.keys.dec1, 'z'),
+            EditorOutcome::Save(config) => assert_eq!(config.keys.dec1, ch('z')),
             other => panic!("expected Save, got {other:?}"),
         }
     }
@@ -701,7 +708,7 @@ mod tests {
         editor.handle_key(character('z'));
 
         match editor.handle_key(press(KeyCode::F(2))) {
-            EditorOutcome::Save(config) => assert_eq!(config.keys.dec1, 'z'),
+            EditorOutcome::Save(config) => assert_eq!(config.keys.dec1, ch('z')),
             other => panic!("expected Save, got {other:?}"),
         }
     }
