@@ -103,6 +103,16 @@ pub struct UiState {
     pub mode: Mode,
     /// Sidetone levels assigned to the fixed keys `1`-`5`.
     pub presets: [u8; 5],
+    /// Capabilities reported by the current device.
+    pub capabilities: Vec<String>,
+    /// Whether the microphone is currently muted, when reported.
+    pub mic_muted: Option<bool>,
+    /// Whether the boom microphone is attached, when reported.
+    pub mic_attached: Option<bool>,
+    /// Chat-mix balance (0-128), when reported.
+    pub chatmix: Option<u8>,
+    /// Locally remembered lights state (there is no status read for lights).
+    pub lights_on: bool,
     /// Last failure reported by the headset backend, if any.
     pub last_error: Option<String>,
 }
@@ -121,6 +131,11 @@ impl UiState {
             verbose_mode: false,
             mode,
             presets: default_presets(),
+            capabilities: Vec::new(),
+            mic_muted: None,
+            mic_attached: None,
+            chatmix: None,
+            lights_on: false,
             last_error: None,
         }
     }
@@ -132,6 +147,7 @@ pub enum Outcome {
     Continue,
     Quit,
     OpenConfig,
+    OpenDevice,
     OpenHelp,
 }
 
@@ -146,6 +162,10 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.time_to_full_min = status.time_to_full_min;
             state.has_sidetone = status.has_sidetone;
             state.sidetone_reported = status.sidetone_level.is_some();
+            state.capabilities = status.capabilities;
+            state.mic_muted = status.mic_muted;
+            state.mic_attached = status.mic_attached;
+            state.chatmix = status.chatmix;
 
             // Only devices that can report the level update the gauge; on all
             // others the level last set through this app stays visible.
@@ -161,6 +181,10 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.device_name = "Unknown Device".to_string();
             state.has_sidetone = false;
             state.sidetone_reported = false;
+            state.capabilities.clear();
+            state.mic_muted = None;
+            state.mic_attached = None;
+            state.chatmix = None;
         }
     }
 }
@@ -182,6 +206,7 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
         Action::SetPreset(index) => set_preset(state, writer, index),
         Action::ToggleVerbose => state.verbose_mode = !state.verbose_mode,
         Action::Config => return Outcome::OpenConfig,
+        Action::Device => return Outcome::OpenDevice,
         Action::Help => return Outcome::OpenHelp,
         Action::Quit => return Outcome::Quit,
         Action::None => {}
@@ -391,6 +416,25 @@ pub fn save_toggle_state(path: &Path, on: bool) -> io::Result<()> {
     std::fs::write(path, if on { "on" } else { "off" })
 }
 
+/// Read the locally remembered lights state; a missing or invalid file is off.
+pub fn lights_state(path: &Path) -> bool {
+    toggle_state(path)
+}
+
+/// Persist the locally remembered lights state.
+pub fn save_lights_state(path: &Path, on: bool) -> io::Result<()> {
+    save_toggle_state(path, on)
+}
+
+/// Write the lights state from the device modal and persist it on success.
+///
+/// On a backend failure the cache file is left untouched. The returned error
+/// text is suitable for the modal message and `last_error`.
+pub fn write_lights(headset: &dyn Headset, on: bool, lights_path: &Path) -> Result<(), String> {
+    headset.set_lights(on).map_err(|err| err.to_string())?;
+    save_lights_state(lights_path, on).map_err(|err| format!("could not save lights state: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +512,11 @@ mod tests {
         assert!(!state.verbose_mode);
         assert_eq!(state.mode, Mode::Normal);
         assert_eq!(state.presets, [0, 32, 64, 96, 128]);
+        assert!(state.capabilities.is_empty());
+        assert_eq!(state.mic_muted, None);
+        assert_eq!(state.mic_attached, None);
+        assert_eq!(state.chatmix, None);
+        assert!(!state.lights_on);
         assert_eq!(state.last_error, None);
     }
 
@@ -661,6 +710,152 @@ mod tests {
         assert_eq!(state.battery_state, BatteryState::Unavailable);
         assert_eq!(state.device_name, "Unknown Device");
         assert!(!state.has_sidetone);
+    }
+
+    #[test]
+    fn apply_status_copies_device_capabilities_and_readings() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.capabilities = vec!["lights".to_string(), "chatmix".to_string()];
+        status.mic_muted = Some(true);
+        status.mic_attached = Some(false);
+        status.chatmix = Some(64);
+
+        apply_status(&mut state, Ok(status));
+
+        assert_eq!(state.capabilities, vec!["lights", "chatmix"]);
+        assert!(
+            state
+                .capabilities
+                .iter()
+                .any(|capability| capability == "lights")
+        );
+        assert!(
+            !state
+                .capabilities
+                .iter()
+                .any(|capability| capability == "anc")
+        );
+        assert_eq!(state.mic_muted, Some(true));
+        assert_eq!(state.mic_attached, Some(false));
+        assert_eq!(state.chatmix, Some(64));
+    }
+
+    #[test]
+    fn apply_status_error_clears_device_capabilities_and_readings() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.capabilities = vec!["lights".to_string(), "chatmix".to_string()];
+        status.mic_muted = Some(true);
+        status.mic_attached = Some(true);
+        status.chatmix = Some(64);
+        apply_status(&mut state, Ok(status));
+
+        apply_status(&mut state, Err(HeadsetError::NoDevice));
+
+        assert!(state.capabilities.is_empty());
+        assert_eq!(state.mic_muted, None);
+        assert_eq!(state.mic_attached, None);
+        assert_eq!(state.chatmix, None);
+    }
+
+    #[test]
+    fn apply_status_keeps_the_locally_remembered_lights_state() {
+        let mut state = ui_state(10);
+        state.lights_on = true;
+
+        apply_status(&mut state, Ok(status(true)));
+
+        // Status responses have no lights reading, so the local state survives
+        // the periodic refresh after a successful modal write.
+        assert!(state.lights_on);
+    }
+
+    #[test]
+    fn apply_status_without_readings_leaves_them_unknown() {
+        let mut state = ui_state(10);
+        state.mic_muted = Some(true);
+        state.mic_attached = Some(true);
+        state.chatmix = Some(64);
+
+        apply_status(&mut state, Ok(status(true)));
+
+        assert_eq!(state.mic_muted, None);
+        assert_eq!(state.mic_attached, None);
+        assert_eq!(state.chatmix, None);
+    }
+
+    // -- lights state ------------------------------------------------------
+
+    #[test]
+    fn lights_state_missing_file_is_off() {
+        let dir = temp_dir();
+
+        assert!(!lights_state(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn lights_state_reads_on_and_off() {
+        let dir = temp_dir();
+        let path = dir.path().join("lights");
+
+        std::fs::write(&path, "on").unwrap();
+        assert!(lights_state(&path));
+
+        std::fs::write(&path, "off").unwrap();
+        assert!(!lights_state(&path));
+    }
+
+    #[test]
+    fn save_lights_state_round_trips_and_creates_directories() {
+        let dir = temp_dir();
+        let path = dir.path().join("nested").join("lights");
+
+        save_lights_state(&path, true).unwrap();
+        assert_eq!(read(&path), "on");
+        assert!(lights_state(&path));
+
+        save_lights_state(&path, false).unwrap();
+        assert_eq!(read(&path), "off");
+        assert!(!lights_state(&path));
+    }
+
+    #[test]
+    fn write_lights_calls_the_backend_and_persists_success() {
+        let dir = temp_dir();
+        let path = dir.path().join("lights");
+        let headset = MockHeadset::available();
+
+        write_lights(&headset, true, &path).unwrap();
+
+        assert_eq!(*headset.lights_calls.borrow(), vec![true]);
+        assert_eq!(read(&path), "on");
+    }
+
+    #[test]
+    fn write_lights_backend_failure_leaves_the_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("lights");
+        std::fs::write(&path, "off").unwrap();
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+
+        let error = write_lights(&headset, true, &path).unwrap_err();
+
+        assert!(error.contains("headsetcontrol exited with status 1"));
+        assert_eq!(*headset.lights_calls.borrow(), vec![true]);
+        assert_eq!(read(&path), "off");
+    }
+
+    #[test]
+    fn write_lights_missing_cache_is_not_created_on_failure() {
+        let dir = temp_dir();
+        let path = dir.path().join("lights");
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+
+        assert!(write_lights(&headset, true, &path).is_err());
+        assert!(!path.exists());
     }
 
     // -- apply_action: level changes ---------------------------------------
@@ -1277,6 +1472,18 @@ mod tests {
         let outcome = apply_action(Action::Config, &mut state, &headset);
 
         assert_eq!(outcome, Outcome::OpenConfig);
+        assert!(headset.calls().is_empty());
+        assert_eq!(state, ui_state(10));
+    }
+
+    #[test]
+    fn device_opens_device_modal_without_backend_calls() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+
+        let outcome = apply_action(Action::Device, &mut state, &headset);
+
+        assert_eq!(outcome, Outcome::OpenDevice);
         assert!(headset.calls().is_empty());
         assert_eq!(state, ui_state(10));
     }

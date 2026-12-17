@@ -2,6 +2,7 @@ mod app;
 mod cli;
 mod config;
 mod config_editor;
+mod device_editor;
 mod headset;
 mod input;
 mod keybinding;
@@ -23,6 +24,7 @@ use app::{Outcome, SidetoneChange, UiState};
 use cli::{Cli, Command, Mode};
 use config::KeyConfig;
 use config_editor::{ConfigEditor, EditorOutcome};
+use device_editor::{DeviceEditor, DeviceOutcome};
 use headset::{DeviceId, Headset, HeadsetControl};
 use input::Action;
 
@@ -147,6 +149,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let mut config = config::load(mode);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
+    let lights_state_path = config::lights_state_path(mode);
     let explicit = config::resolve_device(device, &config);
     let (headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
 
@@ -162,6 +165,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let initial = app::initial_level(reported, saved, config.default_sidetone);
 
     let mut state = UiState::new(initial, mode);
+    state.lights_on = app::lights_state(&lights_state_path);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
 
@@ -202,6 +206,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         &headset,
         &level_path,
         &state_path,
+        &lights_state_path,
     );
 
     // Restore terminal
@@ -219,9 +224,11 @@ fn run_app(
     headset: &dyn Headset,
     level_path: &Path,
     state_path: &Path,
+    lights_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
     let mut editor: Option<ConfigEditor> = None;
+    let mut device_editor: Option<DeviceEditor> = None;
     let mut help_open = false;
     let mut writer = app::SidetoneWriter::new(state.sidetone);
     let mut pending_since: Option<Instant> = None;
@@ -231,6 +238,8 @@ fn run_app(
         terminal.draw(|frame| {
             if help_open {
                 ui::draw_with_help(frame, state, keys, editor.as_ref(), true);
+            } else if device_editor.is_some() {
+                ui::draw_with_device(frame, state, keys, editor.as_ref(), device_editor.as_ref());
             } else {
                 ui::draw_with_modal(frame, state, keys, editor.as_ref());
             }
@@ -307,6 +316,41 @@ fn run_app(
             continue;
         }
 
+        // The device controls modal owns the keyboard like the config modal.
+        // Status refreshes are paused until it closes.
+        if device_editor.is_some() {
+            let outcome = match (device_editor.as_mut(), key) {
+                (Some(active), Some(key)) => active.handle_key(key),
+                _ => DeviceOutcome::Continue,
+            };
+
+            match outcome {
+                DeviceOutcome::Continue => {}
+                DeviceOutcome::Close => {
+                    device_editor = None;
+                    last_refresh = Instant::now();
+                }
+                DeviceOutcome::SetLights(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_lights(headset, on, lights_path) {
+                            Ok(()) => {
+                                active.lights_on = on;
+                                active.message = None;
+                                state.lights_on = on;
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+            }
+
+            continue;
+        }
+
         // The help overlay owns the keyboard while open: only the closing
         // keys have an effect, everything else is ignored.
         if help_open {
@@ -364,6 +408,12 @@ fn run_app(
                 pending_since = None;
                 last_change = None;
                 editor = Some(ConfigEditor::new(config::load(state.mode)));
+            }
+            Outcome::OpenDevice => {
+                writer.flush(state, headset);
+                pending_since = None;
+                last_change = None;
+                device_editor = Some(DeviceEditor::from_state(state));
             }
             Outcome::OpenHelp => {
                 writer.flush(state, headset);

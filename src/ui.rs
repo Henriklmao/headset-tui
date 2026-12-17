@@ -1,6 +1,7 @@
 use crate::app::{UiState, format_minutes};
 use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::config_editor::{ConfigEditor, Row};
+use crate::device_editor::{DeviceEditor, DeviceRow};
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
     Frame,
@@ -16,7 +17,7 @@ pub fn draw_with_modal(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
 ) {
-    draw_with_help(f, state, keys, editor, false);
+    draw_with_overlays(f, state, keys, editor, false, None);
 }
 
 /// Draw the main screen with the optional configuration modal and help
@@ -27,6 +28,28 @@ pub fn draw_with_help(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
     show_help: bool,
+) {
+    draw_with_overlays(f, state, keys, editor, show_help, None);
+}
+
+/// Draw the main screen with the optional device controls modal.
+pub fn draw_with_device(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    device: Option<&DeviceEditor>,
+) {
+    draw_with_overlays(f, state, keys, editor, false, device);
+}
+
+fn draw_with_overlays(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    show_help: bool,
+    device: Option<&DeviceEditor>,
 ) {
     let status_height = if state.verbose_mode { 9 } else { 5 };
     let chunks = Layout::default()
@@ -194,24 +217,34 @@ pub fn draw_with_help(
         format!("[{}] None", key_label(keys.none)),
         format!("[{}] Verbose", key_label(keys.verbose)),
         format!("[{}] Config", key_label(keys.config)),
+        format!("[{}] Device", key_label(keys.device)),
         format!("[{}] Help", key_label(keys.help)),
         format!("[{}] Quit", key_label(keys.quit)),
     ];
-    let spaced = groups.join(" ");
-    let first_line = if spaced.chars().count() <= chunks[3].width as usize {
-        spaced
-    } else {
-        // Drop the gaps between groups so the full footer still fits at 100
-        // columns (the layout margin leaves 98).
-        groups.concat()
-    };
-    let preset_values = format_presets(&state.presets.map(|value| value.min(SIDETONE_MAX)));
-    let help_text = format!(
-        "{first_line}\n\
-         ←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10   1-5 Presets: {preset_values}",
-    );
+    let footer_width = chunks[3].width as usize;
+    let mut help_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for group in groups {
+        if current.is_empty() {
+            current = group;
+        } else if current.chars().count() + 1 + group.chars().count() <= footer_width {
+            current.push(' ');
+            current.push_str(&group);
+        } else {
+            help_lines.push(current);
+            current = group;
+        }
+    }
+    if !current.is_empty() {
+        help_lines.push(current);
+    }
 
-    let help = Paragraph::new(help_text)
+    let preset_values = format_presets(&state.presets.map(|value| value.min(SIDETONE_MAX)));
+    help_lines.push(format!(
+        "←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10   1-5 Presets: {preset_values}"
+    ));
+
+    let help = Paragraph::new(help_lines.join("\n"))
         .alignment(Alignment::Center)
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, chunks[3]);
@@ -222,6 +255,10 @@ pub fn draw_with_help(
 
     if let Some(editor) = editor {
         draw_config_modal(f, editor);
+    }
+
+    if let Some(device) = device {
+        draw_device_modal(f, state, device);
     }
 }
 
@@ -261,7 +298,7 @@ fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5]) {
     let width = (content_width + 4)
         .max(44)
         .min(area.width.saturating_sub(4));
-    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(1));
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -425,6 +462,140 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Draw the device controls modal centered over the main screen.
+fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
+    let area = f.area();
+    let rows = editor.rows();
+    let width = area.width.saturating_sub(4).min(78);
+    let content_rows = rows.len().max(1);
+    let height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, popup);
+
+    let device_name = if editor.device_name.is_empty() {
+        "Unknown Device"
+    } else {
+        editor.device_name.as_str()
+    };
+    let title = format!(" Device controls — {device_name} ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let message = editor.message.as_ref().or(state.last_error.as_ref());
+    let message_lines = usize::from(message.is_some());
+    let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
+    let total = rows.len();
+    let selected = if total == 0 {
+        0
+    } else {
+        editor.selected().min(total - 1)
+    };
+    let scrolling = total > list_height;
+    let content_height = if scrolling {
+        list_height.saturating_sub(2).max(1)
+    } else {
+        total.max(1)
+    };
+
+    let mut start = 0usize;
+    if scrolling && selected >= content_height {
+        start = selected + 1 - content_height;
+    }
+    if scrolling {
+        start = start.min(total.saturating_sub(content_height));
+    }
+    if scrolling && selected < start {
+        start = selected;
+    }
+    let end = (start + content_height).min(total);
+    let show_up = scrolling && start > 0;
+    let show_down = scrolling && end < total;
+    let draw_indicators = scrolling && list_height >= 3;
+
+    let mut lines = Vec::new();
+    let indicator_style = Style::default().fg(Color::DarkGray);
+
+    if draw_indicators {
+        let top = if show_up { "▲ more up" } else { "" };
+        lines.push(Line::from(Span::styled(top, indicator_style)));
+    }
+
+    if rows.is_empty() {
+        lines.push(Line::from("No device controls available"));
+    } else {
+        for (index, row) in rows.iter().enumerate().skip(start).take(end - start) {
+            let is_selected = index == selected;
+            let line_style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+
+            let text = match row {
+                DeviceRow::Lights => {
+                    format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
+                }
+                DeviceRow::Mic => format!(
+                    "Mic: {}",
+                    match editor.mic_muted {
+                        Some(true) => "muted",
+                        Some(false) => "unmuted",
+                        None => "unknown",
+                    }
+                ),
+                DeviceRow::MicAttached => format!(
+                    "Mic attached: {}",
+                    match editor.mic_attached {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "unknown",
+                    }
+                ),
+                DeviceRow::Chatmix => format!(
+                    "Chatmix: {}/128",
+                    editor.chatmix.unwrap_or(0).min(SIDETONE_MAX)
+                ),
+            };
+
+            let padded = format!("{text:<width$}", width = inner.width as usize);
+            lines.push(Line::from(Span::styled(padded, line_style)));
+        }
+    }
+
+    if draw_indicators {
+        let bottom = if show_down { "▼ more down" } else { "" };
+        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+    }
+
+    if let Some(message) = message {
+        lines.push(Line::from(Span::styled(
+            message.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "↑/↓/Tab select • Home/End jump • Enter/Space toggle",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Esc close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +646,21 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| draw_with_modal(frame, state, keys, Some(editor)))
+            .expect("draw should succeed");
+
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    fn render_with_device(
+        state: &UiState,
+        editor: &DeviceEditor,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_with_device(frame, state, &KeyConfig::default(), None, Some(editor)))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -549,6 +735,7 @@ mod tests {
             none: ch('u'),
             quit: ch('x'),
             config: ch('y'),
+            device: ch('m'),
             verbose: ch('h'),
             help: ch('?'),
         }
@@ -880,6 +1067,7 @@ mod tests {
             "Set sidetone to full (128) (full):",
             "Set sidetone to none (0) (none):",
             "Open configuration menu (config):",
+            "Open device controls (device):",
             "Toggle verbose mode (verbose):",
             "Show key help (help):",
             "Quit the application (quit):",
@@ -990,6 +1178,7 @@ mod tests {
             "[E] None",
             "[V] Verbose",
             "[C] Config",
+            "[M] Device",
             "[?] Help",
             "[Q] Quit",
         ] {
@@ -1055,6 +1244,7 @@ mod tests {
             "[E] None",
             "[V] Verbose",
             "[C] Config",
+            "[M] Device",
             "[?] Help",
             "[Q] Quit",
             "↑/k +10",
@@ -1105,6 +1295,138 @@ mod tests {
         assert!(!rendered.contains("[?] Help"), "{rendered}");
     }
 
+    // -- device controls modal ---------------------------------------------
+
+    #[test]
+    fn device_modal_shows_the_device_name_and_capable_rows() {
+        let editor = DeviceEditor::new(
+            "Test Device",
+            vec!["lights".to_string()],
+            Some(true),
+            Some(false),
+            Some(64),
+            false,
+        );
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Device controls",
+            "Test Device",
+            "Lights: Off",
+            "Mic: muted",
+            "Mic attached: no",
+            "Chatmix: 64/128",
+            "Esc close",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_hides_unsupported_rows_and_shows_empty_message() {
+        let editor = DeviceEditor::new("Bare Device", Vec::new(), None, None, None, false);
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("No device controls available"));
+        assert!(rendered.contains("Bare Device"));
+        assert!(!rendered.contains("Lights:"));
+        assert!(!rendered.contains("Mic:"));
+        assert!(!rendered.contains("Chatmix:"));
+    }
+
+    #[test]
+    fn device_modal_only_shows_lights_for_the_corsair_style_device() {
+        let editor = DeviceEditor::new(
+            "CORSAIR HS70",
+            vec!["lights".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Lights: Off"));
+        assert!(!rendered.contains("Mic:"));
+        assert!(!rendered.contains("Chatmix:"));
+    }
+
+    #[test]
+    fn device_modal_shows_on_and_unmuted_states() {
+        let editor = DeviceEditor::new(
+            "Test Device",
+            Vec::new(),
+            Some(false),
+            Some(true),
+            None,
+            true,
+        );
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Mic: unmuted"));
+        assert!(rendered.contains("Mic attached: yes"));
+        assert!(!rendered.contains("Lights:"));
+    }
+
+    #[test]
+    fn device_modal_shows_modal_and_state_errors() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["lights".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+        editor.message = Some("modal write failed".to_string());
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("modal write failed"));
+
+        let mut state = state();
+        state.last_error = Some("status write failed".to_string());
+        editor.message = None;
+        let rendered = render_with_device(&state, &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("status write failed"));
+    }
+
+    #[test]
+    fn device_modal_renders_in_a_small_terminal() {
+        let editor = DeviceEditor::new(
+            "Test Device",
+            vec!["lights".to_string()],
+            Some(false),
+            Some(true),
+            Some(64),
+            false,
+        );
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+
+        assert!(rendered.contains("Device controls"));
+        assert!(rendered.contains("Lights: Off"));
+        assert!(rendered.contains("Esc close"));
+    }
+
+    #[test]
+    fn device_modal_scrolls_to_the_selected_row_in_a_tiny_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["lights".to_string()],
+            Some(false),
+            Some(true),
+            Some(64),
+            false,
+        );
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 9);
+
+        assert!(rendered.contains("Chatmix: 64/128"));
+        assert!(rendered.contains("more up"));
+        assert!(!rendered.contains("Lights: Off"));
+    }
+
     // -- help overlay ------------------------------------------------------
 
     #[test]
@@ -1125,6 +1447,7 @@ mod tests {
             "Decrease sidetone by 1",
             "Increase sidetone by 10",
             "Open configuration menu",
+            "Open device controls",
             "Show key help",
             "Quit the application",
             "captures a key",
