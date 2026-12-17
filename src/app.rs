@@ -91,6 +91,10 @@ pub struct UiState {
     /// Battery percentage, or `None` when it cannot be read.
     pub battery: Option<i32>,
     pub battery_state: BatteryState,
+    /// Estimated minutes until the battery is empty, when reported.
+    pub time_to_empty_min: Option<u32>,
+    /// Estimated minutes until the battery is full, when reported.
+    pub time_to_full_min: Option<u32>,
     pub device_name: String,
     pub has_sidetone: bool,
     /// Whether the level shown was read from the device instead of remembered.
@@ -109,6 +113,8 @@ impl UiState {
             sidetone: sidetone.min(SIDETONE_MAX),
             battery: None,
             battery_state: BatteryState::Unavailable,
+            time_to_empty_min: None,
+            time_to_full_min: None,
             device_name: String::new(),
             has_sidetone: true,
             sidetone_reported: false,
@@ -136,6 +142,8 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.device_name = status.device_name;
             state.battery = Some(status.battery_level);
             state.battery_state = status.battery_state;
+            state.time_to_empty_min = status.time_to_empty_min;
+            state.time_to_full_min = status.time_to_full_min;
             state.has_sidetone = status.has_sidetone;
             state.sidetone_reported = status.sidetone_level.is_some();
 
@@ -148,6 +156,8 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
         Err(_) => {
             state.battery = None;
             state.battery_state = BatteryState::Unavailable;
+            state.time_to_empty_min = None;
+            state.time_to_full_min = None;
             state.device_name = "Unknown Device".to_string();
             state.has_sidetone = false;
             state.sidetone_reported = false;
@@ -386,6 +396,8 @@ mod tests {
             device_name: "HyperX Cloud".to_string(),
             battery_level: 73,
             battery_state: BatteryState::Good,
+            time_to_empty_min: None,
+            time_to_full_min: None,
             has_sidetone,
             sidetone_level: None,
         }
@@ -427,6 +439,8 @@ mod tests {
         assert_eq!(state.sidetone, 37);
         assert_eq!(state.battery, None);
         assert_eq!(state.battery_state, BatteryState::Unavailable);
+        assert_eq!(state.time_to_empty_min, None);
+        assert_eq!(state.time_to_full_min, None);
         assert_eq!(state.device_name, "");
         assert!(state.has_sidetone);
         assert!(!state.sidetone_reported);
@@ -473,6 +487,45 @@ mod tests {
 
         assert_eq!(state.battery, Some(73));
         assert_eq!(state.battery_state, BatteryState::Good);
+    }
+
+    #[test]
+    fn apply_status_copies_battery_time_estimates() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.time_to_empty_min = Some(144);
+        status.time_to_full_min = Some(302);
+
+        apply_status(&mut state, Ok(status));
+
+        assert_eq!(state.time_to_empty_min, Some(144));
+        assert_eq!(state.time_to_full_min, Some(302));
+    }
+
+    #[test]
+    fn apply_status_copies_missing_battery_time_estimates_as_none() {
+        let mut state = ui_state(10);
+        state.time_to_empty_min = Some(144);
+        state.time_to_full_min = Some(302);
+
+        apply_status(&mut state, Ok(status(true)));
+
+        assert_eq!(state.time_to_empty_min, None);
+        assert_eq!(state.time_to_full_min, None);
+    }
+
+    #[test]
+    fn apply_status_error_clears_battery_time_estimates() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.time_to_empty_min = Some(144);
+        status.time_to_full_min = Some(302);
+        apply_status(&mut state, Ok(status));
+
+        apply_status(&mut state, Err(HeadsetError::NoDevice));
+
+        assert_eq!(state.time_to_empty_min, None);
+        assert_eq!(state.time_to_full_min, None);
     }
 
     #[test]

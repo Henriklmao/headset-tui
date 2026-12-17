@@ -88,6 +88,8 @@ mod tests {
             device_name: "Test Device".to_string(),
             battery_level: level,
             battery_state: state,
+            time_to_empty_min: None,
+            time_to_full_min: None,
             has_sidetone: true,
             sidetone_level: None,
         }
