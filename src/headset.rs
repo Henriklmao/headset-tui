@@ -51,6 +51,10 @@ pub struct HeadsetStatus {
     pub device_name: String,
     pub battery_level: i32,
     pub battery_state: BatteryState,
+    /// Estimated minutes until the battery is empty, when reported.
+    pub time_to_empty_min: Option<u32>,
+    /// Estimated minutes until the battery is full, when reported.
+    pub time_to_full_min: Option<u32>,
     pub has_sidetone: bool,
     /// Sidetone level read back from the device, when the device can report it.
     ///
@@ -151,6 +155,44 @@ struct Device {
 struct Battery {
     status: String,
     level: i32,
+    /// HeadsetControl reports these as `time_to_empty_min`/`time_to_full_min`;
+    /// the shorter names are accepted as aliases for older or custom outputs.
+    #[serde(
+        default,
+        alias = "time_to_empty",
+        deserialize_with = "deserialize_optional_minutes"
+    )]
+    time_to_empty_min: Option<i64>,
+    #[serde(
+        default,
+        alias = "time_to_full",
+        deserialize_with = "deserialize_optional_minutes"
+    )]
+    time_to_full_min: Option<i64>,
+}
+
+/// Accept missing, null or malformed optional minute values without rejecting
+/// the whole status document. Negative values are treated as unavailable.
+fn deserialize_optional_minutes<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|v| v as i64)
+        }),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
+    value.and_then(|minutes| u32::try_from(minutes).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +215,8 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
             &device.battery.status,
             device.battery.level,
         ),
+        time_to_empty_min: non_negative_minutes(device.battery.time_to_empty_min),
+        time_to_full_min: non_negative_minutes(device.battery.time_to_full_min),
         has_sidetone: device
             .capabilities_str
             .iter()
@@ -250,6 +294,8 @@ pub mod mock {
                 device_name: "Test Device".to_string(),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
+                time_to_empty_min: None,
+                time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: None,
             }))
@@ -261,6 +307,8 @@ pub mod mock {
                 device_name: "Test Device".to_string(),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
+                time_to_empty_min: None,
+                time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: Some(level),
             }))
@@ -447,8 +495,128 @@ mod tests {
         assert_eq!(status.device_name, "Arctis Nova Pro Wireless");
         assert_eq!(status.battery_level, 82);
         assert_eq!(status.battery_state, BatteryState::Good);
+        assert_eq!(status.time_to_empty_min, None);
+        assert_eq!(status.time_to_full_min, None);
         assert!(status.has_sidetone);
         assert_eq!(status.sidetone_level, None);
+    }
+
+    #[test]
+    fn parse_status_reads_battery_time_estimates() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Timed Headset",
+              "battery": {
+                "status": "BATTERY_AVAILABLE",
+                "level": 42,
+                "time_to_empty_min": 144,
+                "time_to_full_min": 302
+              }
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert_eq!(status.time_to_empty_min, Some(144));
+        assert_eq!(status.time_to_full_min, Some(302));
+    }
+
+    #[test]
+    fn parse_status_accepts_short_battery_time_keys() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Legacy Timed Headset",
+              "battery": {
+                "status": "BATTERY_CHARGING",
+                "level": 50,
+                "time_to_empty": 60,
+                "time_to_full": 45
+              }
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert_eq!(status.time_to_empty_min, Some(60));
+        assert_eq!(status.time_to_full_min, Some(45));
+    }
+
+    #[test]
+    fn parse_status_ignores_negative_and_malformed_battery_times() {
+        for (empty, full, expected_empty, expected_full) in [
+            (-1, -1, None, None),
+            (0, 0, Some(0), Some(0)),
+            (144, -5, Some(144), None),
+        ] {
+            let json = format!(
+                r#"{{
+                  "devices": [
+                    {{
+                      "product": "Unusual Times",
+                      "battery": {{
+                        "status": "BATTERY_AVAILABLE",
+                        "level": 50,
+                        "time_to_empty_min": {empty},
+                        "time_to_full_min": {full}
+                      }}
+                    }}
+                  ]
+                }}"#
+            );
+
+            let status = parse_status(json.as_bytes()).unwrap();
+
+            assert_eq!(status.time_to_empty_min, expected_empty, "empty {empty}");
+            assert_eq!(status.time_to_full_min, expected_full, "full {full}");
+        }
+
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "String Times",
+              "battery": {
+                "status": "BATTERY_AVAILABLE",
+                "level": 50,
+                "time_to_empty_min": "45",
+                "time_to_full_min": "unknown"
+              }
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.time_to_empty_min, Some(45));
+        assert_eq!(status.time_to_full_min, None);
+
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Invalid Times",
+              "battery": {
+                "status": "BATTERY_AVAILABLE",
+                "level": 50,
+                "time_to_empty_min": {"unexpected": true},
+                "time_to_full_min": null
+              }
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.time_to_empty_min, None);
+        assert_eq!(status.time_to_full_min, None);
     }
 
     #[test]
@@ -844,6 +1012,8 @@ mod tests {
                 device_name: "Test Device".to_string(),
                 battery_level: 42,
                 battery_state: BatteryState::Medium,
+                time_to_empty_min: None,
+                time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: None,
             }

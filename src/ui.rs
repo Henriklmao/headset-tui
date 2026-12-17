@@ -1,4 +1,4 @@
-use crate::app::UiState;
+use crate::app::{UiState, format_minutes};
 use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::config_editor::{ConfigEditor, Row};
 use crate::headset::{BatteryState, SIDETONE_MAX};
@@ -69,9 +69,13 @@ pub fn draw_with_help(
         Color::Red
     };
 
+    let remaining = state
+        .time_to_empty_min
+        .map(|minutes| format!(" ({})", format_minutes(minutes)))
+        .unwrap_or_default();
     let mut battery_text = vec![match state.battery {
         Some(level) if level >= 0 => Line::from(vec![Span::styled(
-            format!("󰋎 Battery: {level}% - {}", state.device_name),
+            format!("󰋎 Battery: {level}% - {}{remaining}", state.device_name),
             Style::default().fg(battery_color),
         )]),
         _ => Line::from(vec![Span::styled(
@@ -130,6 +134,19 @@ pub fn draw_with_help(
             ),
             detail,
         )));
+        let mut timing_parts = Vec::new();
+        if let Some(minutes) = state.time_to_empty_min {
+            timing_parts.push(format!("Remaining: {}", format_minutes(minutes)));
+        }
+        if let Some(minutes) = state.time_to_full_min {
+            timing_parts.push(format!("Full in: {}", format_minutes(minutes)));
+        }
+        if !timing_parts.is_empty() {
+            battery_text.push(Line::from(Span::styled(
+                format!("  {}", timing_parts.join("   ")),
+                detail,
+            )));
+        }
     }
 
     if let Some(error) = &state.last_error {
@@ -565,6 +582,36 @@ mod tests {
     }
 
     #[test]
+    fn battery_line_shows_compact_remaining_time_when_present() {
+        let mut state = state();
+        state.time_to_empty_min = Some(144);
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(rendered.contains("Battery: 42% - Test Device"));
+        assert!(rendered.contains("Battery: 42% - Test Device (2h 24m)"));
+    }
+
+    #[test]
+    fn battery_line_omits_remaining_time_when_missing() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        assert!(rendered.contains("Battery: 42% - Test Device"));
+        assert!(!rendered.contains("(2h"));
+        assert!(!rendered.contains("Remaining:"));
+    }
+
+    #[test]
+    fn battery_line_shows_zero_remaining_time() {
+        let mut state = state();
+        state.time_to_empty_min = Some(0);
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(rendered.contains("Battery: 42% - Test Device (0m)"));
+    }
+
+    #[test]
     fn battery_error_when_level_is_missing() {
         let mut state = state();
         state.battery = None;
@@ -760,6 +807,47 @@ mod tests {
         let rendered = render(&state, &KeyConfig::default());
 
         assert!(rendered.contains("Mode: Test"));
+    }
+
+    #[test]
+    fn verbose_mode_shows_battery_remaining_and_full_times() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.time_to_empty_min = Some(144);
+        state.time_to_full_min = Some(45);
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(rendered.contains("Remaining: 2h 24m"));
+        assert!(rendered.contains("Full in: 45m"));
+    }
+
+    #[test]
+    fn verbose_mode_shows_only_available_battery_time() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.time_to_empty_min = Some(144);
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Remaining: 2h 24m"));
+        assert!(!rendered.contains("Full in:"));
+
+        state.time_to_empty_min = None;
+        state.time_to_full_min = Some(45);
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Remaining:"));
+        assert!(rendered.contains("Full in: 45m"));
+    }
+
+    #[test]
+    fn verbose_mode_omits_battery_time_when_unavailable() {
+        let mut state = state();
+        state.verbose_mode = true;
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(!rendered.contains("Remaining:"));
+        assert!(!rendered.contains("Full in:"));
     }
 
     #[test]
