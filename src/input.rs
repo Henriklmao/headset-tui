@@ -135,6 +135,24 @@ fn fixed_action(key: &KeyEvent) -> Option<Action> {
     }
 }
 
+/// Whether a key press closes the help overlay.
+///
+/// The help overlay owns the keyboard while it is open: `Esc`, `Enter`, `?`
+/// or the configured help binding close it, and every other key is ignored.
+pub fn help_overlay_closes(key: KeyEvent, keys: &KeyConfig) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+
+    if !has_unsupported_modifiers(key.modifiers)
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?'))
+    {
+        return true;
+    }
+
+    key_to_action(key, keys) == Action::Help
+}
+
 /// Map a key event to an action.
 ///
 /// The arrow keys and `h`/`j`/`k`/`l` are fixed sidetone shortcuts. They win
@@ -534,6 +552,54 @@ mod tests {
             ),
             Action::None
         );
+    }
+
+    #[test]
+    fn help_overlay_closes_on_escape_question_mark_and_enter() {
+        let keys = KeyConfig::default();
+
+        for key in [
+            key(KeyCode::Esc),
+            press('?'),
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+            key(KeyCode::Enter),
+        ] {
+            assert!(help_overlay_closes(key, &keys), "{:?}", key.code);
+        }
+
+        for key in [
+            press('a'),
+            press('/'),
+            key(KeyCode::Left),
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT),
+        ] {
+            assert!(!help_overlay_closes(key, &keys), "{:?}", key.code);
+        }
+    }
+
+    #[test]
+    fn help_overlay_ignores_release_events() {
+        let release = KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        assert!(!help_overlay_closes(release, &KeyConfig::default()));
+    }
+
+    #[test]
+    fn help_overlay_closes_on_a_rebound_help_key() {
+        let keys = KeyConfig {
+            help: ch('g'),
+            ..KeyConfig::default()
+        };
+
+        assert!(help_overlay_closes(press('g'), &keys));
+        assert!(!help_overlay_closes(press('a'), &keys));
+        assert!(!help_overlay_closes(press('c'), &keys));
     }
 
     #[test]

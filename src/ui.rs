@@ -1,5 +1,5 @@
 use crate::app::UiState;
-use crate::config::KeyConfig;
+use crate::config::{KeyConfig, KeyField};
 use crate::config_editor::{ConfigEditor, Row};
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
@@ -15,6 +15,18 @@ pub fn draw_with_modal(
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
+) {
+    draw_with_help(f, state, keys, editor, false);
+}
+
+/// Draw the main screen with the optional configuration modal and help
+/// overlay.
+pub fn draw_with_help(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    show_help: bool,
 ) {
     let status_height = if state.verbose_mode { 9 } else { 5 };
     let chunks = Layout::default()
@@ -156,18 +168,29 @@ pub fn draw_with_modal(
 
     // Help text
     let key_label = |binding: crate::keybinding::KeyBinding| binding.to_string().to_uppercase();
+    let groups = [
+        format!("[{}] Dec-1", key_label(keys.dec1)),
+        format!("[{}] Dec-10", key_label(keys.dec10)),
+        format!("[{}] Inc-1", key_label(keys.inc1)),
+        format!("[{}] Inc-10", key_label(keys.inc10)),
+        format!("[{}] Full", key_label(keys.full)),
+        format!("[{}] None", key_label(keys.none)),
+        format!("[{}] Verbose", key_label(keys.verbose)),
+        format!("[{}] Config", key_label(keys.config)),
+        format!("[{}] Help", key_label(keys.help)),
+        format!("[{}] Quit", key_label(keys.quit)),
+    ];
+    let spaced = groups.join(" ");
+    let first_line = if spaced.chars().count() <= chunks[3].width as usize {
+        spaced
+    } else {
+        // Drop the gaps between groups so the full footer still fits at 100
+        // columns (the layout margin leaves 98).
+        groups.concat()
+    };
     let help_text = format!(
-        "[{}] Dec-1 [{}] Dec-10 [{}] Inc-1 [{}] Inc-10 [{}] Full [{}] None [{}] Verbose [{}] Config [{}] Quit\n\
+        "{first_line}\n\
          ←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10",
-        key_label(keys.dec1),
-        key_label(keys.dec10),
-        key_label(keys.inc1),
-        key_label(keys.inc10),
-        key_label(keys.full),
-        key_label(keys.none),
-        key_label(keys.verbose),
-        key_label(keys.config),
-        key_label(keys.quit),
     );
 
     let help = Paragraph::new(help_text)
@@ -175,9 +198,77 @@ pub fn draw_with_modal(
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, chunks[3]);
 
+    if show_help {
+        draw_help_overlay(f, keys);
+    }
+
     if let Some(editor) = editor {
         draw_config_modal(f, editor);
     }
+}
+
+/// Lines rendered inside the key help overlay.
+pub fn help_overlay_lines(keys: &KeyConfig) -> Vec<String> {
+    let mut lines = vec![
+        "Fixed shortcuts".to_string(),
+        "  ←/h/-   Decrease sidetone by 1".to_string(),
+        "  →/l/+   Increase sidetone by 1".to_string(),
+        "  ↓/j     Decrease sidetone by 10".to_string(),
+        "  ↑/k     Increase sidetone by 10".to_string(),
+        "  Esc     Quit".to_string(),
+        "Configured bindings".to_string(),
+    ];
+
+    for field in KeyField::ALL {
+        lines.push(format!("  {:<8} {}", field.get(keys), field.label()));
+    }
+
+    lines.push("Config: Enter captures a key, Esc cancels, duplicates swap.".to_string());
+    lines.push("Alt/Super combinations are unsupported. Esc / ? / Enter close.".to_string());
+
+    lines
+}
+
+/// Draw the key help overlay centered over the main screen.
+fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig) {
+    let area = f.area();
+    let lines = help_overlay_lines(keys);
+    let content_width = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let width = (content_width + 4)
+        .max(44)
+        .min(area.width.saturating_sub(4));
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Key help ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let heading = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let text: Vec<Line> = lines
+        .into_iter()
+        .map(|line| {
+            if line.starts_with("Fixed shortcuts") || line.starts_with("Configured bindings") {
+                Line::from(Span::styled(line, heading))
+            } else {
+                Line::from(line)
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text), inner);
 }
 
 /// Draw the configuration form centered over the main screen.
@@ -356,6 +447,16 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| draw_with_modal(frame, state, keys, Some(editor)))
+            .expect("draw should succeed");
+
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    fn render_with_help(state: &UiState, keys: &KeyConfig, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_with_help(frame, state, keys, None, true))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -680,6 +781,7 @@ mod tests {
             "Set sidetone to none (0) (none):",
             "Open configuration menu (config):",
             "Toggle verbose mode (verbose):",
+            "Show key help (help):",
             "Quit the application (quit):",
             "Save changes",
             "Cancel",
@@ -774,6 +876,7 @@ mod tests {
             "[E] None",
             "[V] Verbose",
             "[C] Config",
+            "[?] Help",
             "[Q] Quit",
         ] {
             assert!(
@@ -807,8 +910,24 @@ mod tests {
     fn help_footer_shortcuts_fit_at_the_documented_width() {
         let rendered = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 100, 24));
 
-        assert!(rendered.contains("↑/k +10"), "{rendered}");
-        assert!(rendered.contains("[Q] Quit"), "{rendered}");
+        for expected in [
+            "[A] Dec-1",
+            "[S] Dec-10",
+            "[D] Inc-1",
+            "[W] Inc-10",
+            "[F] Full",
+            "[E] None",
+            "[V] Verbose",
+            "[C] Config",
+            "[?] Help",
+            "[Q] Quit",
+            "↑/k +10",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "{expected:?} clipped at 100 columns:\n{rendered}"
+            );
+        }
     }
 
     #[test]
@@ -825,6 +944,7 @@ mod tests {
             "[U] None",
             "[H] Verbose",
             "[Y] Config",
+            "[?] Help",
             "[X] Quit",
         ] {
             assert!(rendered.contains(expected), "{expected:?} missing");
@@ -834,6 +954,80 @@ mod tests {
         for stale in ["[A] Dec-1", "[S] Dec-10", "[Q] Quit"] {
             assert!(!rendered.contains(stale), "{stale:?} should be gone");
         }
+    }
+
+    #[test]
+    fn help_footer_shows_a_rebound_help_key() {
+        let keys = KeyConfig {
+            help: ch('g'),
+            ..KeyConfig::default()
+        };
+        let rendered = buffer_to_string(&render_buffer(&state(), &keys, WIDE_WIDTH, HEIGHT));
+
+        assert!(rendered.contains("[G] Help"), "{rendered}");
+        assert!(!rendered.contains("[?] Help"), "{rendered}");
+    }
+
+    // -- help overlay ------------------------------------------------------
+
+    #[test]
+    fn help_overlay_lists_fixed_and_configured_bindings() {
+        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, HEIGHT);
+
+        for expected in [
+            "Key help",
+            "Fixed shortcuts",
+            "←/h/-",
+            "→/l/+",
+            "↓/j",
+            "↑/k",
+            "Esc",
+            "Configured bindings",
+            "Decrease sidetone by 1",
+            "Increase sidetone by 10",
+            "Open configuration menu",
+            "Show key help",
+            "Quit the application",
+            "captures a key",
+            "duplicates swap",
+            "Esc / ? / Enter close",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "{expected:?} missing from help overlay:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_overlay_uses_the_configured_bindings() {
+        let keys = KeyConfig {
+            dec1: ch('z'),
+            help: ch('g'),
+            ..KeyConfig::default()
+        };
+
+        let lines = help_overlay_lines(&keys);
+
+        assert!(lines.iter().any(|line| line.starts_with("  z ")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  g ") && line.ends_with("Show key help"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.ends_with("Show key help") && line.starts_with("  ? "))
+        );
+    }
+
+    #[test]
+    fn help_overlay_renders_in_a_small_terminal() {
+        let rendered = render_with_help(&state(), &KeyConfig::default(), 40, 16);
+
+        assert!(rendered.contains("Key help"));
+        assert!(rendered.contains("Fixed shortcuts"));
     }
 
     #[test]

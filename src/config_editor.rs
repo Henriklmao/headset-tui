@@ -446,6 +446,27 @@ mod tests {
         for (index, field) in KeyField::ALL.iter().enumerate() {
             assert_eq!(rows[index + 1], Row::Key(*field));
         }
+        assert!(rows.contains(&Row::Key(KeyField::Help)));
+    }
+
+    #[test]
+    fn help_field_is_offered_between_verbose_and_quit() {
+        let rows = ConfigEditor::rows();
+        let help = rows
+            .iter()
+            .position(|row| *row == Row::Key(KeyField::Help))
+            .expect("help row");
+        let verbose = rows
+            .iter()
+            .position(|row| *row == Row::Key(KeyField::Verbose))
+            .expect("verbose row");
+        let quit = rows
+            .iter()
+            .position(|row| *row == Row::Key(KeyField::Quit))
+            .expect("quit row");
+
+        assert_eq!(help, verbose + 1);
+        assert_eq!(quit, help + 1);
     }
 
     #[test]
@@ -512,6 +533,33 @@ mod tests {
 
         assert_eq!(editor.config.keys.dec1, ch('z'));
         assert!(editor.is_dirty());
+    }
+
+    #[test]
+    fn help_key_can_be_rebound() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Help));
+
+        editor.handle_key(character('g'));
+
+        assert_eq!(editor.config.keys.help, ch('g'));
+        assert_eq!(editor.message, None);
+        assert!(editor.is_dirty());
+    }
+
+    #[test]
+    fn help_key_can_be_captured() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Help));
+        editor.handle_key(press(KeyCode::Enter));
+
+        editor.handle_key(press(KeyCode::F(3)));
+
+        assert_eq!(editor.capturing_key(), None);
+        assert_eq!(
+            editor.config.keys.help,
+            KeyBinding::Special(SpecialKey::F(3))
+        );
     }
 
     #[test]
