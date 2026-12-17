@@ -89,9 +89,12 @@ fn binding_matches(key: &KeyEvent, binding: KeyBinding) -> bool {
         }
         KeyBinding::Ctrl(expected) => {
             if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+                || key.modifiers.intersects(
+                    KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                )
             {
                 return false;
             }

@@ -72,7 +72,10 @@ impl ConfigEditor {
 
     /// The currently selected row.
     pub fn selected_row(&self) -> Row {
-        Self::rows()[self.selected]
+        Self::rows()
+            .get(self.selected)
+            .copied()
+            .unwrap_or(Row::DefaultSidetone)
     }
 
     /// Whether the sidetone value is currently being typed.

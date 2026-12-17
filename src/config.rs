@@ -386,7 +386,9 @@ pub fn interactive_config_at(
             };
 
             let trimmed = line.trim();
-            if let Some(character) = trimmed.chars().next() {
+            if let Some(character) = trimmed.chars().next()
+                && !character.is_control()
+            {
                 field.set(&mut config.keys, KeyBinding::from_char(character));
             }
         }

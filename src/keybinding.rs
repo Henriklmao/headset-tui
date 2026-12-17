@@ -111,6 +111,19 @@ pub fn normalise_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
 }
 
+fn is_forbidden_binding_char(character: char) -> bool {
+    character.is_control()
+        || character.is_whitespace()
+        || matches!(
+            character,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
 impl KeyBinding {
     /// Build a binding from a typed character, normalizing letters and
     /// treating a space as the `space` special key.
@@ -186,21 +199,21 @@ impl FromStr for KeyBinding {
         }
 
         // Modifier prefixes are case-insensitive; only Ctrl is supported.
-        let lower = input.to_lowercase();
-        if lower.starts_with("alt+") || lower.starts_with("super+") {
-            return Err(ParseKeyBindingError::unsupported_modifier(input));
-        }
-
-        if lower.starts_with("ctrl+") {
-            let rest: String = input.chars().skip(5).collect();
-            let mut characters = rest.chars();
-            let Some(character) = characters.next() else {
-                return Err(ParseKeyBindingError::new(input));
-            };
-            if characters.next().is_some() || character.is_whitespace() || character.is_control() {
-                return Err(ParseKeyBindingError::new(input));
+        if let Some((modifier, rest)) = input.split_once('+') {
+            if modifier.eq_ignore_ascii_case("alt") || modifier.eq_ignore_ascii_case("super") {
+                return Err(ParseKeyBindingError::unsupported_modifier(input));
             }
-            return Ok(KeyBinding::Ctrl(normalise_char(character)));
+
+            if modifier.eq_ignore_ascii_case("ctrl") {
+                let mut characters = rest.chars();
+                let Some(character) = characters.next() else {
+                    return Err(ParseKeyBindingError::new(input));
+                };
+                if characters.next().is_some() || is_forbidden_binding_char(character) {
+                    return Err(ParseKeyBindingError::new(input));
+                }
+                return Ok(KeyBinding::Ctrl(normalise_char(character)));
+            }
         }
 
         // Single characters (letters, symbols, umlauts) are plain bindings.
@@ -211,7 +224,7 @@ impl FromStr for KeyBinding {
             if character == ' ' {
                 return Ok(KeyBinding::Special(SpecialKey::Space));
             }
-            if character.is_whitespace() || character.is_control() {
+            if is_forbidden_binding_char(character) {
                 return Err(ParseKeyBindingError::new(input));
             }
             return Ok(KeyBinding::Char(normalise_char(character)));
@@ -343,6 +356,10 @@ mod tests {
             "\u{1b}",
             "ctrl+\u{1}",
             "\u{00a0}",
+            "\u{200b}",
+            "\u{202e}",
+            "\u{feff}",
+            "ctrl+\u{200b}",
         ] {
             assert!(input.parse::<KeyBinding>().is_err(), "{input:?}");
         }
