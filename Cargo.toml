@@ -20,3 +20,6 @@ dirs = "7.0.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[package.metadata.appimage]
+icon = "assets/icon.png"
