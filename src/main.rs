@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use app::{Outcome, UiState};
+use app::{Outcome, SidetoneChange, UiState};
 use cli::{Cli, Command, Mode};
 use config::KeyConfig;
 use config_editor::{ConfigEditor, EditorOutcome};
@@ -64,6 +64,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::ToggleSidetone => toggle_sidetone(cli.mode),
+        Command::Increase(steps) => change_sidetone(cli.mode, SidetoneChange::Increase(steps)),
+        Command::Decrease(steps) => change_sidetone(cli.mode, SidetoneChange::Decrease(steps)),
+        Command::SetSidetone(level) => change_sidetone(cli.mode, SidetoneChange::Set(level)),
         Command::Tui => run_tui(cli.mode),
     }
 }
@@ -110,6 +113,16 @@ fn toggle_sidetone(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn change_sidetone(mode: Mode, change: SidetoneChange) -> Result<(), Box<dyn std::error::Error>> {
+    let config = config::load(mode);
+    let level_path = config::level_path(mode);
+    let state_path = config::state_path(mode);
+    let headset = HeadsetControl::new(mode);
+
+    app::change_sidetone(&headset, change, &config, &level_path, &state_path)?;
+    Ok(())
+}
+
 fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = config::load(mode);
     let headset = HeadsetControl::new(mode);
@@ -132,7 +145,7 @@ fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
         // The device can report its level, so trust it and keep the local
         // memory in sync with what is actually configured.
         Some(level) => {
-            if let Err(err) = save_sidetone_state(&level_path, &state_path, level) {
+            if let Err(err) = app::save_sidetone_state(&level_path, &state_path, level) {
                 state.last_error = Some(format!("could not save sidetone state: {err}"));
             }
         }
@@ -141,7 +154,7 @@ fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
         None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
             match headset.set_sidetone(initial) {
                 Ok(()) => {
-                    if let Err(err) = save_sidetone_state(&level_path, &state_path, initial) {
+                    if let Err(err) = app::save_sidetone_state(&level_path, &state_path, initial) {
                         state.last_error = Some(format!("could not save sidetone state: {err}"));
                     }
                 }
@@ -249,7 +262,7 @@ fn run_app(
                                 last_change = None;
 
                                 if let Err(err) =
-                                    save_sidetone_state(level_path, state_path, state.sidetone)
+                                    app::save_sidetone_state(level_path, state_path, state.sidetone)
                                 {
                                     state.last_error =
                                         Some(format!("could not save sidetone state: {err}"));
@@ -363,14 +376,7 @@ fn run_app(
 
 /// Persist the level shown in the TUI and record any write error on the state.
 fn remember_sidetone(state: &mut UiState, level_path: &Path, state_path: &Path) {
-    if let Err(err) = save_sidetone_state(level_path, state_path, state.sidetone) {
+    if let Err(err) = app::save_sidetone_state(level_path, state_path, state.sidetone) {
         state.last_error = Some(format!("could not save sidetone state: {err}"));
     }
-}
-
-/// Remember the level shown in the TUI so the next session (and the Waybar
-/// toggle) can restore it on headsets that cannot report their sidetone.
-fn save_sidetone_state(level_path: &Path, state_path: &Path, level: u8) -> io::Result<()> {
-    app::save_level(level_path, level)?;
-    app::save_toggle_state(state_path, level > 0)
 }

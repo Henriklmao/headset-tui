@@ -2,8 +2,9 @@
 //!
 //! Only argument handling is exercised here: `--help` and the error paths.
 //! Commands that need a headset or a terminal (`--waybar-status`,
-//! `--toggle-sidetone`, `--config`, the TUI) are covered by unit tests in
-//! `src/cli.rs` and never run as a real process, so these tests need neither a
+//! `--toggle-sidetone`, `--increase`, `--decrease`, `--set-sidetone`,
+//! `--config`, the TUI) are covered by unit tests in `src/cli.rs` and
+//! `src/app.rs` and never run as a real process, so these tests need neither a
 //! headset nor `headsetcontrol`.
 
 use std::process::{Command, Output};
@@ -60,11 +61,25 @@ fn help_lists_every_command_flag() {
     for flag in [
         "--waybar-status",
         "--toggle-sidetone",
+        "--increase",
+        "--decrease",
+        "--set-sidetone",
         "--config",
         "-h, --help",
     ] {
         assert!(text.contains(flag), "help output does not mention {flag}");
     }
+}
+
+#[test]
+fn help_documents_the_sidetone_change_values() {
+    let text = stdout(&run(&["--help"]));
+    assert!(text.contains("--increase [N]"));
+    assert!(text.contains("--decrease [N]"));
+    assert!(text.contains("--set-sidetone <N>"));
+    assert!(text.contains("default 1"));
+    assert!(text.contains("1-128"));
+    assert!(text.contains("0-128"));
 }
 
 #[test]
@@ -147,6 +162,63 @@ fn test_device_is_not_a_program_argument() {
     assert!(stderr(&output).contains("unknown argument '--test-device'"));
 }
 
+// --- Missing and invalid command values -----------------------------------
+
+#[test]
+fn missing_set_sidetone_value_exits_with_code_two() {
+    let output = run(&["--set-sidetone"]);
+    assert_eq!(exit_code(&output), 2);
+    assert!(stdout(&output).is_empty());
+    let text = stderr(&output);
+    assert!(text.contains("missing value for --set-sidetone"));
+    assert!(text.contains("Run 'headset-tui --help' for usage."));
+}
+
+#[test]
+fn set_sidetone_without_value_before_test_modifier_exits_with_code_two() {
+    let output = run(&["--set-sidetone", "--test"]);
+    assert_eq!(exit_code(&output), 2);
+    assert!(stderr(&output).contains("missing value for --set-sidetone"));
+}
+
+#[test]
+fn invalid_increase_value_exits_with_code_two() {
+    for args in [
+        &["--increase", "0"][..],
+        &["--increase=129"][..],
+        &["--increase", "abc"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(exit_code(&output), 2, "{args:?}");
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        let text = stderr(&output);
+        assert!(text.contains("invalid value"), "{args:?}: {text}");
+        assert!(text.contains("--increase"), "{args:?}: {text}");
+        assert!(
+            text.contains("expected a number between 1 and 128"),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn invalid_decrease_value_exits_with_code_two() {
+    let output = run(&["--decrease=0"]);
+    assert_eq!(exit_code(&output), 2);
+    let text = stderr(&output);
+    assert!(text.contains("invalid value '0' for --decrease"));
+    assert!(text.contains("expected a number between 1 and 128"));
+}
+
+#[test]
+fn invalid_set_sidetone_value_exits_with_code_two() {
+    let output = run(&["--set-sidetone", "129"]);
+    assert_eq!(exit_code(&output), 2);
+    let text = stderr(&output);
+    assert!(text.contains("invalid value '129' for --set-sidetone"));
+    assert!(text.contains("expected a number between 0 and 128"));
+}
+
 // --- Conflicting commands -------------------------------------------------
 
 #[test]
@@ -183,4 +255,13 @@ fn conflicting_commands_do_not_mention_the_test_modifier() {
 fn help_and_config_conflict() {
     assert_eq!(exit_code(&run(&["--help", "--config"])), 2);
     assert!(stderr(&run(&["--help", "--config"])).contains("conflicting commands"));
+}
+
+#[test]
+fn sidetone_change_commands_conflict_with_other_commands() {
+    let output = run(&["--increase", "5", "--config"]);
+    assert_eq!(exit_code(&output), 2);
+    let text = stderr(&output);
+    assert!(text.contains("conflicting commands: --increase, --config"));
+    assert!(text.contains("Run 'headset-tui --help' for usage."));
 }

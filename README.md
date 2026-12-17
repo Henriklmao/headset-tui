@@ -15,6 +15,8 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
   keys update the gauge immediately and send only the final level to the device
 - **Sidetone Presets** - Keys `1`-`5` jump to five configurable presets
   (default `0, 32, 64, 96, 128`), editable in the config modal or `--config`
+- **CLI & Waybar Scroll** - `--increase`, `--decrease` and `--set-sidetone`
+  adjust the sidetone from scripts or Waybar scroll handlers
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
@@ -38,7 +40,10 @@ back:
 - When neither is available, `default_sidetone` from the config is used.
 
 The Waybar toggle (`--toggle-sidetone`) uses `default_sidetone` when it is
-non-zero and falls back to the remembered level otherwise.
+non-zero and falls back to the remembered level otherwise. The
+`--increase`, `--decrease` and `--set-sidetone` commands use the same
+precedence (reported level, then remembered level, then `default_sidetone`),
+persist successful writes and update the toggle state.
 
 Changing sidetone outside the app on a headset that cannot report it cannot be
 detected; setting it once through the app (or the Waybar toggle) makes that
@@ -101,7 +106,9 @@ You can modify the position in your waybar manually here `~/.config/waybar/confi
       "format": "{text}",
       "tooltip": true,
       "on-click": "kitty /home/$USER/.local/bin/headset-tui/headset-tui", # You can set any terminal of your choice, however only kitty and alacritty are tested.
-      "on-right-click": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --toggle-sidetone &'"
+      "on-right-click": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --toggle-sidetone &'",
+      "on-scroll-up": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --increase 1 &'",
+      "on-scroll-down": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --decrease 1 &'"
     },
 }
 ```
@@ -182,6 +189,21 @@ Get battery status for Waybar:
 headset-tui --waybar-status
 ```
 
+Adjust sidetone from the command line (for Waybar scroll handlers, media keys
+or scripts):
+
+```bash
+headset-tui --increase        # Increase by 1 (same as --increase 1)
+headset-tui --increase 5      # Increase by 5 (valid range 1-128)
+headset-tui --decrease 10     # Decrease by 10 (valid range 1-128)
+headset-tui --set-sidetone 64 # Set an absolute level (valid range 0-128)
+```
+
+The `=` form works as well (`--increase=5`, `--set-sidetone=64`). Values are
+clamped to 0-128, an unchanged level exits successfully without writing the
+device, and devices without sidetone support are never written to. Invalid or
+missing values exit with code 2.
+
 Show all options:
 
 ```bash
@@ -198,6 +220,7 @@ in any position:
 headset-tui --test                    # TUI with the simulated device
 headset-tui --test --waybar-status    # Waybar JSON from the simulated device
 headset-tui --toggle-sidetone --test  # Toggle sidetone on the simulated device
+headset-tui --increase 5 --test       # Adjust sidetone on the simulated device
 headset-tui --config --test           # Edit the test configuration
 ```
 

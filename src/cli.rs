@@ -1,5 +1,6 @@
 //! Command line parsing.
 
+use crate::headset::SIDETONE_MAX;
 use std::fmt;
 
 /// Runtime mode.
@@ -34,6 +35,9 @@ pub enum Command {
     Tui,
     WaybarStatus,
     ToggleSidetone,
+    Increase(u8),
+    Decrease(u8),
+    SetSidetone(u8),
     Config,
     Help,
 }
@@ -45,6 +49,9 @@ impl Command {
             Command::Tui => None,
             Command::WaybarStatus => Some("--waybar-status"),
             Command::ToggleSidetone => Some("--toggle-sidetone"),
+            Command::Increase(_) => Some("--increase"),
+            Command::Decrease(_) => Some("--decrease"),
+            Command::SetSidetone(_) => Some("--set-sidetone"),
             Command::Config => Some("--config"),
             Command::Help => Some("--help"),
         }
@@ -65,6 +72,15 @@ pub enum ParseError {
     UnknownArgument(String),
     /// More than one command was requested (e.g. `--config --waybar-status`).
     ConflictingCommands(Vec<&'static str>),
+    /// A command that requires a value was given without one.
+    MissingValue(&'static str),
+    /// A command value was not a number in the allowed range.
+    InvalidValue {
+        flag: &'static str,
+        value: String,
+        min: u8,
+        max: u8,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -76,11 +92,61 @@ impl fmt::Display for ParseError {
             ParseError::ConflictingCommands(flags) => {
                 write!(f, "conflicting commands: {}", flags.join(", "))
             }
+            ParseError::MissingValue(flag) => write!(f, "missing value for {flag}"),
+            ParseError::InvalidValue {
+                flag,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "invalid value '{value}' for {flag}: expected a number between {min} and {max}"
+            ),
         }
     }
 }
 
 impl std::error::Error for ParseError {}
+
+/// Parse a numeric command value, restricted to an inclusive range.
+fn parse_value(flag: &'static str, value: &str, min: u8, max: u8) -> Result<u8, ParseError> {
+    let numeric = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+
+    if numeric
+        && let Ok(number) = value.parse::<u16>()
+        && number >= u16::from(min)
+        && number <= u16::from(max)
+    {
+        return Ok(number as u8);
+    }
+
+    Err(ParseError::InvalidValue {
+        flag,
+        value: value.to_string(),
+        min,
+        max,
+    })
+}
+
+/// Whether a token looks like an option instead of an optional value.
+fn option_like(argument: &str) -> bool {
+    match argument.strip_prefix('-') {
+        Some(rest) => !matches!(rest.chars().next(), Some(character) if character.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Take the next token as a value if it does not look like an option.
+fn take_optional_value<I>(args: &mut std::iter::Peekable<I>) -> Option<String>
+where
+    I: Iterator<Item = String>,
+{
+    if args.peek().is_some_and(|argument| !option_like(argument)) {
+        args.next()
+    } else {
+        None
+    }
+}
 
 impl Cli {
     /// Parse the arguments that follow the binary name.
@@ -94,20 +160,57 @@ impl Cli {
     {
         let mut mode = Mode::Normal;
         let mut commands: Vec<Command> = Vec::new();
+        let mut args = args
+            .into_iter()
+            .map(|argument| argument.as_ref().to_string())
+            .peekable();
 
-        for argument in args {
-            let argument = argument.as_ref();
+        while let Some(argument) = args.next() {
+            let argument = argument.as_str();
 
-            let command = match argument {
-                "--test" => {
-                    mode = Mode::Test;
-                    continue;
+            let command = if let Some(value) = argument.strip_prefix("--increase=") {
+                Command::Increase(parse_value("--increase", value, 1, SIDETONE_MAX)?)
+            } else if let Some(value) = argument.strip_prefix("--decrease=") {
+                Command::Decrease(parse_value("--decrease", value, 1, SIDETONE_MAX)?)
+            } else if let Some(value) = argument.strip_prefix("--set-sidetone=") {
+                Command::SetSidetone(parse_value("--set-sidetone", value, 0, SIDETONE_MAX)?)
+            } else {
+                match argument {
+                    "--test" => {
+                        mode = Mode::Test;
+                        continue;
+                    }
+                    "--help" | "-h" => Command::Help,
+                    "--config" => Command::Config,
+                    "--toggle-sidetone" => Command::ToggleSidetone,
+                    "--waybar-status" => Command::WaybarStatus,
+                    "--increase" => {
+                        let steps = match take_optional_value(&mut args) {
+                            Some(value) => parse_value("--increase", &value, 1, SIDETONE_MAX)?,
+                            None => 1,
+                        };
+                        Command::Increase(steps)
+                    }
+                    "--decrease" => {
+                        let steps = match take_optional_value(&mut args) {
+                            Some(value) => parse_value("--decrease", &value, 1, SIDETONE_MAX)?,
+                            None => 1,
+                        };
+                        Command::Decrease(steps)
+                    }
+                    "--set-sidetone" => {
+                        let Some(value) = take_optional_value(&mut args) else {
+                            return Err(ParseError::MissingValue("--set-sidetone"));
+                        };
+                        Command::SetSidetone(parse_value(
+                            "--set-sidetone",
+                            &value,
+                            0,
+                            SIDETONE_MAX,
+                        )?)
+                    }
+                    unknown => return Err(ParseError::UnknownArgument(unknown.to_string())),
                 }
-                "--help" | "-h" => Command::Help,
-                "--config" => Command::Config,
-                "--toggle-sidetone" => Command::ToggleSidetone,
-                "--waybar-status" => Command::WaybarStatus,
-                unknown => return Err(ParseError::UnknownArgument(unknown.to_string())),
             };
 
             if !commands.contains(&command) {
@@ -119,12 +222,15 @@ impl Cli {
             [] => Command::Tui,
             [command] => *command,
             _ => {
-                return Err(ParseError::ConflictingCommands(
-                    commands
-                        .iter()
-                        .filter_map(|command| command.flag())
-                        .collect(),
-                ));
+                let mut flags: Vec<&'static str> = Vec::new();
+                for command in &commands {
+                    if let Some(flag) = command.flag()
+                        && !flags.contains(&flag)
+                    {
+                        flags.push(flag);
+                    }
+                }
+                return Err(ParseError::ConflictingCommands(flags));
             }
         };
 
@@ -144,6 +250,9 @@ COMMANDS:
     (none)              Launch the interactive TUI
     --waybar-status     Print the Waybar JSON for the battery module
     --toggle-sidetone   Toggle sidetone between off and the default or last level
+    --increase [N]      Increase sidetone by N (default 1, range 1-128)
+    --decrease [N]      Decrease sidetone by N (default 1, range 1-128)
+    --set-sidetone <N>  Set sidetone to N (range 0-128)
     --config            Edit keybindings, presets and default sidetone
     -h, --help          Show this help
 
@@ -166,10 +275,29 @@ mod tests {
     use super::*;
 
     /// Every flag that selects a command, in the order the help text lists them.
-    const COMMAND_FLAGS: [&str; 4] = ["--waybar-status", "--toggle-sidetone", "--config", "--help"];
+    const COMMAND_FLAGS: [&str; 7] = [
+        "--waybar-status",
+        "--toggle-sidetone",
+        "--increase",
+        "--decrease",
+        "--set-sidetone",
+        "--config",
+        "--help",
+    ];
 
     fn parse(args: &[&str]) -> Result<Cli, ParseError> {
         Cli::parse(args)
+    }
+
+    /// Minimal valid arguments that select the command behind `flag`.
+    fn command_args(flag: &'static str) -> Vec<&'static str> {
+        match flag {
+            "--increase" => vec!["--increase"],
+            "--decrease" => vec!["--decrease"],
+            "--set-sidetone" => vec!["--set-sidetone", "64"],
+            "--waybar-status" | "--toggle-sidetone" | "--config" | "--help" => vec![flag],
+            other => panic!("unknown command flag {other}"),
+        }
     }
 
     /// Every ordering of `items` (used to prove the parser is order independent).
@@ -230,6 +358,24 @@ mod tests {
     }
 
     #[test]
+    fn increase_flag() {
+        assert_eq!(Command::Increase(1).flag(), Some("--increase"));
+        assert_eq!(Command::Increase(64).flag(), Some("--increase"));
+    }
+
+    #[test]
+    fn decrease_flag() {
+        assert_eq!(Command::Decrease(1).flag(), Some("--decrease"));
+        assert_eq!(Command::Decrease(64).flag(), Some("--decrease"));
+    }
+
+    #[test]
+    fn set_sidetone_flag() {
+        assert_eq!(Command::SetSidetone(0).flag(), Some("--set-sidetone"));
+        assert_eq!(Command::SetSidetone(128).flag(), Some("--set-sidetone"));
+    }
+
+    #[test]
     fn config_flag() {
         assert_eq!(Command::Config.flag(), Some("--config"));
     }
@@ -245,6 +391,9 @@ mod tests {
             Command::Tui,
             Command::WaybarStatus,
             Command::ToggleSidetone,
+            Command::Increase(1),
+            Command::Decrease(1),
+            Command::SetSidetone(0),
             Command::Config,
             Command::Help,
         ]
@@ -260,7 +409,7 @@ mod tests {
         };
 
         assert_eq!(flags, unique);
-        assert_eq!(flags.len(), 4);
+        assert_eq!(flags.len(), 7);
     }
 
     // --- Defaults and single flags ---------------------------------------
@@ -306,9 +455,377 @@ mod tests {
     #[test]
     fn every_command_flag_round_trips() {
         for flag in COMMAND_FLAGS {
-            let cli = parse(&[flag]).unwrap();
+            let args = command_args(flag);
+            let cli = parse(&args).unwrap();
             assert_eq!(cli.command.flag(), Some(flag));
             assert_eq!(cli.mode, Mode::Normal, "{flag}");
+        }
+    }
+
+    // --- Sidetone change commands -----------------------------------------
+
+    #[test]
+    fn increase_defaults_to_one() {
+        let cli = parse(&["--increase"]).unwrap();
+        assert_eq!(cli.command, Command::Increase(1));
+        assert_eq!(cli.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn decrease_defaults_to_one() {
+        let cli = parse(&["--decrease"]).unwrap();
+        assert_eq!(cli.command, Command::Decrease(1));
+        assert_eq!(cli.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn increase_accepts_a_following_value() {
+        let cli = parse(&["--increase", "5"]).unwrap();
+        assert_eq!(cli.command, Command::Increase(5));
+    }
+
+    #[test]
+    fn decrease_accepts_a_following_value() {
+        let cli = parse(&["--decrease", "10"]).unwrap();
+        assert_eq!(cli.command, Command::Decrease(10));
+    }
+
+    #[test]
+    fn increase_accepts_an_equals_value() {
+        let cli = parse(&["--increase=10"]).unwrap();
+        assert_eq!(cli.command, Command::Increase(10));
+    }
+
+    #[test]
+    fn decrease_accepts_an_equals_value() {
+        let cli = parse(&["--decrease=128"]).unwrap();
+        assert_eq!(cli.command, Command::Decrease(128));
+    }
+
+    #[test]
+    fn set_sidetone_accepts_a_following_value() {
+        let cli = parse(&["--set-sidetone", "64"]).unwrap();
+        assert_eq!(cli.command, Command::SetSidetone(64));
+        assert_eq!(cli.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn set_sidetone_accepts_an_equals_value() {
+        let cli = parse(&["--set-sidetone=128"]).unwrap();
+        assert_eq!(cli.command, Command::SetSidetone(128));
+    }
+
+    #[test]
+    fn sidetone_change_values_accept_their_boundaries() {
+        assert_eq!(
+            parse(&["--increase", "1"]).unwrap().command,
+            Command::Increase(1)
+        );
+        assert_eq!(
+            parse(&["--increase=128"]).unwrap().command,
+            Command::Increase(128)
+        );
+        assert_eq!(
+            parse(&["--decrease", "1"]).unwrap().command,
+            Command::Decrease(1)
+        );
+        assert_eq!(
+            parse(&["--decrease=128"]).unwrap().command,
+            Command::Decrease(128)
+        );
+        assert_eq!(
+            parse(&["--set-sidetone", "0"]).unwrap().command,
+            Command::SetSidetone(0)
+        );
+        assert_eq!(
+            parse(&["--set-sidetone=128"]).unwrap().command,
+            Command::SetSidetone(128)
+        );
+    }
+
+    #[test]
+    fn increase_rejects_values_outside_the_range() {
+        for value in ["0", "129", "255", "999"] {
+            assert_eq!(
+                parse(&["--increase", value]),
+                Err(ParseError::InvalidValue {
+                    flag: "--increase",
+                    value: value.to_string(),
+                    min: 1,
+                    max: 128,
+                }),
+                "{value}"
+            );
+            let argument = format!("--increase={value}");
+            assert_eq!(
+                parse(&[argument.as_str()]),
+                Err(ParseError::InvalidValue {
+                    flag: "--increase",
+                    value: value.to_string(),
+                    min: 1,
+                    max: 128,
+                }),
+                "={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn decrease_rejects_values_outside_the_range() {
+        for value in ["0", "129", "255", "999"] {
+            assert_eq!(
+                parse(&["--decrease", value]),
+                Err(ParseError::InvalidValue {
+                    flag: "--decrease",
+                    value: value.to_string(),
+                    min: 1,
+                    max: 128,
+                }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_sidetone_rejects_values_outside_the_range() {
+        for value in ["129", "255", "999"] {
+            assert_eq!(
+                parse(&["--set-sidetone", value]),
+                Err(ParseError::InvalidValue {
+                    flag: "--set-sidetone",
+                    value: value.to_string(),
+                    min: 0,
+                    max: 128,
+                }),
+                "{value}"
+            );
+            let argument = format!("--set-sidetone={value}");
+            assert_eq!(
+                parse(&[argument.as_str()]),
+                Err(ParseError::InvalidValue {
+                    flag: "--set-sidetone",
+                    value: value.to_string(),
+                    min: 0,
+                    max: 128,
+                }),
+                "={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidetone_change_commands_reject_non_numeric_values() {
+        for value in ["", "abc", "1.5", "+5", " 5", "5 ", "-1", "0x10"] {
+            assert!(
+                matches!(
+                    parse(&["--increase", value]),
+                    Err(ParseError::InvalidValue {
+                        flag: "--increase",
+                        ..
+                    })
+                ),
+                "--increase {value:?}"
+            );
+            assert!(
+                matches!(
+                    parse(&["--decrease", value]),
+                    Err(ParseError::InvalidValue {
+                        flag: "--decrease",
+                        ..
+                    })
+                ),
+                "--decrease {value:?}"
+            );
+            assert!(
+                matches!(
+                    parse(&["--set-sidetone", value]),
+                    Err(ParseError::InvalidValue {
+                        flag: "--set-sidetone",
+                        ..
+                    })
+                ),
+                "--set-sidetone {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equals_form_rejects_empty_and_garbage_values() {
+        for argument in [
+            "--increase=",
+            "--increase=abc",
+            "--increase=0",
+            "--increase=129",
+            "--decrease=",
+            "--decrease=abc",
+            "--decrease=0",
+            "--decrease=129",
+            "--set-sidetone=",
+            "--set-sidetone=abc",
+            "--set-sidetone=129",
+        ] {
+            assert!(
+                matches!(parse(&[argument]), Err(ParseError::InvalidValue { .. })),
+                "{argument}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_sidetone_requires_a_value() {
+        assert_eq!(
+            parse(&["--set-sidetone"]),
+            Err(ParseError::MissingValue("--set-sidetone"))
+        );
+        assert_eq!(
+            parse(&["--set-sidetone", "--test"]),
+            Err(ParseError::MissingValue("--set-sidetone"))
+        );
+        assert_eq!(
+            parse(&["--set-sidetone", "--config"]),
+            Err(ParseError::MissingValue("--set-sidetone"))
+        );
+    }
+
+    #[test]
+    fn increase_and_decrease_do_not_consume_the_test_modifier() {
+        assert_eq!(
+            parse(&["--increase", "--test"]).unwrap(),
+            Cli {
+                mode: Mode::Test,
+                command: Command::Increase(1),
+            }
+        );
+        assert_eq!(
+            parse(&["--decrease", "--test"]).unwrap(),
+            Cli {
+                mode: Mode::Test,
+                command: Command::Decrease(1),
+            }
+        );
+    }
+
+    #[test]
+    fn sidetone_change_commands_combine_with_the_test_modifier() {
+        let cases: [(&[&str], Mode, Command); 6] = [
+            (
+                &["--test", "--increase", "5"],
+                Mode::Test,
+                Command::Increase(5),
+            ),
+            (
+                &["--increase", "5", "--test"],
+                Mode::Test,
+                Command::Increase(5),
+            ),
+            (
+                &["--test", "--decrease", "5"],
+                Mode::Test,
+                Command::Decrease(5),
+            ),
+            (
+                &["--decrease=5", "--test"],
+                Mode::Test,
+                Command::Decrease(5),
+            ),
+            (
+                &["--test", "--set-sidetone", "64"],
+                Mode::Test,
+                Command::SetSidetone(64),
+            ),
+            (
+                &["--set-sidetone=64", "--test"],
+                Mode::Test,
+                Command::SetSidetone(64),
+            ),
+        ];
+
+        for (args, mode, command) in cases {
+            let cli = parse(args).unwrap();
+            assert_eq!(cli.mode, mode, "{args:?}");
+            assert_eq!(cli.command, command, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn sidetone_change_commands_conflict_with_other_commands() {
+        assert_eq!(
+            parse(&["--increase", "--config"]),
+            Err(ParseError::ConflictingCommands(vec![
+                "--increase",
+                "--config"
+            ]))
+        );
+        assert_eq!(
+            parse(&["--decrease", "5", "--waybar-status"]),
+            Err(ParseError::ConflictingCommands(vec![
+                "--decrease",
+                "--waybar-status"
+            ]))
+        );
+        assert_eq!(
+            parse(&["--set-sidetone", "64", "--toggle-sidetone"]),
+            Err(ParseError::ConflictingCommands(vec![
+                "--set-sidetone",
+                "--toggle-sidetone"
+            ]))
+        );
+    }
+
+    #[test]
+    fn sidetone_change_commands_conflict_with_each_other() {
+        assert_eq!(
+            parse(&["--increase", "--decrease"]),
+            Err(ParseError::ConflictingCommands(vec![
+                "--increase",
+                "--decrease"
+            ]))
+        );
+        assert_eq!(
+            parse(&["--increase=5", "--set-sidetone", "64"]),
+            Err(ParseError::ConflictingCommands(vec![
+                "--increase",
+                "--set-sidetone"
+            ]))
+        );
+        assert_eq!(
+            parse(&["--increase", "2", "--increase", "3"]),
+            Err(ParseError::ConflictingCommands(vec!["--increase"]))
+        );
+    }
+
+    #[test]
+    fn identical_sidetone_change_commands_are_deduplicated() {
+        assert_eq!(
+            parse(&["--increase", "5", "--increase=5"]).unwrap().command,
+            Command::Increase(5)
+        );
+        assert_eq!(
+            parse(&["--set-sidetone", "64", "--set-sidetone=64"])
+                .unwrap()
+                .command,
+            Command::SetSidetone(64)
+        );
+    }
+
+    #[test]
+    fn unknown_argument_after_an_increase_without_value_is_rejected() {
+        assert_eq!(
+            parse(&["--increase", "--bogus"]),
+            Err(ParseError::UnknownArgument("--bogus".to_string()))
+        );
+        assert_eq!(
+            parse(&["--increase", "5", "--bogus"]),
+            Err(ParseError::UnknownArgument("--bogus".to_string()))
+        );
+    }
+
+    #[test]
+    fn increase_with_test_modifier_is_order_independent() {
+        for permutation in permutations(&["--test", "--increase=5"]) {
+            let cli = parse(&permutation).unwrap();
+            assert_eq!(cli.mode, Mode::Test, "{permutation:?}");
+            assert_eq!(cli.command, Command::Increase(5), "{permutation:?}");
         }
     }
 
@@ -352,7 +869,9 @@ mod tests {
     #[test]
     fn test_flag_combines_with_every_command_flag() {
         for flag in COMMAND_FLAGS {
-            let cli = parse(&["--test", flag]).unwrap();
+            let mut args = vec!["--test"];
+            args.extend(command_args(flag));
+            let cli = parse(&args).unwrap();
             assert_eq!(cli.mode, Mode::Test, "{flag}");
             assert_eq!(cli.command.flag(), Some(flag));
         }
@@ -361,7 +880,9 @@ mod tests {
     #[test]
     fn test_flag_never_conflicts_with_a_command() {
         for flag in COMMAND_FLAGS {
-            assert!(parse(&[flag, "--test"]).is_ok(), "{flag}");
+            let mut args = command_args(flag);
+            args.push("--test");
+            assert!(parse(&args).is_ok(), "{flag}");
         }
     }
 
@@ -388,7 +909,11 @@ mod tests {
     #[test]
     fn every_duplicated_command_flag_is_deduplicated() {
         for flag in COMMAND_FLAGS {
-            let cli = parse(&[flag, flag, flag]).unwrap();
+            let mut args = Vec::new();
+            for _ in 0..3 {
+                args.extend(command_args(flag));
+            }
+            let cli = parse(&args).unwrap();
             assert_eq!(cli.command.flag(), Some(flag));
         }
     }
@@ -574,6 +1099,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_value_display_names_the_flag() {
+        let error = ParseError::MissingValue("--set-sidetone");
+        assert_eq!(error.to_string(), "missing value for --set-sidetone");
+    }
+
+    #[test]
+    fn invalid_value_display_names_flag_value_and_range() {
+        let error = ParseError::InvalidValue {
+            flag: "--increase",
+            value: "0".to_string(),
+            min: 1,
+            max: 128,
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid value '0' for --increase: expected a number between 1 and 128"
+        );
+    }
+
+    #[test]
     fn conflicting_commands_display_for_three_flags() {
         let error = ParseError::ConflictingCommands(vec![
             "--config",
@@ -686,6 +1231,17 @@ mod tests {
     #[test]
     fn help_text_explains_the_toggle_fallback() {
         assert!(help_text().contains("default or last level"));
+    }
+
+    #[test]
+    fn help_text_documents_the_sidetone_change_commands() {
+        let text = help_text();
+        assert!(text.contains("--increase [N]"));
+        assert!(text.contains("--decrease [N]"));
+        assert!(text.contains("--set-sidetone <N>"));
+        assert!(text.contains("default 1"));
+        assert!(text.contains("1-128"));
+        assert!(text.contains("0-128"));
     }
 
     #[test]
