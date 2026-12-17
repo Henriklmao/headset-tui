@@ -23,6 +23,9 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
   overrides the config
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
+- **Device Controls** - Press `m` to open a capability-aware modal with a
+  lights On/Off toggle plus read-only microphone and chatmix status when the
+  headset reports them
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
   `Esc`, `?` or `Enter` close it
 - **Verbose Mode** - Press `v` to show the battery state, remaining/full time, sidetone source, mode and key status
@@ -118,9 +121,10 @@ You can modify the position in your waybar manually here `~/.config/waybar/confi
 ```
 
 The Waybar tooltip shows the existing glyph and battery status on its first
-line. When HeadsetControl provides them, extra lines list the device name and
-the estimated remaining time (`Remaining: 2h 24m`) or time to full
-(`Full in: 45m`); missing values are omitted.
+line. When HeadsetControl provides them, extra lines list the device name, the
+estimated remaining time (`Remaining: 2h 24m`) or time to full
+(`Full in: 45m`), and the microphone state (`Mic: muted` or `Mic: unmuted`);
+missing values are omitted.
 
 ### Keybindings & Settings
 
@@ -154,6 +158,7 @@ Default keybindings:
 - **f** - Set sidetone to full (128)
 - **e** - Set sidetone to none (0)
 - **c** - Open the configuration modal
+- **m** - Open the device controls modal
 - **?** - Show key help; the overlay closes with `Esc`, `?` or `Enter`
 - **v** - Toggle verbose mode (battery state, sidetone source, mode, and whether
   the keys are customized)
@@ -174,6 +179,33 @@ use.
 
 Presets are stored in `config.toml` as `presets = [0, 32, 64, 96, 128]`.
 Hand-edited values above 128 are clamped to 128 when the preset is applied.
+The device controls shortcut is stored as `keys.device` (default `m`); older
+config files without it keep working and default to `m`.
+
+### Device Controls Modal
+
+Press `m` to open the device controls modal. It shows the device name and only
+the rows the connected headset supports:
+
+- `Lights: On` / `Lights: Off` when the `lights` capability is reported;
+  `Enter` or `Space` toggles the lights and writes the new state.
+- `Mic: muted` / `Mic: unmuted` when microphone mute status is reported or the
+  `microphone mute status` capability is present (read-only).
+- `Mic attached: yes` / `Mic attached: no` when attachment status is reported
+  or the `microphone attachment status` capability is present (read-only).
+- `Chatmix: <value>/128` when a chatmix reading is reported (read-only).
+
+Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, or jump with `Home`/`End`; `Esc`
+closes the modal. Devices without any of these controls show
+`No device controls available`. Write errors are shown in the modal and on the
+main screen, and status refreshes pause while the modal owns the keyboard.
+
+The lights state has no read-back from HeadsetControl, so the app remembers the
+last state it set in `~/.cache/headset-tui-lights-state` (`.test` suffix in
+test mode). A missing file means lights off, and the state is only updated
+after a successful write; failed writes leave the remembered state unchanged.
+Many headsets, including several Corsair models, only support lights and
+microphone status.
 
 To preselect a headset, add its USB vendor and product ID to `config.toml`:
 
@@ -263,6 +295,7 @@ What `--test` changes:
 | Config | `~/.config/headset-tui/config.toml` | `~/.config/headset-tui/config.test.toml` |
 | Sidetone toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
 | Last set sidetone | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
+| Lights state | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
 
 The mock device reports a battery level of 42%, advertises sidetone support
 (including a readable sidetone level of 85) and does not keep modifications
@@ -299,6 +332,8 @@ headset:
 | `src/config.rs` | config/state paths, reading/writing TOML, config dialog |
 | `src/keybinding.rs` | canonical key binding strings (`a`, `space`, `ctrl+n`, `f5`) |
 | `src/input.rs` | key events to actions |
+| `src/config_editor.rs` | configuration modal state and key handling |
+| `src/device_editor.rs` | device controls modal state and key handling |
 | `src/ui.rs` | ratatui rendering |
 | `src/main.rs` | wiring and the terminal event loop |
 
