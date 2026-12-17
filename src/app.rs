@@ -244,6 +244,78 @@ pub fn save_level(path: &Path, level: u8) -> io::Result<()> {
     std::fs::write(path, level.min(SIDETONE_MAX).to_string())
 }
 
+/// A sidetone adjustment requested from the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidetoneChange {
+    Increase(u8),
+    Decrease(u8),
+    Set(u8),
+}
+
+/// Outcome of applying a [`SidetoneChange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidetoneChangeOutcome {
+    /// The device was written and the new level persisted.
+    Changed(u8),
+    /// The requested level equals the current one; nothing was written.
+    Unchanged(u8),
+    /// The device does not support sidetone; nothing was written.
+    Unsupported,
+}
+
+/// Apply a relative or absolute sidetone change for the command line.
+///
+/// The current level follows the same precedence as [`initial_level`]: a level
+/// reported by the device, then the saved level, then the configured default.
+/// Devices without sidetone support are left untouched, and an unchanged level
+/// exits without writing the device or touching the cache files.
+pub fn change_sidetone(
+    headset: &dyn Headset,
+    change: SidetoneChange,
+    config: &Config,
+    level_path: &Path,
+    state_path: &Path,
+) -> io::Result<SidetoneChangeOutcome> {
+    let status = headset
+        .status()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+
+    if !status.has_sidetone {
+        return Ok(SidetoneChangeOutcome::Unsupported);
+    }
+
+    let saved = saved_level(level_path);
+    let current = initial_level(status.sidetone_level, saved, config.default_sidetone);
+    let next = apply_change(current, change);
+
+    if next == current {
+        return Ok(SidetoneChangeOutcome::Unchanged(current));
+    }
+
+    headset
+        .set_sidetone(next)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    save_sidetone_state(level_path, state_path, next)?;
+
+    Ok(SidetoneChangeOutcome::Changed(next))
+}
+
+/// Compute the new sidetone level for `change`, clamped to the valid range.
+fn apply_change(current: u8, change: SidetoneChange) -> u8 {
+    match change {
+        SidetoneChange::Increase(steps) => current.saturating_add(steps).min(SIDETONE_MAX),
+        SidetoneChange::Decrease(steps) => current.saturating_sub(steps),
+        SidetoneChange::Set(level) => level.min(SIDETONE_MAX),
+    }
+}
+
+/// Persist the sidetone level and whether sidetone is on (`level > 0`).
+pub fn save_sidetone_state(level_path: &Path, state_path: &Path, level: u8) -> io::Result<()> {
+    let level = level.min(SIDETONE_MAX);
+    save_level(level_path, level)?;
+    save_toggle_state(state_path, level > 0)
+}
+
 /// Read whether sidetone is currently toggled on.
 pub fn toggle_state(path: &Path) -> bool {
     std::fs::read_to_string(path)
@@ -328,6 +400,13 @@ mod tests {
 
     fn ui_state(sidetone: u8) -> UiState {
         UiState::new(sidetone, Mode::Normal)
+    }
+
+    fn config_with_default(default_sidetone: u8) -> Config {
+        Config {
+            default_sidetone,
+            ..Config::default()
+        }
     }
 
     /// Apply one action and flush immediately, matching the old synchronous
@@ -1525,6 +1604,312 @@ mod tests {
         assert!(result);
         assert!(path.exists());
         assert_eq!(read(&path), "on");
+    }
+
+    // -- change_sidetone ---------------------------------------------------
+
+    #[test]
+    fn change_sidetone_increase_clamps_and_persists() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 120).unwrap();
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(20),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(SIDETONE_MAX));
+        assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+        assert_eq!(saved_level(&level_path), Some(SIDETONE_MAX));
+        assert_eq!(read(&state_path), "on");
+    }
+
+    #[test]
+    fn change_sidetone_decrease_clamps_to_zero_and_marks_off() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 5).unwrap();
+        save_toggle_state(&state_path, true).unwrap();
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Decrease(10),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(0));
+        assert_eq!(headset.calls(), vec![0]);
+        assert_eq!(saved_level(&level_path), Some(0));
+        assert_eq!(read(&state_path), "off");
+    }
+
+    #[test]
+    fn change_sidetone_set_writes_the_absolute_level() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 10).unwrap();
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Set(64),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(64));
+        assert_eq!(headset.calls(), vec![64]);
+        assert_eq!(saved_level(&level_path), Some(64));
+        assert_eq!(read(&state_path), "on");
+    }
+
+    #[test]
+    fn change_sidetone_clamps_absolute_values_above_max() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Set(200),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(SIDETONE_MAX));
+        assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+    }
+
+    #[test]
+    fn change_sidetone_starts_from_the_configured_default() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(5),
+            &config_with_default(30),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(35));
+        assert_eq!(headset.calls(), vec![35]);
+        assert_eq!(saved_level(&level_path), Some(35));
+    }
+
+    #[test]
+    fn change_sidetone_prefers_the_reported_level_over_saved_and_default() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 10).unwrap();
+        let headset = MockHeadset::readable_sidetone(50);
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(1),
+            &config_with_default(20),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(51));
+        assert_eq!(headset.calls(), vec![51]);
+        assert_eq!(saved_level(&level_path), Some(51));
+    }
+
+    #[test]
+    fn change_sidetone_at_the_limit_is_a_noop() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, SIDETONE_MAX).unwrap();
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(1),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Unchanged(SIDETONE_MAX));
+        assert!(headset.calls().is_empty());
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn change_sidetone_decrease_at_zero_is_a_noop() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        let headset = MockHeadset::available();
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Decrease(5),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Unchanged(0));
+        assert!(headset.calls().is_empty());
+        assert!(!level_path.exists());
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn change_sidetone_skips_devices_without_sidetone_support() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        let headset = MockHeadset::new(Ok(status(false)));
+
+        let outcome = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(10),
+            &config_with_default(30),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Unsupported);
+        assert!(headset.calls().is_empty());
+        assert!(!level_path.exists());
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn change_sidetone_fails_when_status_is_unavailable() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        let headset = MockHeadset::missing();
+
+        let error = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(1),
+            &config_with_default(30),
+            &level_path,
+            &state_path,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "no supported headset found");
+        assert!(headset.calls().is_empty());
+        assert!(!level_path.exists());
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn change_sidetone_backend_failure_keeps_persisted_state() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 10).unwrap();
+        save_toggle_state(&state_path, false).unwrap();
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+
+        let error = change_sidetone(
+            &headset,
+            SidetoneChange::Increase(1),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "headsetcontrol exited with status 1");
+        assert_eq!(headset.calls(), vec![11]);
+        assert_eq!(saved_level(&level_path), Some(10));
+        assert_eq!(read(&state_path), "off");
+    }
+
+    #[test]
+    fn change_sidetone_propagates_persistence_failures() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        std::fs::create_dir(&state_path).unwrap();
+        let headset = MockHeadset::available();
+
+        let result = change_sidetone(
+            &headset,
+            SidetoneChange::Set(40),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(headset.calls(), vec![40]);
+    }
+
+    // -- save_sidetone_state -----------------------------------------------
+
+    #[test]
+    fn save_sidetone_state_writes_level_and_on_state() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("nested").join("level");
+        let state_path = dir.path().join("nested").join("state");
+
+        save_sidetone_state(&level_path, &state_path, 64).unwrap();
+
+        assert_eq!(read(&level_path), "64");
+        assert_eq!(read(&state_path), "on");
+    }
+
+    #[test]
+    fn save_sidetone_state_marks_zero_as_off() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+
+        save_sidetone_state(&level_path, &state_path, 0).unwrap();
+
+        assert_eq!(read(&level_path), "0");
+        assert_eq!(read(&state_path), "off");
+    }
+
+    #[test]
+    fn save_sidetone_state_clamps_above_max() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+
+        save_sidetone_state(&level_path, &state_path, 200).unwrap();
+
+        assert_eq!(read(&level_path), SIDETONE_MAX.to_string());
+        assert_eq!(read(&state_path), "on");
     }
 
     // -- save_toggle_state -------------------------------------------------
