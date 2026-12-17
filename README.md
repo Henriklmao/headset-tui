@@ -13,8 +13,10 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
 - **Battery Display** - Shows battery percentage with color-coded icons (green >50%, yellow 15-50%, red <15%)
 - **Sidetone Control** - Interactive TUI to adjust sidetone levels (0-128); held
   keys update the gauge immediately and send only the final level to the device
+- **Sidetone Presets** - Keys `1`-`5` jump to five configurable presets
+  (default `0, 32, 64, 96, 128`), editable in the config modal or `--config`
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
-- **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone in a modal
+- **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
   `Esc`, `?` or `Enter` close it
 - **Verbose Mode** - Press `v` to show the battery state, sidetone source, mode and key status
@@ -110,7 +112,8 @@ Configuration is automatically created at `~/.config/headset-tui/config.toml`.
 
 To configure interactively, either:
 
-- Run: `headset-tui --config`, which accepts canonical binding strings such as
+- Run: `headset-tui --config`, which accepts the default sidetone, five
+  comma-separated presets (0-128 each) and canonical binding strings such as
   `a`, `space`, `ctrl+n`, `enter`, `f5` or `?`.
 - Or press `c` inside the TUI. This opens a configuration modal without leaving
   the interface:
@@ -122,6 +125,10 @@ To configure interactively, either:
   - Binding a key that another action already uses swaps the two bindings.
   - Type digits while the default sidetone row is selected, then `Enter` to
     confirm.
+  - Select `Sidetone presets (1-5)` and type a digit (or press `Enter` to edit
+    the current list as comma-separated text such as `0,32,64,96,128`). Exactly
+    five values between 0 and 128 are required; `Enter` commits and `Esc`
+    cancels the edit.
   - `F2` saves and closes; `Esc` cancels.
 
 Default keybindings:
@@ -142,15 +149,20 @@ Fixed sidetone shortcuts, always available:
 - **→ / l / +** - Increase sidetone by 1
 - **↓ / j** - Decrease sidetone by 10
 - **↑ / k** - Increase sidetone by 10
+- **1–5** - Set sidetone to preset 1–5 (default `0, 32, 64, 96, 128`)
 
-`h`, `j`, `k`, `l`, `+`, and `-` are reserved for these shortcuts and cannot be
-assigned to another action. Keybindings must also be unique; both the
+`h`, `j`, `k`, `l`, `+`, `-`, and `1`–`5` are reserved for these shortcuts and
+cannot be assigned to another action. Keybindings must also be unique; both the
 configuration modal and the `--config` dialog reject a key that is already in
 use.
 
+Presets are stored in `config.toml` as `presets = [0, 32, 64, 96, 128]`.
+Hand-edited values above 128 are clamped to 128 when the preset is applied.
+
 The help overlay is built from the current configuration plus the fixed
-shortcuts above, so rebound keys are shown with their new bindings. In the TUI
-footer, the compact shortcut line still fits a 100-column terminal.
+shortcuts above and the current preset values, so rebound keys are shown with
+their new bindings. In the TUI footer, the compact shortcut line still fits a
+100-column terminal.
 
 ## Usage
 
