@@ -18,6 +18,9 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
   (default `0, 32, 64, 96, 128`), editable in the config modal or `--config`
 - **CLI & Waybar Scroll** - `--increase`, `--decrease` and `--set-sidetone`
   adjust the sidetone from scripts or Waybar scroll handlers
+- **Device Selection** - `--device VID:PID` or the `device` field in
+  `config.toml` selects a headset when several are connected; `--device`
+  overrides the config
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
@@ -172,6 +175,16 @@ use.
 Presets are stored in `config.toml` as `presets = [0, 32, 64, 96, 128]`.
 Hand-edited values above 128 are clamped to 128 when the preset is applied.
 
+To preselect a headset, add its USB vendor and product ID to `config.toml`:
+
+```toml
+device = "1038:12ad"
+```
+
+Each ID is hex with 1-4 digits and an optional `0x` prefix (`"0x1038:0x12ad"`
+also works). The `--device` command line option overrides this setting for a
+single run without changing the file.
+
 The help overlay is built from the current configuration plus the fixed
 shortcuts above and the current preset values, so rebound keys are shown with
 their new bindings. In the TUI footer, the compact shortcut line still fits a
@@ -210,6 +223,18 @@ clamped to 0-128, an unchanged level exits successfully without writing the
 device, and devices without sidetone support are never written to. Invalid or
 missing values exit with code 2.
 
+Select a specific headset when several are connected:
+
+```bash
+headset-tui --device 1038:12ad --waybar-status
+headset-tui --device 0x1038:0x12ad --set-sidetone 64
+```
+
+`--device` works with every command, also accepts the `--device=VID:PID` form,
+and overrides the `device` field in `config.toml`. The vendor and product IDs
+are hex values with 1-4 digits each; repeating the same device is harmless,
+while different values are rejected with exit code 2.
+
 Show all options:
 
 ```bash
@@ -247,6 +272,12 @@ Notes:
 
 - `--test` requires a HeadsetControl build that ships `--test-device`
   (`headsetcontrol --help-all` lists it under `ADVANCED`).
+- `--test-device` can list the mock device together with real headsets, in
+  which case HeadsetControl rejects writes without `-d` ("Multiple devices").
+  Without an explicit `--device` (or `device` in `config.test.toml`), the app
+  reads the mock ID from the first status device (for example `f00b:a00c`) and
+  passes `-d f00b:a00c` to subsequent commands. Use `--device` to pick another
+  device explicitly in test mode as well.
 - The interactive config dialog (`--config --test` and the `c` key inside the
   TUI) edits the test config, so experiments never leak into your real
   keybindings or default sidetone.
