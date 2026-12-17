@@ -21,6 +21,7 @@ pub struct KeyConfig {
     pub none: KeyBinding,
     pub quit: KeyBinding,
     pub config: KeyBinding,
+    pub device: KeyBinding,
     pub verbose: KeyBinding,
     pub help: KeyBinding,
 }
@@ -36,6 +37,7 @@ impl Default for KeyConfig {
             none: KeyBinding::Char('e'),
             quit: KeyBinding::Char('q'),
             config: KeyBinding::Char('c'),
+            device: KeyBinding::Char('m'),
             verbose: KeyBinding::Char('v'),
             help: KeyBinding::Char('?'),
         }
@@ -52,6 +54,7 @@ pub enum KeyField {
     Full,
     None,
     Config,
+    Device,
     Verbose,
     Help,
     Quit,
@@ -59,7 +62,7 @@ pub enum KeyField {
 
 impl KeyField {
     /// Every keybinding, in the order the dialogs list them.
-    pub const ALL: [KeyField; 10] = [
+    pub const ALL: [KeyField; 11] = [
         KeyField::Dec1,
         KeyField::Dec10,
         KeyField::Inc1,
@@ -67,6 +70,7 @@ impl KeyField {
         KeyField::Full,
         KeyField::None,
         KeyField::Config,
+        KeyField::Device,
         KeyField::Verbose,
         KeyField::Help,
         KeyField::Quit,
@@ -82,6 +86,7 @@ impl KeyField {
             KeyField::Full => "Set sidetone to full (128)",
             KeyField::None => "Set sidetone to none (0)",
             KeyField::Config => "Open configuration menu",
+            KeyField::Device => "Open device controls",
             KeyField::Verbose => "Toggle verbose mode",
             KeyField::Help => "Show key help",
             KeyField::Quit => "Quit the application",
@@ -98,6 +103,7 @@ impl KeyField {
             KeyField::Full => "full",
             KeyField::None => "none",
             KeyField::Config => "config",
+            KeyField::Device => "device",
             KeyField::Verbose => "verbose",
             KeyField::Help => "help",
             KeyField::Quit => "quit",
@@ -114,6 +120,7 @@ impl KeyField {
             KeyField::Full => keys.full,
             KeyField::None => keys.none,
             KeyField::Config => keys.config,
+            KeyField::Device => keys.device,
             KeyField::Verbose => keys.verbose,
             KeyField::Help => keys.help,
             KeyField::Quit => keys.quit,
@@ -130,6 +137,7 @@ impl KeyField {
             KeyField::Full => keys.full = value,
             KeyField::None => keys.none = value,
             KeyField::Config => keys.config = value,
+            KeyField::Device => keys.device = value,
             KeyField::Verbose => keys.verbose = value,
             KeyField::Help => keys.help = value,
             KeyField::Quit => keys.quit = value,
@@ -367,6 +375,11 @@ pub fn level_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-sidetone-level{}", mode.suffix()))
 }
 
+/// Path builder for the remembered lights state file inside `dir`.
+pub fn lights_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
+    dir.join(format!("headset-tui-lights-state{}", mode.suffix()))
+}
+
 /// Config file used at runtime.
 ///
 /// Test mode uses `config.test.toml`, so `--config --test` never touches the
@@ -383,6 +396,11 @@ pub fn state_path(mode: Mode) -> PathBuf {
 /// File that remembers the sidetone level this app set last.
 pub fn level_path(mode: Mode) -> PathBuf {
     level_path_in(&cache_dir(), mode)
+}
+
+/// File that remembers whether the headset lights were last set on.
+pub fn lights_state_path(mode: Mode) -> PathBuf {
+    lights_state_path_in(&cache_dir(), mode)
 }
 
 /// Load the configuration, creating it with defaults when it does not exist.
@@ -607,8 +625,8 @@ mod tests {
     use std::io::Cursor;
     use tempfile::tempdir;
 
-    /// One empty answer for each of the ten key prompts.
-    const EMPTY_KEYS: [&str; 10] = [""; 10];
+    /// One empty answer for each of the eleven key prompts.
+    const EMPTY_KEYS: [&str; 11] = [""; 11];
 
     const FULL_TOML: &str = "\
 default_sidetone = 37
@@ -638,6 +656,7 @@ quit = \"r\"
             full: ch('v'),
             none: ch('u'),
             config: ch('t'),
+            device: ch('m'),
             verbose: ch('s'),
             help: ch('?'),
             quit: ch('r'),
@@ -767,6 +786,36 @@ quit = \"r\"
     }
 
     #[test]
+    fn lights_state_path_in_normal_mode_uses_plain_file_name() {
+        let dir = tempdir().unwrap();
+        let path = lights_state_path_in(dir.path(), Mode::Normal);
+
+        assert_eq!(path.file_name().unwrap(), "headset-tui-lights-state");
+        assert_eq!(path, dir.path().join("headset-tui-lights-state"));
+    }
+
+    #[test]
+    fn lights_state_path_in_test_mode_uses_test_suffix() {
+        let dir = tempdir().unwrap();
+        let path = lights_state_path_in(dir.path(), Mode::Test);
+
+        assert_eq!(path.file_name().unwrap(), "headset-tui-lights-state.test");
+        assert_eq!(path, dir.path().join("headset-tui-lights-state.test"));
+    }
+
+    #[test]
+    fn lights_state_path_in_stays_inside_given_directory() {
+        let dir = tempdir().unwrap();
+
+        for mode in [Mode::Normal, Mode::Test] {
+            let path = lights_state_path_in(dir.path(), mode);
+
+            assert!(path.starts_with(dir.path()));
+            assert_eq!(path.parent(), Some(dir.path()));
+        }
+    }
+
+    #[test]
     fn normal_and_test_paths_are_distinct() {
         let dir = tempdir().unwrap();
 
@@ -781,6 +830,10 @@ quit = \"r\"
         assert_ne!(
             level_path_in(dir.path(), Mode::Normal),
             level_path_in(dir.path(), Mode::Test)
+        );
+        assert_ne!(
+            lights_state_path_in(dir.path(), Mode::Normal),
+            lights_state_path_in(dir.path(), Mode::Test)
         );
     }
 
@@ -798,6 +851,7 @@ quit = \"r\"
         assert_eq!(keys.none, ch('e'));
         assert_eq!(keys.quit, ch('q'));
         assert_eq!(keys.config, ch('c'));
+        assert_eq!(keys.device, ch('m'));
         assert_eq!(keys.verbose, ch('v'));
         assert_eq!(keys.help, ch('?'));
     }
@@ -889,6 +943,7 @@ quit = \"r\"
             (KeyField::Full, "Set sidetone to full (128)", "full"),
             (KeyField::None, "Set sidetone to none (0)", "none"),
             (KeyField::Config, "Open configuration menu", "config"),
+            (KeyField::Device, "Open device controls", "device"),
             (KeyField::Verbose, "Toggle verbose mode", "verbose"),
             (KeyField::Help, "Show key help", "help"),
             (KeyField::Quit, "Quit the application", "quit"),
@@ -1179,6 +1234,18 @@ quit = \"r\"
     }
 
     #[test]
+    fn old_config_without_device_binds_m() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, FULL_TOML).unwrap();
+
+        let config = read(&path).expect("old config without device should load");
+
+        assert_eq!(config.keys.device, ch('m'));
+        assert_eq!(config.keys, custom_keys());
+    }
+
+    #[test]
     fn read_defaults_missing_sidetone_to_zero() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1294,7 +1361,9 @@ quit = \"r\"
 
         save_to_path(&path, &Config::default()).unwrap();
         let content = fs::read_to_string(&path).unwrap();
-        assert!(!content.contains("device"));
+        let document: toml::Value = toml::from_str(&content).unwrap();
+        assert!(document.get("device").is_none());
+        assert!(document["keys"].get("device").is_some());
 
         let configured = Config {
             device: Some(DeviceId::new(0xf00b, 0xa00c)),
@@ -1535,7 +1604,7 @@ quit = \"r\"
         let path = dir.path().join("config.toml");
         let lines = [
             "50", "", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "?",
-            "z", "w",
+            "m", "z", "w",
         ];
 
         let output = run_dialog(&path, &lines);
@@ -1552,8 +1621,9 @@ quit = \"r\"
                 full: KeyBinding::Special(SpecialKey::Tab),
                 none: KeyBinding::Special(SpecialKey::BackTab),
                 config: KeyBinding::Ctrl('n'),
-                verbose: KeyBinding::Special(SpecialKey::Delete),
-                help: ch('?'),
+                device: KeyBinding::Special(SpecialKey::Delete),
+                verbose: ch('?'),
+                help: ch('m'),
                 quit: ch('z'),
             }
         );
@@ -1565,7 +1635,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50", ""];
-        lines.extend(["", "", " ", "", "", "", "", "", "", ""]);
+        lines.extend(["", "", " ", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         run_dialog(&path, &lines);
@@ -1579,7 +1649,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            "50", "", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "?", "Z", "w",
+            "50", "", "A", "CTRL+N", "F", "W", "E", "C", "M", "V", "Q", "?", "Z", "w",
         ];
 
         run_dialog(&path, &lines);
@@ -1595,7 +1665,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50", "", "alt+n", "z"];
-        lines.extend(["", "", "", "", "", "", "", "", ""]);
+        lines.extend(["", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1610,7 +1680,8 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            " 64 ", "", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " s ", " ? ", " r ", " W ",
+            " 64 ", "", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " M ", " s ", " ? ",
+            " r ", " W ",
         ];
 
         run_dialog(&path, &lines);
@@ -1657,7 +1728,7 @@ quit = \"r\"
         let before = fs::read_to_string(&path).unwrap();
 
         let mut lines = vec!["10", ""];
-        lines.extend(["b", "c", "d", "e", "g", "i", "m", "n", "o", "p"]);
+        lines.extend(["b", "c", "d", "e", "g", "i", "m", "f", "n", "o", "p"]);
         lines.push("esc");
         run_dialog(&path, &lines);
 
@@ -1672,9 +1743,9 @@ quit = \"r\"
         let mut lines = vec!["50", ""];
 
         // First pass: dec1 collides with the default dec10 binding.
-        lines.extend(["s", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["s", "", "", "", "", "", "", "", "", "", ""]);
         // Second pass: move dec1 to a free key.
-        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1692,9 +1763,9 @@ quit = \"r\"
         let mut lines = vec!["50", ""];
 
         // First pass: h is reserved for the fixed sidetone shortcut.
-        lines.extend(["h", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["h", "", "", "", "", "", "", "", "", "", ""]);
         // Second pass: use a free key.
-        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1708,8 +1779,8 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50", ""];
-        lines.extend(["+", "", "", "", "", "", "", "", "", ""]);
-        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["+", "", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1723,7 +1794,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50", ""];
-        lines.extend(["s", "a", "", "", "", "", "", "", "", ""]);
+        lines.extend(["s", "a", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         run_dialog(&path, &lines);
@@ -1813,6 +1884,7 @@ quit = \"r\"
             "Set sidetone to full (128) (full):",
             "Set sidetone to none (0) (none):",
             "Open configuration menu (config):",
+            "Open device controls (device):",
             "Toggle verbose mode (verbose):",
             "Show key help (help):",
             "Quit the application (quit):",

@@ -14,6 +14,7 @@ pub enum Action {
     SetPreset(u8),
     ToggleVerbose,
     Config,
+    Device,
     Help,
     Quit,
     None,
@@ -30,6 +31,7 @@ impl KeyField {
             KeyField::Full => Action::SetFull,
             KeyField::None => Action::SetNone,
             KeyField::Config => Action::Config,
+            KeyField::Device => Action::Device,
             KeyField::Verbose => Action::ToggleVerbose,
             KeyField::Help => Action::Help,
             KeyField::Quit => Action::Quit,
@@ -207,6 +209,7 @@ mod tests {
             none: ch('u'),
             quit: ch('y'),
             config: ch('n'),
+            device: ch('b'),
             verbose: ch('m'),
             help: ch('g'),
         }
@@ -224,6 +227,7 @@ mod tests {
             ('e', Action::SetNone),
             ('q', Action::Quit),
             ('c', Action::Config),
+            ('m', Action::Device),
             ('v', Action::ToggleVerbose),
             ('?', Action::Help),
         ];
@@ -250,6 +254,7 @@ mod tests {
             ('E', Action::SetNone),
             ('Q', Action::Quit),
             ('C', Action::Config),
+            ('M', Action::Device),
             ('V', Action::ToggleVerbose),
             ('?', Action::Help),
         ] {
@@ -302,6 +307,7 @@ mod tests {
             ('u', Action::SetNone),
             ('y', Action::Quit),
             ('n', Action::Config),
+            ('b', Action::Device),
             ('m', Action::ToggleVerbose),
             ('g', Action::Help),
         ] {
