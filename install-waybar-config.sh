@@ -45,7 +45,9 @@ if ! grep -q "\"$MODULE_NAME\":" "$WAYBAR_CONFIG"; then
     "format": "{text}",
     "tooltip": true,
     "on-click": "$TERMINAL_CMD $BINARY_PATH",
-    "on-right-click": "bash -c '$BINARY_PATH --toggle-sidetone &'"
+    "on-right-click": "bash -c '$BINARY_PATH --toggle-sidetone &'",
+    "on-scroll-up": "bash -c '$BINARY_PATH --increase 1 &'",
+    "on-scroll-down": "bash -c '$BINARY_PATH --decrease 1 &'"
   },
 EOF
 fi
