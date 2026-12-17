@@ -184,13 +184,18 @@ fn run_app(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
     let mut editor: Option<ConfigEditor> = None;
+    let mut help_open = false;
     let mut writer = app::SidetoneWriter::new(state.sidetone);
     let mut pending_since: Option<Instant> = None;
     let mut last_change: Option<Instant> = None;
 
     loop {
         terminal.draw(|frame| {
-            ui::draw_with_modal(frame, state, keys, editor.as_ref());
+            if help_open {
+                ui::draw_with_help(frame, state, keys, editor.as_ref(), true);
+            } else {
+                ui::draw_with_modal(frame, state, keys, editor.as_ref());
+            }
         })?;
 
         let poll_timeout = if writer.has_pending() {
@@ -263,6 +268,18 @@ fn run_app(
             continue;
         }
 
+        // The help overlay owns the keyboard while open: only the closing
+        // keys have an effect, everything else is ignored.
+        if help_open {
+            if let Some(key) = key
+                && input::help_overlay_closes(key, keys)
+            {
+                help_open = false;
+                last_refresh = Instant::now();
+            }
+            continue;
+        }
+
         let action = key
             .map(|key| input::key_to_action(key, keys))
             .unwrap_or(Action::None);
@@ -308,6 +325,12 @@ fn run_app(
                 pending_since = None;
                 last_change = None;
                 editor = Some(ConfigEditor::new(config::load(state.mode)));
+            }
+            Outcome::OpenHelp => {
+                writer.flush(state, headset);
+                pending_since = None;
+                last_change = None;
+                help_open = true;
             }
         }
 

@@ -15,6 +15,8 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
   keys update the gauge immediately and send only the final level to the device
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone in a modal
+- **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
+  `Esc`, `?` or `Enter` close it
 - **Verbose Mode** - Press `v` to show the battery state, sidetone source, mode and key status
 - **Test Mode** - `--test` runs the whole tool against HeadsetControl's simulated device, no headset required
 - Automatically hidden from your waybar when no headphones are connected. Tui can still be launched from your terminal.
@@ -129,6 +131,7 @@ Default keybindings:
 - **f** - Set sidetone to full (128)
 - **e** - Set sidetone to none (0)
 - **c** - Open the configuration modal
+- **?** - Show key help; the overlay closes with `Esc`, `?` or `Enter`
 - **v** - Toggle verbose mode (battery state, sidetone source, mode, and whether
   the keys are customized)
 - **q/ESC** - Quit
@@ -144,6 +147,10 @@ Fixed sidetone shortcuts, always available:
 assigned to another action. Keybindings must also be unique; both the
 configuration modal and the `--config` dialog reject a key that is already in
 use.
+
+The help overlay is built from the current configuration plus the fixed
+shortcuts above, so rebound keys are shown with their new bindings. In the TUI
+footer, the compact shortcut line still fits a 100-column terminal.
 
 ## Usage
 
