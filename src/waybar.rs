@@ -1,5 +1,6 @@
 //! Waybar JSON output.
 
+use crate::app::format_minutes;
 use crate::cli::Mode;
 use crate::headset::{BatteryState, HeadsetStatus};
 use serde_json::Value;
@@ -48,19 +49,36 @@ pub fn status_output(status: &HeadsetStatus) -> WaybarOutput {
         BatteryState::Unavailable => unreachable!("handled above"),
     };
 
-    let tooltip = match status.battery_state {
+    WaybarOutput {
+        text: format!("<span foreground=\"{color}\" font_weight=\"bold\">{ICON}</span>"),
+        class: class.to_string(),
+        tooltip: Some(battery_tooltip(status)),
+    }
+}
+
+/// Build the multiline tooltip: battery line first, then optional details.
+fn battery_tooltip(status: &HeadsetStatus) -> String {
+    let mut lines = vec![match status.battery_state {
         BatteryState::Charging => "󰂄 Charging".to_string(),
         BatteryState::Good => format!("󱊣 {}%", status.battery_level),
         BatteryState::Medium => format!("󱊢 {}%", status.battery_level),
         BatteryState::Low => format!("󱊡 {}%", status.battery_level),
-        BatteryState::Unavailable => unreachable!("handled above"),
-    };
+        BatteryState::Unavailable => unreachable!("unavailable is handled before the tooltip"),
+    }];
 
-    WaybarOutput {
-        text: format!("<span foreground=\"{color}\" font_weight=\"bold\">{ICON}</span>"),
-        class: class.to_string(),
-        tooltip: Some(tooltip),
+    if !status.device_name.is_empty() {
+        lines.push(status.device_name.clone());
     }
+
+    if let Some(minutes) = status.time_to_empty_min {
+        lines.push(format!("Remaining: {}", format_minutes(minutes)));
+    }
+
+    if let Some(minutes) = status.time_to_full_min {
+        lines.push(format!("Full in: {}", format_minutes(minutes)));
+    }
+
+    lines.join("\n")
 }
 
 /// Output shown when no headset (or, in test mode, no mock device) is available.
@@ -107,7 +125,7 @@ mod tests {
 
         assert_eq!(output.text, icon_span("#0066ff"));
         assert_eq!(output.class, "headset-charging");
-        assert_eq!(output.tooltip.as_deref(), Some("󰂄 Charging"));
+        assert_eq!(output.tooltip.as_deref(), Some("󰂄 Charging\nTest Device"));
     }
 
     #[test]
@@ -115,9 +133,22 @@ mod tests {
         for level in [0, 14, 50, 100] {
             let output = status_output(&status(BatteryState::Charging, level));
 
-            assert_eq!(output.tooltip.as_deref(), Some("󰂄 Charging"));
+            assert_eq!(output.tooltip.as_deref(), Some("󰂄 Charging\nTest Device"));
             assert_eq!(output.class, "headset-charging");
         }
+    }
+
+    #[test]
+    fn charging_tooltip_shows_time_to_full() {
+        let mut status = status(BatteryState::Charging, 42);
+        status.time_to_full_min = Some(45);
+
+        let output = status_output(&status);
+
+        assert_eq!(
+            output.tooltip.as_deref(),
+            Some("󰂄 Charging\nTest Device\nFull in: 45m")
+        );
     }
 
     // --- good --------------------------------------------------------------
@@ -128,7 +159,7 @@ mod tests {
 
         assert_eq!(output.text, icon_span("#90ee90"));
         assert_eq!(output.class, "headset-good");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊣 100%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊣 100%\nTest Device"));
     }
 
     #[test]
@@ -136,7 +167,20 @@ mod tests {
         let output = status_output(&status(BatteryState::Good, 51));
 
         assert_eq!(output.class, "headset-good");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊣 51%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊣 51%\nTest Device"));
+    }
+
+    #[test]
+    fn good_tooltip_shows_remaining_time() {
+        let mut status = status(BatteryState::Good, 90);
+        status.time_to_empty_min = Some(144);
+
+        let output = status_output(&status);
+
+        assert_eq!(
+            output.tooltip.as_deref(),
+            Some("󱊣 90%\nTest Device\nRemaining: 2h 24m")
+        );
     }
 
     // --- medium ------------------------------------------------------------
@@ -148,7 +192,7 @@ mod tests {
         assert_eq!(output.text, icon_span("#ffff00"));
         assert_eq!(output.class, "headset-medium");
         // Class and tooltip now use the same threshold, so the glyph matches.
-        assert_eq!(output.tooltip.as_deref(), Some("󱊢 50%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊢 50%\nTest Device"));
     }
 
     #[test]
@@ -156,7 +200,7 @@ mod tests {
         let output = status_output(&status(BatteryState::Medium, 49));
 
         assert_eq!(output.class, "headset-medium");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊢 49%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊢 49%\nTest Device"));
     }
 
     #[test]
@@ -165,7 +209,7 @@ mod tests {
 
         assert_eq!(output.text, icon_span("#ffff00"));
         assert_eq!(output.class, "headset-medium");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊢 15%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊢 15%\nTest Device"));
     }
 
     // --- low ---------------------------------------------------------------
@@ -176,7 +220,7 @@ mod tests {
 
         assert_eq!(output.text, icon_span("#ff0000"));
         assert_eq!(output.class, "headset-low");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊡 14%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊡 14%\nTest Device"));
     }
 
     #[test]
@@ -184,7 +228,7 @@ mod tests {
         let output = status_output(&status(BatteryState::Low, 0));
 
         assert_eq!(output.class, "headset-low");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊡 0%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊡 0%\nTest Device"));
     }
 
     #[test]
@@ -192,7 +236,31 @@ mod tests {
         let output = status_output(&status(BatteryState::Low, -1));
 
         assert_eq!(output.class, "headset-low");
-        assert_eq!(output.tooltip.as_deref(), Some("󱊡 -1%"));
+        assert_eq!(output.tooltip.as_deref(), Some("󱊡 -1%\nTest Device"));
+    }
+
+    #[test]
+    fn tooltip_omits_missing_device_and_time_lines() {
+        let mut status = status(BatteryState::Good, 90);
+        status.device_name.clear();
+
+        let output = status_output(&status);
+
+        assert_eq!(output.tooltip.as_deref(), Some("󱊣 90%"));
+    }
+
+    #[test]
+    fn tooltip_lists_both_battery_times_when_present() {
+        let mut status = status(BatteryState::Good, 90);
+        status.time_to_empty_min = Some(0);
+        status.time_to_full_min = Some(120);
+
+        let output = status_output(&status);
+
+        assert_eq!(
+            output.tooltip.as_deref(),
+            Some("󱊣 90%\nTest Device\nRemaining: 0m\nFull in: 2h 0m")
+        );
     }
 
     // --- unavailable -------------------------------------------------------
@@ -264,7 +332,10 @@ mod tests {
 
         assert_eq!(value["text"], Value::String(output.text.clone()));
         assert_eq!(value["class"], Value::String("headset-good".to_string()));
-        assert_eq!(value["tooltip"], Value::String("󱊣 90%".to_string()));
+        assert_eq!(
+            value["tooltip"],
+            Value::String("󱊣 90%\nTest Device".to_string())
+        );
     }
 
     #[test]
@@ -277,7 +348,7 @@ mod tests {
             json!({
                 "text": icon_span("#ff0000"),
                 "class": "headset-low",
-                "tooltip": "󱊡 3%",
+                "tooltip": "󱊡 3%\nTest Device",
             })
         );
     }
