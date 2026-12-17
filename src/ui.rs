@@ -158,7 +158,7 @@ pub fn draw_with_modal(
     let key_label = |binding: crate::keybinding::KeyBinding| binding.to_string().to_uppercase();
     let help_text = format!(
         "[{}] Dec-1 [{}] Dec-10 [{}] Inc-1 [{}] Inc-10 [{}] Full [{}] None [{}] Verbose [{}] Config [{}] Quit\n\
-         ←/h -1   →/l +1   ↓/j -10   ↑/k +10",
+         ←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10",
         key_label(keys.dec1),
         key_label(keys.dec10),
         key_label(keys.inc1),
@@ -766,12 +766,20 @@ mod tests {
     fn help_footer_lists_arrow_and_hjkl_shortcuts() {
         let rendered = render(&state(), &KeyConfig::default());
 
-        for expected in ["←/h -1", "→/l +1", "↓/j -10", "↑/k +10"] {
+        for expected in ["←/h/- -1", "→/l/+ +1", "↓/j -10", "↑/k +10"] {
             assert!(
                 rendered.contains(expected),
                 "{expected:?} missing from help footer:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn help_footer_mentions_plus_and_minus() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        assert!(rendered.contains("←/h/- -1"), "{rendered}");
+        assert!(rendered.contains("→/l/+ +1"), "{rendered}");
     }
 
     #[test]

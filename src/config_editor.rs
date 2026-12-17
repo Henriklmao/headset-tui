@@ -484,6 +484,23 @@ mod tests {
     }
 
     #[test]
+    fn plus_and_minus_are_reserved_in_the_config_editor() {
+        for (key, message) in [
+            ('+', "quit: '+' is reserved for a fixed shortcut"),
+            ('-', "quit: '-' is reserved for a fixed shortcut"),
+        ] {
+            let mut editor = editor();
+            select(&mut editor, Row::Key(KeyField::Quit));
+
+            editor.handle_key(character(key));
+
+            assert_eq!(editor.config.keys.quit, ch('q'));
+            assert_eq!(editor.message.as_deref(), Some(message));
+            assert!(!editor.is_dirty());
+        }
+    }
+
+    #[test]
     fn a_valid_rebind_clears_a_conflict_message() {
         let mut editor = editor();
         select(&mut editor, Row::Key(KeyField::Quit));

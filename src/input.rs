@@ -122,10 +122,10 @@ fn fixed_action(key: &KeyEvent) -> Option<Action> {
         KeyCode::Down => Some(Action::DecBy10),
         KeyCode::Esc => Some(Action::Quit),
         KeyCode::Char(character) => match normalise_char(character) {
-            'h' => Some(Action::DecBy1),
+            'h' | '-' => Some(Action::DecBy1),
             'j' => Some(Action::DecBy10),
             'k' => Some(Action::IncBy10),
-            'l' => Some(Action::IncBy1),
+            'l' | '+' => Some(Action::IncBy1),
             _ => None,
         },
         _ => None,
@@ -293,6 +293,39 @@ mod tests {
                 "{character:?}"
             );
         }
+    }
+
+    #[test]
+    fn plus_and_minus_adjust_the_sidetone() {
+        let keys = KeyConfig::default();
+
+        assert_eq!(key_to_action(press('-'), &keys), Action::DecBy1);
+        assert_eq!(key_to_action(press('+'), &keys), Action::IncBy1);
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT),
+                &keys
+            ),
+            Action::IncBy1
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('-'), KeyModifiers::SHIFT),
+                &keys
+            ),
+            Action::DecBy1
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('+'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::None
+        );
+        assert_eq!(
+            key_to_action(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::ALT), &keys),
+            Action::None
+        );
     }
 
     #[test]
