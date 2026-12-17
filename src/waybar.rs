@@ -104,6 +104,7 @@ mod tests {
     fn status(state: BatteryState, level: i32) -> HeadsetStatus {
         HeadsetStatus {
             device_name: "Test Device".to_string(),
+            device_id: None,
             battery_level: level,
             battery_state: state,
             time_to_empty_min: None,
