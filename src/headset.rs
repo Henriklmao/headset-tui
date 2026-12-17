@@ -140,16 +140,43 @@ impl BatteryState {
 }
 
 /// Active noise cancelling mode passed to `headsetcontrol --anc`.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AncMode {
+    #[default]
     Off,
     NoiseCancelling,
     Ambient,
 }
 
-#[allow(dead_code)]
 impl AncMode {
+    /// Numeric mode index, also used in the device state cache.
+    pub const fn index(self) -> u8 {
+        match self {
+            AncMode::Off => 0,
+            AncMode::NoiseCancelling => 1,
+            AncMode::Ambient => 2,
+        }
+    }
+
+    /// Parse a numeric mode index; invalid values yield `None`.
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(AncMode::Off),
+            1 => Some(AncMode::NoiseCancelling),
+            2 => Some(AncMode::Ambient),
+            _ => None,
+        }
+    }
+
+    /// The next mode in the `Off -> Noise cancelling -> Ambient` cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            AncMode::Off => AncMode::NoiseCancelling,
+            AncMode::NoiseCancelling => AncMode::Ambient,
+            AncMode::Ambient => AncMode::Off,
+        }
+    }
+
     /// Numeric argument accepted by `headsetcontrol --anc`.
     pub const fn as_arg(self) -> &'static str {
         match self {
@@ -166,6 +193,26 @@ impl AncMode {
             AncMode::NoiseCancelling => "Noise cancelling",
             AncMode::Ambient => "Ambient",
         }
+    }
+}
+
+impl serde::Serialize for AncMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(self.index())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AncMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let index = u8::deserialize(deserializer)?;
+        Self::from_index(index)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid ANC mode {index}")))
     }
 }
 
@@ -200,6 +247,8 @@ pub struct HeadsetStatus {
     pub volume: Option<u8>,
     /// Equalizer preset names in device order (the `-p` index order).
     pub equalizer_presets: Vec<String>,
+    /// Number of built-in equalizer presets, when reported separately from names.
+    pub equalizer_presets_count: Option<u8>,
 }
 
 impl HeadsetStatus {
@@ -218,13 +267,9 @@ impl HeadsetStatus {
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_lights(&self, on: bool) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError>;
 }
 
@@ -297,22 +342,18 @@ impl HeadsetControl {
         command
     }
 
-    #[allow(dead_code)]
     fn lights_command(&self, on: bool) -> Command {
         self.write_command(&["-l", if on { "1" } else { "0" }])
     }
 
-    #[allow(dead_code)]
     fn volume_command(&self, level: u8) -> Command {
         self.write_command(&["--volume", &level.to_string()])
     }
 
-    #[allow(dead_code)]
     fn anc_command(&self, mode: AncMode) -> Command {
         self.write_command(&["--anc", mode.as_arg()])
     }
 
-    #[allow(dead_code)]
     fn equalizer_preset_command(&self, preset: u8) -> Command {
         self.write_command(&["-p", &preset.to_string()])
     }
@@ -428,6 +469,12 @@ struct Device {
     volume: Option<u8>,
     #[serde(default, deserialize_with = "deserialize_optional_presets")]
     equalizer_presets: Vec<String>,
+    #[serde(
+        default,
+        rename = "equalizer_presets_count",
+        deserialize_with = "deserialize_optional_level"
+    )]
+    equalizer_presets_count: Option<u8>,
 }
 
 /// Keep the valid string entries of `capabilities_str` and ignore malformed
@@ -637,6 +684,7 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         chatmix: device.chatmix,
         volume: device.volume,
         equalizer_presets: device.equalizer_presets.clone(),
+        equalizer_presets_count: device.equalizer_presets_count,
     };
     status.has_sidetone = status.has_capability("sidetone");
     Ok(status)
@@ -722,6 +770,7 @@ pub mod mock {
                 chatmix: None,
                 volume: None,
                 equalizer_presets: Vec::new(),
+                equalizer_presets_count: None,
             }))
         }
 
@@ -742,6 +791,7 @@ pub mod mock {
                 chatmix: None,
                 volume: None,
                 equalizer_presets: Vec::new(),
+                equalizer_presets_count: None,
             }))
         }
 
@@ -1068,6 +1118,7 @@ mod tests {
         assert_eq!(status.chatmix, None);
         assert_eq!(status.volume, None);
         assert!(status.equalizer_presets.is_empty());
+        assert_eq!(status.equalizer_presets_count, None);
     }
 
     /// Output of `headsetcontrol --test-device -o json` (4.3.0).
@@ -1114,6 +1165,7 @@ mod tests {
             "voltage_mv": 3650,
             "time_to_empty_min": 302
           },
+          "equalizer_presets_count": 4,
           "equalizer_presets": {
             "flat": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "bass boost": [6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1197,6 +1249,7 @@ mod tests {
             status.equalizer_presets,
             vec!["flat", "bass boost", "treble boost", "v-shape"]
         );
+        assert_eq!(status.equalizer_presets_count, Some(4));
         assert_eq!(status.capabilities.len(), 25);
         assert_eq!(status.capabilities[0], "sidetone");
         assert_eq!(status.capabilities[24], "light color");
@@ -1257,6 +1310,7 @@ mod tests {
         assert_eq!(status.chatmix, None);
         assert_eq!(status.volume, None);
         assert!(status.equalizer_presets.is_empty());
+        assert_eq!(status.equalizer_presets_count, None);
     }
 
     #[test]
@@ -1277,6 +1331,7 @@ mod tests {
         assert_eq!(status.chatmix, None);
         assert_eq!(status.volume, None);
         assert!(status.equalizer_presets.is_empty());
+        assert_eq!(status.equalizer_presets_count, None);
         assert!(!status.has_capability("lights"));
     }
 
@@ -2147,6 +2202,7 @@ mod tests {
                 chatmix: None,
                 volume: None,
                 equalizer_presets: Vec::new(),
+                equalizer_presets_count: None,
             }
         );
         assert!(headset.calls().is_empty());
@@ -2210,6 +2266,27 @@ mod tests {
         assert_eq!(*headset.volume_calls.borrow(), vec![64]);
         assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::NoiseCancelling]);
         assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn anc_modes_cycle_through_indices_and_labels() {
+        let modes = [
+            (AncMode::Off, 0, "Off"),
+            (AncMode::NoiseCancelling, 1, "Noise cancelling"),
+            (AncMode::Ambient, 2, "Ambient"),
+        ];
+
+        for (mode, index, label) in modes {
+            assert_eq!(mode.index(), index);
+            assert_eq!(AncMode::from_index(index), Some(mode));
+            assert_eq!(mode.as_arg(), index.to_string());
+            assert_eq!(mode.label(), label);
+        }
+
+        assert_eq!(AncMode::Off.next(), AncMode::NoiseCancelling);
+        assert_eq!(AncMode::NoiseCancelling.next(), AncMode::Ambient);
+        assert_eq!(AncMode::Ambient.next(), AncMode::Off);
+        assert_eq!(AncMode::from_index(3), None);
     }
 
     #[test]

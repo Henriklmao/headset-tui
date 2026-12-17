@@ -545,6 +545,17 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
                 DeviceRow::Lights => {
                     format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
                 }
+                DeviceRow::Volume => {
+                    if editor.is_editing_volume() {
+                        format!("Volume: [{}_]/128", editor.volume_buffer())
+                    } else {
+                        format!("Volume: {}/128", editor.volume)
+                    }
+                }
+                DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
+                DeviceRow::EqualizerPreset => {
+                    format!("EQ preset: {}", editor.equalizer_preset_label())
+                }
                 DeviceRow::Mic => format!(
                     "Mic: {}",
                     match editor.mic_muted {
@@ -584,12 +595,23 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
         )));
     }
 
+    let (help_line, footer_line) = if editor.is_editing_volume() {
+        (
+            "Volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        )
+    } else {
+        (
+            "↑/↓/Tab select • Home/End jump • Enter/Space activate",
+            "Esc close • Volume: Enter edit, ←/→ ±1, ↑/↓ ±10",
+        )
+    };
     lines.push(Line::from(Span::styled(
-        "↑/↓/Tab select • Home/End jump • Enter/Space toggle",
+        help_line,
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::from(Span::styled(
-        "Esc close",
+        footer_line,
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -1419,6 +1441,105 @@ mod tests {
             Some(64),
             false,
         );
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 9);
+
+        assert!(rendered.contains("Chatmix: 64/128"));
+        assert!(rendered.contains("more up"));
+        assert!(!rendered.contains("Lights: Off"));
+    }
+
+    #[test]
+    fn device_modal_renders_volume_anc_and_equalizer_rows() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+            ],
+            None,
+            None,
+            None,
+            false,
+        );
+        editor.volume = 77;
+        editor.anc_mode = crate::headset::AncMode::NoiseCancelling;
+        editor.equalizer_presets = vec!["flat".to_string(), "bass".to_string()];
+        editor.equalizer_preset = 1;
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Volume: 77/128",
+            "ANC: Noise cancelling",
+            "EQ preset: bass (2/2)",
+            "←/→ ±1",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_renders_generic_equalizer_names_without_names() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["equalizer preset".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets_count = Some(3);
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("EQ preset: Preset 1 (1/3)"));
+    }
+
+    #[test]
+    fn device_modal_shows_the_volume_edit_buffer_and_footer() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["headset volume".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char('6')));
+        editor.handle_key(key(KeyCode::Char('4')));
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("Volume: [64_]/128"));
+        assert!(rendered.contains("Enter confirm"));
+        assert!(rendered.contains("Esc cancel edit"));
+    }
+
+    #[test]
+    fn device_modal_scrolls_all_controls_in_a_tiny_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+                "chatmix".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            Some(64),
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string()];
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 9);
 

@@ -380,6 +380,11 @@ pub fn lights_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-lights-state{}", mode.suffix()))
 }
 
+/// Path builder for the write-only device state cache inside `dir`.
+pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
+    dir.join(format!("headset-tui-device-state{}", mode.suffix()))
+}
+
 /// Config file used at runtime.
 ///
 /// Test mode uses `config.test.toml`, so `--config --test` never touches the
@@ -401,6 +406,11 @@ pub fn level_path(mode: Mode) -> PathBuf {
 /// File that remembers whether the headset lights were last set on.
 pub fn lights_state_path(mode: Mode) -> PathBuf {
     lights_state_path_in(&cache_dir(), mode)
+}
+
+/// Cache file for write-only device values (volume, ANC, equalizer preset).
+pub fn device_state_path(mode: Mode) -> PathBuf {
+    device_state_path_in(&cache_dir(), mode)
 }
 
 /// Load the configuration, creating it with defaults when it does not exist.
@@ -816,6 +826,36 @@ quit = \"r\"
     }
 
     #[test]
+    fn device_state_path_in_normal_mode_uses_plain_file_name() {
+        let dir = tempdir().unwrap();
+        let path = device_state_path_in(dir.path(), Mode::Normal);
+
+        assert_eq!(path.file_name().unwrap(), "headset-tui-device-state");
+        assert_eq!(path, dir.path().join("headset-tui-device-state"));
+    }
+
+    #[test]
+    fn device_state_path_in_test_mode_uses_test_suffix() {
+        let dir = tempdir().unwrap();
+        let path = device_state_path_in(dir.path(), Mode::Test);
+
+        assert_eq!(path.file_name().unwrap(), "headset-tui-device-state.test");
+        assert_eq!(path, dir.path().join("headset-tui-device-state.test"));
+    }
+
+    #[test]
+    fn device_state_path_in_stays_inside_given_directory() {
+        let dir = tempdir().unwrap();
+
+        for mode in [Mode::Normal, Mode::Test] {
+            let path = device_state_path_in(dir.path(), mode);
+
+            assert!(path.starts_with(dir.path()));
+            assert_eq!(path.parent(), Some(dir.path()));
+        }
+    }
+
+    #[test]
     fn normal_and_test_paths_are_distinct() {
         let dir = tempdir().unwrap();
 
@@ -834,6 +874,10 @@ quit = \"r\"
         assert_ne!(
             lights_state_path_in(dir.path(), Mode::Normal),
             lights_state_path_in(dir.path(), Mode::Test)
+        );
+        assert_ne!(
+            device_state_path_in(dir.path(), Mode::Normal),
+            device_state_path_in(dir.path(), Mode::Test)
         );
     }
 

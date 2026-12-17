@@ -1,15 +1,20 @@
 //! In-TUI device controls modal.
 //!
 //! The modal shows only the controls and readings the connected device
-//! supports. Lights are writable; microphone status and chatmix are read-only.
+//! supports. Lights, volume, ANC and equalizer presets are writable;
+//! microphone status and chatmix are read-only.
 
-use crate::app::UiState;
+use crate::app::{DEFAULT_VOLUME, UiState};
+use crate::headset::{AncMode, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRow {
     Lights,
+    Volume,
+    Anc,
+    EqualizerPreset,
     Mic,
     MicAttached,
     Chatmix,
@@ -22,6 +27,12 @@ pub enum DeviceOutcome {
     Close,
     /// The user asked to write this lights state to the device.
     SetLights(bool),
+    /// The user asked to write this volume level to the device.
+    SetVolume(u8),
+    /// The user asked to write this ANC mode to the device.
+    SetAnc(AncMode),
+    /// The user asked to write this equalizer preset index to the device.
+    SetEqualizerPreset(u8),
 }
 
 /// State of the device controls modal.
@@ -33,6 +44,20 @@ pub struct DeviceEditor {
     pub mic_attached: Option<bool>,
     pub chatmix: Option<u8>,
     pub lights_on: bool,
+    /// Volume displayed in the modal (status read wins over the local cache).
+    pub volume: u8,
+    /// Volume read reported by the device, when available.
+    pub volume_reported: Option<u8>,
+    pub anc_mode: AncMode,
+    pub equalizer_presets: Vec<String>,
+    pub equalizer_presets_count: Option<u8>,
+    /// Selected equalizer preset index (0-based, matching `-p`).
+    pub equalizer_preset: u8,
+    editing_volume: bool,
+    volume_buffer: String,
+    /// True when the buffer was prefilled with Enter and the next digit should
+    /// replace it instead of appending.
+    volume_fresh: bool,
     selected: usize,
     pub message: Option<String>,
 }
@@ -54,6 +79,15 @@ impl DeviceEditor {
             mic_attached,
             chatmix,
             lights_on,
+            volume: DEFAULT_VOLUME,
+            volume_reported: None,
+            anc_mode: AncMode::default(),
+            equalizer_presets: Vec::new(),
+            equalizer_presets_count: None,
+            equalizer_preset: 0,
+            editing_volume: false,
+            volume_buffer: String::new(),
+            volume_fresh: false,
             selected: 0,
             message: None,
         }
@@ -61,14 +95,21 @@ impl DeviceEditor {
 
     /// Build a modal from the current UI state.
     pub fn from_state(state: &UiState) -> Self {
-        Self::new(
+        let mut editor = Self::new(
             state.device_name.clone(),
             state.capabilities.clone(),
             state.mic_muted,
             state.mic_attached,
             state.chatmix,
             state.lights_on,
-        )
+        );
+        editor.volume = state.current_volume();
+        editor.volume_reported = state.reported_volume;
+        editor.anc_mode = state.current_anc();
+        editor.equalizer_presets = state.equalizer_presets.clone();
+        editor.equalizer_presets_count = state.equalizer_presets_count;
+        editor.equalizer_preset = state.device_state.equalizer_preset.unwrap_or(0);
+        editor
     }
 
     fn has_capability(&self, capability: &str) -> bool {
@@ -86,6 +127,18 @@ impl DeviceEditor {
 
         if self.has_capability("lights") {
             rows.push(DeviceRow::Lights);
+        }
+
+        if self.has_capability("headset volume") || self.volume_reported.is_some() {
+            rows.push(DeviceRow::Volume);
+        }
+
+        if self.has_capability("anc") {
+            rows.push(DeviceRow::Anc);
+        }
+
+        if self.has_capability("equalizer preset") {
+            rows.push(DeviceRow::EqualizerPreset);
         }
 
         if self.mic_muted.is_some() || self.has_capability("microphone mute status") {
@@ -113,6 +166,49 @@ impl DeviceEditor {
         self.rows().get(self.selected).copied()
     }
 
+    /// Whether the volume value is currently being typed.
+    pub fn is_editing_volume(&self) -> bool {
+        self.editing_volume
+    }
+
+    /// Current volume edit buffer.
+    pub fn volume_buffer(&self) -> &str {
+        &self.volume_buffer
+    }
+
+    /// Number of selectable equalizer presets.
+    pub fn equalizer_preset_count(&self) -> usize {
+        if self.equalizer_presets.is_empty() {
+            usize::from(self.equalizer_presets_count.unwrap_or(0)).max(1)
+        } else {
+            self.equalizer_presets.len()
+        }
+    }
+
+    /// Selected equalizer preset index normalized to the available presets.
+    pub fn equalizer_preset_index(&self) -> usize {
+        usize::from(self.equalizer_preset) % self.equalizer_preset_count()
+    }
+
+    /// Display name of the preset at `index`, falling back to `Preset N`.
+    pub fn equalizer_preset_name(&self, index: usize) -> String {
+        self.equalizer_presets
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("Preset {}", index + 1))
+    }
+
+    /// Human readable label such as `flat (1/4)`.
+    pub fn equalizer_preset_label(&self) -> String {
+        let index = self.equalizer_preset_index();
+        format!(
+            "{} ({}/{})",
+            self.equalizer_preset_name(index),
+            index + 1,
+            self.equalizer_preset_count()
+        )
+    }
+
     fn next(&mut self, total: usize) {
         if total == 0 {
             self.selected = 0;
@@ -137,14 +233,48 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
+        if self.editing_volume {
+            return self.handle_volume_edit(key);
+        }
+
         let total = self.rows().len();
 
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
+            KeyCode::Up => {
+                if self.selected_row() == Some(DeviceRow::Volume) {
+                    self.adjust_volume(10)
+                } else {
+                    self.previous(total);
+                    DeviceOutcome::Continue
+                }
+            }
+            KeyCode::Down => {
+                if self.selected_row() == Some(DeviceRow::Volume) {
+                    self.adjust_volume(-10)
+                } else {
+                    self.next(total);
+                    DeviceOutcome::Continue
+                }
+            }
+            KeyCode::Left => {
+                if self.selected_row() == Some(DeviceRow::Volume) {
+                    self.adjust_volume(-1)
+                } else {
+                    DeviceOutcome::Continue
+                }
+            }
+            KeyCode::Right => {
+                if self.selected_row() == Some(DeviceRow::Volume) {
+                    self.adjust_volume(1)
+                } else {
+                    DeviceOutcome::Continue
+                }
+            }
+            KeyCode::BackTab => {
                 self.previous(total);
                 DeviceOutcome::Continue
             }
-            KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Tab => {
                 self.next(total);
                 DeviceOutcome::Continue
             }
@@ -157,17 +287,132 @@ impl DeviceEditor {
                 DeviceOutcome::Continue
             }
             KeyCode::Esc => DeviceOutcome::Close,
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate(),
+            KeyCode::Enter => self.activate(),
+            KeyCode::Char(' ') => self.activate_space(),
             _ => DeviceOutcome::Continue,
+        }
+    }
+
+    fn adjust_volume(&mut self, delta: i16) -> DeviceOutcome {
+        let level = (i16::from(self.volume) + delta).clamp(0, i16::from(SIDETONE_MAX)) as u8;
+
+        if level == self.volume {
+            DeviceOutcome::Continue
+        } else {
+            self.message = None;
+            DeviceOutcome::SetVolume(level)
         }
     }
 
     fn activate(&mut self) -> DeviceOutcome {
         match self.selected_row() {
             Some(DeviceRow::Lights) => DeviceOutcome::SetLights(!self.lights_on),
+            Some(DeviceRow::Volume) => {
+                self.begin_volume_edit();
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::Anc) => self.next_anc(),
+            Some(DeviceRow::EqualizerPreset) => self.next_equalizer_preset(),
             Some(DeviceRow::Mic | DeviceRow::MicAttached | DeviceRow::Chatmix) | None => {
                 DeviceOutcome::Continue
             }
+        }
+    }
+
+    fn activate_space(&mut self) -> DeviceOutcome {
+        match self.selected_row() {
+            Some(DeviceRow::Lights | DeviceRow::Anc | DeviceRow::EqualizerPreset) => {
+                self.activate()
+            }
+            Some(
+                DeviceRow::Volume | DeviceRow::Mic | DeviceRow::MicAttached | DeviceRow::Chatmix,
+            )
+            | None => DeviceOutcome::Continue,
+        }
+    }
+
+    fn next_anc(&mut self) -> DeviceOutcome {
+        let next = self.anc_mode.next();
+        self.message = None;
+        DeviceOutcome::SetAnc(next)
+    }
+
+    fn next_equalizer_preset(&mut self) -> DeviceOutcome {
+        let count = self.equalizer_preset_count();
+        let current = self.equalizer_preset_index();
+        let next = (current + 1) % count;
+
+        if next == current {
+            DeviceOutcome::Continue
+        } else {
+            self.message = None;
+            DeviceOutcome::SetEqualizerPreset(next as u8)
+        }
+    }
+
+    fn begin_volume_edit(&mut self) {
+        self.editing_volume = true;
+        self.volume_buffer = self.volume.to_string();
+        // Let the first typed digit replace the prefilled value.
+        self.volume_fresh = true;
+        self.message = None;
+    }
+
+    fn handle_volume_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
+        match key.code {
+            KeyCode::Char(character) if character.is_ascii_digit() => {
+                let buffer = if self.volume_fresh {
+                    self.volume_fresh = false;
+                    String::new()
+                } else {
+                    self.volume_buffer.clone()
+                };
+
+                let candidate = format!("{buffer}{character}");
+                match candidate.parse::<u16>() {
+                    Ok(value) if value <= u16::from(SIDETONE_MAX) => {
+                        self.volume_buffer = candidate;
+                        self.message = None;
+                    }
+                    _ => {
+                        self.message = Some(format!("Volume must be between 0 and {SIDETONE_MAX}"));
+                    }
+                }
+                DeviceOutcome::Continue
+            }
+            KeyCode::Backspace => {
+                self.volume_buffer.pop();
+                self.volume_fresh = false;
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Enter => match self.volume_buffer.parse::<u16>() {
+                Ok(value) if value <= u16::from(SIDETONE_MAX) => {
+                    let level = value as u8;
+                    self.editing_volume = false;
+                    self.volume_fresh = false;
+                    self.volume_buffer.clear();
+                    self.message = None;
+
+                    if level == self.volume {
+                        DeviceOutcome::Continue
+                    } else {
+                        DeviceOutcome::SetVolume(level)
+                    }
+                }
+                _ => {
+                    self.message = Some(format!("Volume must be between 0 and {SIDETONE_MAX}"));
+                    DeviceOutcome::Continue
+                }
+            },
+            KeyCode::Esc => {
+                self.editing_volume = false;
+                self.volume_fresh = false;
+                self.volume_buffer.clear();
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            _ => DeviceOutcome::Continue,
         }
     }
 }
@@ -417,5 +662,384 @@ mod tests {
             DeviceRow::MicAttached,
             DeviceRow::Chatmix,
         ]
+    }
+
+    fn apply_outcome(editor: &mut DeviceEditor, outcome: DeviceOutcome) {
+        match outcome {
+            DeviceOutcome::SetLights(on) => editor.lights_on = on,
+            DeviceOutcome::SetVolume(level) => {
+                editor.volume = level;
+                editor.volume_reported = None;
+            }
+            DeviceOutcome::SetAnc(mode) => editor.anc_mode = mode,
+            DeviceOutcome::SetEqualizerPreset(index) => editor.equalizer_preset = index,
+            DeviceOutcome::Continue | DeviceOutcome::Close => {}
+        }
+    }
+
+    fn all_controls_editor() -> DeviceEditor {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+                "chatmix".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            Some(64),
+            false,
+        );
+        editor.volume_reported = Some(77);
+        editor.equalizer_presets = vec![
+            "flat".to_string(),
+            "bass boost".to_string(),
+            "treble boost".to_string(),
+            "v-shape".to_string(),
+        ];
+        editor.equalizer_presets_count = Some(4);
+        editor
+    }
+
+    #[test]
+    fn volume_anc_and_eq_rows_depend_on_capabilities_and_reads() {
+        for (capability, expected) in [
+            ("headset volume", DeviceRow::Volume),
+            ("anc", DeviceRow::Anc),
+            ("equalizer preset", DeviceRow::EqualizerPreset),
+        ] {
+            let editor = DeviceEditor::new(
+                "Device",
+                vec![capability.to_string()],
+                None,
+                None,
+                None,
+                false,
+            );
+
+            assert_eq!(editor.rows(), vec![expected], "{capability}");
+        }
+
+        let mut editor = DeviceEditor::new("Device", Vec::new(), None, None, None, false);
+        editor.volume_reported = Some(77);
+        assert_eq!(editor.rows(), vec![DeviceRow::Volume]);
+        editor.volume_reported = None;
+        assert!(editor.rows().is_empty());
+    }
+
+    #[test]
+    fn all_controls_are_listed_in_display_order() {
+        assert_eq!(
+            all_controls_editor().rows(),
+            vec![
+                DeviceRow::Lights,
+                DeviceRow::Volume,
+                DeviceRow::Anc,
+                DeviceRow::EqualizerPreset,
+                DeviceRow::Mic,
+                DeviceRow::MicAttached,
+                DeviceRow::Chatmix,
+            ]
+        );
+    }
+
+    #[test]
+    fn enter_starts_volume_digit_edit_and_commits_a_new_level() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_volume());
+        assert_eq!(editor.volume_buffer(), "77");
+
+        editor.handle_key(press(KeyCode::Char('6')));
+        editor.handle_key(press(KeyCode::Char('4')));
+        assert_eq!(editor.volume_buffer(), "64");
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetVolume(64)
+        );
+        assert!(!editor.is_editing_volume());
+    }
+
+    #[test]
+    fn committing_the_same_volume_is_a_noop() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+
+        for digit in ['7', '7'] {
+            editor.handle_key(press(KeyCode::Char(digit)));
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_volume());
+        assert_eq!(editor.volume, 77);
+    }
+
+    #[test]
+    fn volume_digits_above_max_are_rejected_with_a_message() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+
+        for digit in ['1', '2'] {
+            editor.handle_key(press(KeyCode::Char(digit)));
+        }
+        editor.handle_key(press(KeyCode::Char('9')));
+
+        assert_eq!(editor.volume_buffer(), "12");
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Volume must be between 0 and 128")
+        );
+    }
+
+    #[test]
+    fn volume_edit_rejects_an_empty_buffer_and_supports_backspace() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_volume());
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Volume must be between 0 and 128")
+        );
+
+        editor.handle_key(press(KeyCode::Char('5')));
+        assert_eq!(editor.volume_buffer(), "5");
+        editor.handle_key(press(KeyCode::Backspace));
+        assert_eq!(editor.volume_buffer(), "");
+    }
+
+    #[test]
+    fn escape_cancels_volume_editing_without_closing_the_modal() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('9')));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_volume());
+        assert_eq!(editor.volume, 77);
+        assert_eq!(editor.message, None);
+
+        assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn space_does_not_start_volume_editing() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_volume());
+    }
+
+    #[test]
+    fn arrow_keys_adjust_volume_by_1_and_10_and_clamp() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+
+        for (key, expected) in [
+            (KeyCode::Right, Some(78)),
+            (KeyCode::Left, Some(77)),
+            (KeyCode::Up, Some(87)),
+            (KeyCode::Down, Some(77)),
+        ] {
+            let outcome = editor.handle_key(press(key));
+            assert_eq!(
+                outcome,
+                expected.map_or(DeviceOutcome::Continue, DeviceOutcome::SetVolume)
+            );
+            apply_outcome(&mut editor, outcome);
+        }
+
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.volume = 128;
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Up)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Right)),
+            DeviceOutcome::Continue
+        );
+
+        editor.volume = 0;
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Down)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Left)),
+            DeviceOutcome::Continue
+        );
+    }
+
+    #[test]
+    fn arrow_adjustments_on_other_rows_do_not_change_volume() {
+        let mut editor = all_controls_editor();
+        let before = editor.volume;
+
+        for key in [KeyCode::Left, KeyCode::Right] {
+            assert_eq!(editor.handle_key(press(key)), DeviceOutcome::Continue);
+        }
+        assert_eq!(editor.volume, before);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
+    }
+
+    #[test]
+    fn enter_cycles_anc_off_noise_cancelling_and_ambient() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Tab));
+        editor.handle_key(press(KeyCode::Tab));
+
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Anc));
+        assert_eq!(editor.anc_mode, AncMode::Off);
+
+        for expected in [AncMode::NoiseCancelling, AncMode::Ambient, AncMode::Off] {
+            let outcome = editor.handle_key(press(KeyCode::Enter));
+            assert_eq!(outcome, DeviceOutcome::SetAnc(expected));
+            apply_outcome(&mut editor, outcome);
+            assert_eq!(editor.anc_mode, expected);
+        }
+    }
+
+    #[test]
+    fn space_also_cycles_anc() {
+        let mut editor = all_controls_editor();
+        editor.handle_key(press(KeyCode::Tab));
+        editor.handle_key(press(KeyCode::Tab));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::SetAnc(AncMode::NoiseCancelling)
+        );
+    }
+
+    #[test]
+    fn enter_cycles_equalizer_presets_and_wraps_around() {
+        let mut editor = all_controls_editor();
+        editor.equalizer_preset = 3;
+        editor.handle_key(press(KeyCode::Tab));
+        editor.handle_key(press(KeyCode::Tab));
+        editor.handle_key(press(KeyCode::Tab));
+
+        assert_eq!(editor.selected_row(), Some(DeviceRow::EqualizerPreset));
+        assert_eq!(editor.equalizer_preset_label(), "v-shape (4/4)");
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetEqualizerPreset(0));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.equalizer_preset_label(), "flat (1/4)");
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetEqualizerPreset(1));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.equalizer_preset_label(), "bass boost (2/4)");
+    }
+
+    #[test]
+    fn equalizer_presets_fall_back_to_generic_names_for_the_reported_count() {
+        let mut editor = DeviceEditor::new(
+            "Device",
+            vec!["equalizer preset".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets_count = Some(4);
+
+        assert_eq!(editor.rows(), vec![DeviceRow::EqualizerPreset]);
+        assert_eq!(editor.equalizer_preset_label(), "Preset 1 (1/4)");
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetEqualizerPreset(1));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.equalizer_preset_label(), "Preset 2 (2/4)");
+    }
+
+    #[test]
+    fn a_single_equalizer_preset_is_not_rewritten() {
+        let mut editor = DeviceEditor::new(
+            "Device",
+            vec!["equalizer preset".to_string()],
+            None,
+            None,
+            None,
+            false,
+        );
+
+        assert_eq!(editor.equalizer_preset_label(), "Preset 1 (1/1)");
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+    }
+
+    #[test]
+    fn from_state_uses_read_volume_and_remembers_local_controls() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.device_name = "Test Device".to_string();
+        state.capabilities = vec![
+            "headset volume".to_string(),
+            "anc".to_string(),
+            "equalizer preset".to_string(),
+        ];
+        state.reported_volume = Some(55);
+        state.device_state = crate::app::DeviceState {
+            volume: Some(30),
+            anc: Some(AncMode::Ambient),
+            equalizer_preset: Some(2),
+        };
+        state.equalizer_presets =
+            vec!["flat".to_string(), "bass".to_string(), "treble".to_string()];
+        state.equalizer_presets_count = Some(3);
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert_eq!(editor.volume, 55);
+        assert_eq!(editor.volume_reported, Some(55));
+        assert_eq!(editor.anc_mode, AncMode::Ambient);
+        assert_eq!(editor.equalizer_preset, 2);
+        assert_eq!(editor.equalizer_preset_label(), "treble (3/3)");
+    }
+
+    #[test]
+    fn from_state_falls_back_to_cached_volume_without_a_read() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.device_state.volume = Some(30);
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert_eq!(editor.volume, 30);
+        assert_eq!(editor.volume_reported, None);
     }
 }
