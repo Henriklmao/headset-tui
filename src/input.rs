@@ -11,6 +11,7 @@ pub enum Action {
     IncBy10,
     SetFull,
     SetNone,
+    SetPreset(u8),
     ToggleVerbose,
     Config,
     Help,
@@ -129,6 +130,7 @@ fn fixed_action(key: &KeyEvent) -> Option<Action> {
             'j' => Some(Action::DecBy10),
             'k' => Some(Action::IncBy10),
             'l' | '+' => Some(Action::IncBy1),
+            digit @ '1'..='5' => Some(Action::SetPreset(digit as u8 - b'1')),
             _ => None,
         },
         _ => None,
@@ -155,9 +157,9 @@ pub fn help_overlay_closes(key: KeyEvent, keys: &KeyConfig) -> bool {
 
 /// Map a key event to an action.
 ///
-/// The arrow keys and `h`/`j`/`k`/`l` are fixed sidetone shortcuts. They win
-/// over configured bindings, and the configuration editors refuse to assign
-/// them to an action.
+/// The arrow keys, `h`/`j`/`k`/`l`, `+`/`-` and digits `1`-`5` are fixed
+/// sidetone shortcuts. They win over configured bindings, and the
+/// configuration editors refuse to assign them to an action.
 pub fn key_to_action(key: KeyEvent, keys: &KeyConfig) -> Action {
     // Releases are not key presses (crossterm reports Releases on some
     // terminals and platforms); repeats are handled like fresh presses.
@@ -376,6 +378,54 @@ mod tests {
             key_to_action(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::ALT), &keys),
             Action::None
         );
+    }
+
+    #[test]
+    fn digit_keys_select_sidetone_presets() {
+        let keys = KeyConfig::default();
+
+        for (character, index) in [('1', 0), ('2', 1), ('3', 2), ('4', 3), ('5', 4)] {
+            assert_eq!(
+                key_to_action(press(character), &keys),
+                Action::SetPreset(index),
+                "{character:?}"
+            );
+            assert_eq!(
+                key_to_action(
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT),
+                    &keys
+                ),
+                Action::SetPreset(index),
+                "shifted {character:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_digits_ignore_ctrl_alt_and_super() {
+        let keys = KeyConfig::default();
+
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            for character in ['1', '2', '3', '4', '5'] {
+                assert_eq!(
+                    key_to_action(KeyEvent::new(KeyCode::Char(character), modifiers), &keys),
+                    Action::None,
+                    "{character:?} with {modifiers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn digit_keys_work_with_custom_bindings() {
+        let keys = custom_keys();
+
+        assert_eq!(key_to_action(press('1'), &keys), Action::SetPreset(0));
+        assert_eq!(key_to_action(press('5'), &keys), Action::SetPreset(4));
     }
 
     #[test]

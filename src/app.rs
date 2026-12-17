@@ -1,6 +1,7 @@
 //! Application state and the actions that mutate it.
 
 use crate::cli::Mode;
+use crate::config::{Config, default_presets};
 use crate::headset::{BatteryState, Headset, HeadsetError, HeadsetStatus, SIDETONE_MAX};
 use crate::input::Action;
 use std::io;
@@ -96,6 +97,8 @@ pub struct UiState {
     pub sidetone_reported: bool,
     pub verbose_mode: bool,
     pub mode: Mode,
+    /// Sidetone levels assigned to the fixed keys `1`-`5`.
+    pub presets: [u8; 5],
     /// Last failure reported by the headset backend, if any.
     pub last_error: Option<String>,
 }
@@ -111,6 +114,7 @@ impl UiState {
             sidetone_reported: false,
             verbose_mode: false,
             mode,
+            presets: default_presets(),
             last_error: None,
         }
     }
@@ -165,6 +169,7 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
         Action::IncBy10 => shift(state, writer, 10),
         Action::SetFull => set_sidetone_level(state, writer, SIDETONE_MAX),
         Action::SetNone => set_sidetone_level(state, writer, 0),
+        Action::SetPreset(index) => set_preset(state, writer, index),
         Action::ToggleVerbose => state.verbose_mode = !state.verbose_mode,
         Action::Config => return Outcome::OpenConfig,
         Action::Help => return Outcome::OpenHelp,
@@ -178,6 +183,22 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
 fn shift(state: &mut UiState, writer: &mut SidetoneWriter, delta: i16) {
     let level = (i16::from(state.sidetone) + delta).clamp(0, i16::from(SIDETONE_MAX)) as u8;
     set_sidetone_level(state, writer, level);
+}
+
+/// Apply preset `index` through the normal sidetone path.
+///
+/// Missing indices are ignored; stored values above the maximum are clamped.
+fn set_preset(state: &mut UiState, writer: &mut SidetoneWriter, index: u8) {
+    let Some(&preset) = state.presets.get(usize::from(index)) else {
+        return;
+    };
+
+    set_sidetone_level(state, writer, preset.min(SIDETONE_MAX));
+}
+
+/// Adopt the parts of a saved configuration that are mirrored in [`UiState`].
+pub fn apply_saved_config(state: &mut UiState, config: &Config) {
+    state.presets = config.presets;
 }
 
 /// Set the sidetone level and update the gauge, queuing the device write.
@@ -332,6 +353,7 @@ mod tests {
         assert!(!state.sidetone_reported);
         assert!(!state.verbose_mode);
         assert_eq!(state.mode, Mode::Normal);
+        assert_eq!(state.presets, [0, 32, 64, 96, 128]);
         assert_eq!(state.last_error, None);
     }
 
@@ -683,6 +705,7 @@ mod tests {
             Action::IncBy10,
             Action::SetFull,
             Action::SetNone,
+            Action::SetPreset(2),
         ] {
             let headset = MockHeadset::available();
             let mut state = ui_state(50);
@@ -739,6 +762,7 @@ mod tests {
             Action::IncBy10,
             Action::SetFull,
             Action::SetNone,
+            Action::SetPreset(2),
         ] {
             apply_action(action, &mut state, &headset);
         }
@@ -746,6 +770,121 @@ mod tests {
         assert!(!state.has_sidetone);
         assert_eq!(state, before);
         assert!(headset.calls().is_empty());
+    }
+
+    // -- apply_action: sidetone presets ------------------------------------
+
+    #[test]
+    fn preset_actions_use_the_current_presets() {
+        let headset = MockHeadset::available();
+
+        for (index, expected) in [(0, 0), (1, 32), (2, 64), (3, 96), (4, 128)] {
+            let mut state = ui_state(10);
+
+            let outcome = apply_action(Action::SetPreset(index), &mut state, &headset);
+
+            assert_eq!(outcome, Outcome::Continue);
+            assert_eq!(state.sidetone, expected, "index {index}");
+        }
+
+        assert_eq!(headset.calls(), vec![0, 32, 64, 96, 128]);
+    }
+
+    #[test]
+    fn preset_actions_use_custom_presets() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(20);
+        state.presets = [5, 10, 20, 30, 40];
+
+        apply_action(Action::SetPreset(1), &mut state, &headset);
+
+        assert_eq!(state.sidetone, 10);
+        assert_eq!(headset.calls(), vec![10]);
+    }
+
+    #[test]
+    fn preset_actions_clamp_values_above_max() {
+        for index in [0, 4] {
+            let headset = MockHeadset::available();
+            let mut state = ui_state(10);
+            state.presets = [200, 129, 128, 0, 255];
+
+            apply_action(Action::SetPreset(index), &mut state, &headset);
+
+            assert_eq!(state.sidetone, SIDETONE_MAX, "index {index}");
+            assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+        }
+    }
+
+    #[test]
+    fn invalid_preset_indices_are_noops() {
+        for index in [5, 6, 255] {
+            let headset = MockHeadset::available();
+            let mut state = ui_state(50);
+            let before = state.clone();
+
+            let outcome = apply_action(Action::SetPreset(index), &mut state, &headset);
+
+            assert_eq!(outcome, Outcome::Continue);
+            assert_eq!(state, before);
+            assert!(headset.calls().is_empty(), "index {index}");
+        }
+    }
+
+    #[test]
+    fn preset_action_does_not_rewrite_the_same_level() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(64);
+
+        apply_action(Action::SetPreset(2), &mut state, &headset);
+
+        assert_eq!(state.sidetone, 64);
+        assert!(headset.calls().is_empty());
+    }
+
+    #[test]
+    fn preset_action_is_a_noop_without_sidetone_support() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(50);
+        state.has_sidetone = false;
+        let before = state.clone();
+
+        let outcome = apply_action(Action::SetPreset(4), &mut state, &headset);
+
+        assert_eq!(outcome, Outcome::Continue);
+        assert_eq!(state, before);
+        assert!(headset.calls().is_empty());
+    }
+
+    #[test]
+    fn preset_changes_are_debounced_like_other_level_changes() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+        let mut writer = SidetoneWriter::new(state.sidetone);
+
+        super::apply_action(Action::SetPreset(4), &mut state, &mut writer);
+        super::apply_action(Action::SetPreset(1), &mut state, &mut writer);
+
+        assert_eq!(state.sidetone, 32);
+        assert!(headset.calls().is_empty());
+        assert_eq!(writer.pending(), Some(32));
+
+        assert!(writer.flush(&mut state, &headset));
+        assert_eq!(headset.calls(), vec![32]);
+    }
+
+    #[test]
+    fn saved_config_updates_ui_presets() {
+        let mut state = ui_state(10);
+        let config = Config {
+            presets: [1, 2, 3, 4, 5],
+            ..Config::default()
+        };
+
+        apply_saved_config(&mut state, &config);
+
+        assert_eq!(state.presets, [1, 2, 3, 4, 5]);
+        assert_eq!(state.sidetone, 10);
     }
 
     // -- apply_action: recording and failure behaviour ---------------------

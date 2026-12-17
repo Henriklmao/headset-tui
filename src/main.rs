@@ -125,6 +125,7 @@ fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     let initial = app::initial_level(reported, saved, config.default_sidetone);
 
     let mut state = UiState::new(initial, mode);
+    app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
 
     match reported {
@@ -231,6 +232,7 @@ fn run_app(
                                 .unwrap_or(false);
 
                             *keys = config.keys.clone();
+                            app::apply_saved_config(state, &config);
                             editor = None;
 
                             // A changed default is an explicit choice, so make
