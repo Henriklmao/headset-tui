@@ -228,6 +228,20 @@ pub fn set_sidetone_level(state: &mut UiState, writer: &mut SidetoneWriter, leve
     writer.request(level);
 }
 
+/// Format a duration in minutes as a compact human readable string.
+///
+/// Examples: `0m`, `45m`, `2h 24m`.
+pub fn format_minutes(minutes: u32) -> String {
+    let hours = minutes / 60;
+    let remainder = minutes % 60;
+
+    if hours > 0 {
+        format!("{hours}h {remainder}m")
+    } else {
+        format!("{remainder}m")
+    }
+}
+
 /// Pick the level shown when the TUI starts.
 ///
 /// A level reported by the device wins (it may have been changed elsewhere),
@@ -1295,6 +1309,24 @@ mod tests {
         assert_eq!(outcome, Outcome::Continue);
         assert_eq!(state, before);
         assert!(headset.calls().is_empty());
+    }
+
+    // -- format_minutes ----------------------------------------------------
+
+    #[test]
+    fn format_minutes_renders_compact_durations() {
+        assert_eq!(format_minutes(0), "0m");
+        assert_eq!(format_minutes(1), "1m");
+        assert_eq!(format_minutes(45), "45m");
+        assert_eq!(format_minutes(59), "59m");
+        assert_eq!(format_minutes(60), "1h 0m");
+        assert_eq!(format_minutes(144), "2h 24m");
+        assert_eq!(format_minutes(302), "5h 2m");
+    }
+
+    #[test]
+    fn format_minutes_handles_large_values() {
+        assert_eq!(format_minutes(u32::MAX), "71582788h 15m");
     }
 
     // -- initial_level -----------------------------------------------------
