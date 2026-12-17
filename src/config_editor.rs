@@ -5,8 +5,8 @@
 
 use crate::config::{Config, KeyField};
 use crate::headset::SIDETONE_MAX;
-use crate::keybinding::KeyBinding;
-use crossterm::event::{KeyCode, KeyEvent};
+use crate::keybinding::{KeyBinding, SpecialKey, is_forbidden_binding_char, normalise_char};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// One selectable row in the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub struct ConfigEditor {
     /// True when the buffer was prefilled with Enter and the next digit should
     /// replace it instead of appending.
     sidetone_fresh: bool,
+    capturing_key: Option<KeyField>,
     pub message: Option<String>,
 }
 
@@ -61,6 +62,7 @@ impl ConfigEditor {
             editing_sidetone: false,
             sidetone_buffer: String::new(),
             sidetone_fresh: false,
+            capturing_key: None,
             message,
         }
     }
@@ -88,6 +90,11 @@ impl ConfigEditor {
         &self.sidetone_buffer
     }
 
+    /// The key field currently waiting for a captured key press.
+    pub fn capturing_key(&self) -> Option<KeyField> {
+        self.capturing_key
+    }
+
     /// Whether anything was changed since the editor opened.
     pub fn is_dirty(&self) -> bool {
         self.config != self.original
@@ -105,6 +112,10 @@ impl ConfigEditor {
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
         if self.editing_sidetone {
             return self.handle_sidetone_edit(key);
+        }
+
+        if self.capturing_key.is_some() {
+            return self.handle_capture(key);
         }
 
         match key.code {
@@ -127,7 +138,9 @@ impl ConfigEditor {
             KeyCode::Enter => self.activate(),
             KeyCode::Esc => EditorOutcome::Cancel,
             KeyCode::F(2) => self.save(),
-            KeyCode::Char(character) if !character.is_control() => {
+            KeyCode::Char(character)
+                if character == ' ' || !is_forbidden_binding_char(character) =>
+            {
                 if character == ' ' && matches!(self.selected_row(), Row::Save | Row::Cancel) {
                     self.activate()
                 } else {
@@ -145,8 +158,8 @@ impl ConfigEditor {
                 self.begin_sidetone_edit();
                 EditorOutcome::Continue
             }
-            Row::Key(_) => {
-                self.next();
+            Row::Key(field) => {
+                self.begin_capture(field);
                 EditorOutcome::Continue
             }
             Row::Save => self.save(),
@@ -176,19 +189,7 @@ impl ConfigEditor {
             }
             Row::Key(field) => {
                 let key = KeyBinding::from_char(character);
-                match self.config.keys.binding_available(field, key) {
-                    Ok(()) => {
-                        field.set(&mut self.config.keys, key);
-                        // A different field may still carry a conflict loaded
-                        // from an older config, so re-check the whole set.
-                        self.message = self
-                            .config
-                            .keys
-                            .conflict()
-                            .map(|conflict| conflict.to_string());
-                    }
-                    Err(conflict) => self.message = Some(conflict.to_string()),
-                }
+                self.bind_key(field, key);
             }
             // Save and Cancel are activated by Enter or Space in `handle_key`;
             // other characters are ignored here.
@@ -202,6 +203,68 @@ impl ConfigEditor {
         // Let the first typed digit replace the prefilled value.
         self.sidetone_fresh = true;
         self.message = None;
+    }
+
+    fn begin_capture(&mut self, field: KeyField) {
+        self.capturing_key = Some(field);
+        self.editing_sidetone = false;
+        self.message = None;
+    }
+
+    /// Bind `key` to `field`, swapping with another field when needed.
+    ///
+    /// Returns whether the binding was applied. A reserved key leaves the
+    /// configuration untouched and keeps the error visible.
+    fn bind_key(&mut self, field: KeyField, key: KeyBinding) -> bool {
+        match self.config.keys.assign_or_swap(field, key) {
+            Ok(swapped) => {
+                // A different field may still carry a conflict loaded from an
+                // older config, so re-check the whole set.
+                self.message = self
+                    .config
+                    .keys
+                    .conflict()
+                    .map(|conflict| conflict.to_string())
+                    .or_else(|| swapped.map(|other| format!("Swapped with {}", other.name())));
+                true
+            }
+            Err(conflict) => {
+                self.message = Some(conflict.to_string());
+                false
+            }
+        }
+    }
+
+    fn handle_capture(&mut self, key: KeyEvent) -> EditorOutcome {
+        if key.kind == KeyEventKind::Release {
+            return EditorOutcome::Continue;
+        }
+
+        if key.code == KeyCode::Esc {
+            self.capturing_key = None;
+            self.message = None;
+            return EditorOutcome::Continue;
+        }
+
+        let Some(field) = self.capturing_key else {
+            return EditorOutcome::Continue;
+        };
+
+        match binding_from_key_event(&key) {
+            Ok(binding) => {
+                if self.bind_key(field, binding) {
+                    self.capturing_key = None;
+                }
+            }
+            Err(CaptureError::UnsupportedModifier) => {
+                self.message = Some("Alt/Super are not supported".to_string());
+            }
+            Err(CaptureError::UnsupportedKey) => {
+                self.message = Some("This key cannot be bound".to_string());
+            }
+        }
+
+        EditorOutcome::Continue
     }
 
     fn handle_sidetone_edit(&mut self, key: KeyEvent) -> EditorOutcome {
@@ -273,6 +336,60 @@ impl ConfigEditor {
                 false
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureError {
+    UnsupportedModifier,
+    UnsupportedKey,
+}
+
+fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, CaptureError> {
+    let modifiers = key.modifiers;
+    if modifiers.intersects(
+        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+    ) {
+        return Err(CaptureError::UnsupportedModifier);
+    }
+
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+
+    match key.code {
+        KeyCode::Char(character) => {
+            if ctrl {
+                if character == ' '
+                    || is_forbidden_binding_char(character)
+                    || (modifiers.contains(KeyModifiers::SHIFT) && !character.is_alphabetic())
+                {
+                    return Err(CaptureError::UnsupportedKey);
+                }
+                Ok(KeyBinding::Ctrl(normalise_char(character)))
+            } else if character != ' ' && is_forbidden_binding_char(character) {
+                Err(CaptureError::UnsupportedKey)
+            } else {
+                Ok(KeyBinding::from_char(character))
+            }
+        }
+        KeyCode::F(number) if !ctrl && (1..=12).contains(&number) => {
+            Ok(KeyBinding::Special(SpecialKey::F(number)))
+        }
+        KeyCode::Enter if !ctrl => Ok(KeyBinding::Special(SpecialKey::Enter)),
+        KeyCode::Tab if !ctrl => Ok(KeyBinding::Special(SpecialKey::Tab)),
+        KeyCode::BackTab if !ctrl => Ok(KeyBinding::Special(SpecialKey::BackTab)),
+        KeyCode::Backspace if !ctrl => Ok(KeyBinding::Special(SpecialKey::Backspace)),
+        KeyCode::Delete if !ctrl => Ok(KeyBinding::Special(SpecialKey::Delete)),
+        KeyCode::Insert if !ctrl => Ok(KeyBinding::Special(SpecialKey::Insert)),
+        KeyCode::Home if !ctrl => Ok(KeyBinding::Special(SpecialKey::Home)),
+        KeyCode::End if !ctrl => Ok(KeyBinding::Special(SpecialKey::End)),
+        KeyCode::PageUp if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageUp)),
+        KeyCode::PageDown if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageDown)),
+        KeyCode::Left if !ctrl => Ok(KeyBinding::Special(SpecialKey::Left)),
+        KeyCode::Right if !ctrl => Ok(KeyBinding::Special(SpecialKey::Right)),
+        KeyCode::Up if !ctrl => Ok(KeyBinding::Special(SpecialKey::Up)),
+        KeyCode::Down if !ctrl => Ok(KeyBinding::Special(SpecialKey::Down)),
+        KeyCode::Esc if !ctrl => Ok(KeyBinding::Special(SpecialKey::Esc)),
+        _ => Err(CaptureError::UnsupportedKey),
     }
 }
 
@@ -443,29 +560,185 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_key_row_advances() {
+    fn enter_on_a_key_row_starts_capture() {
         let mut editor = editor();
         select(&mut editor, Row::Key(KeyField::Dec1));
 
-        editor.handle_key(press(KeyCode::Enter));
+        let outcome = editor.handle_key(press(KeyCode::Enter));
 
-        assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec10));
+        assert_eq!(outcome, EditorOutcome::Continue);
+        assert_eq!(editor.capturing_key(), Some(KeyField::Dec1));
+        assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec1));
     }
 
     #[test]
-    fn duplicate_bindings_are_rejected() {
+    fn duplicate_bindings_are_swapped() {
         let mut editor = editor();
         select(&mut editor, Row::Key(KeyField::Quit));
 
         editor.handle_key(character('a'));
 
-        assert_eq!(editor.config.keys.quit, ch('q'));
+        assert_eq!(editor.config.keys.quit, ch('a'));
+        assert_eq!(editor.config.keys.dec1, ch('q'));
+        assert_eq!(editor.message.as_deref(), Some("Swapped with dec1"));
+        assert!(editor.is_dirty());
+    }
+
+    #[test]
+    fn typing_the_same_binding_is_a_noop() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Dec1));
+
+        editor.handle_key(character('a'));
+
         assert_eq!(editor.config.keys.dec1, ch('a'));
+        assert_eq!(editor.message, None);
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn capture_binds_special_keys_and_ends_capture() {
+        for (code, expected) in [
+            (KeyCode::Tab, SpecialKey::Tab),
+            (KeyCode::Enter, SpecialKey::Enter),
+            (KeyCode::Backspace, SpecialKey::Backspace),
+        ] {
+            let mut editor = editor();
+            select(&mut editor, Row::Key(KeyField::Dec1));
+            editor.handle_key(press(KeyCode::Enter));
+
+            let outcome = editor.handle_key(press(code));
+
+            assert_eq!(outcome, EditorOutcome::Continue);
+            assert_eq!(editor.capturing_key(), None);
+            assert_eq!(editor.config.keys.dec1, KeyBinding::Special(expected));
+            assert!(!editor.is_editing_sidetone());
+        }
+    }
+
+    #[test]
+    fn capture_binds_function_keys_without_triggering_save() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Full));
+        editor.handle_key(press(KeyCode::Enter));
+
+        let outcome = editor.handle_key(press(KeyCode::F(2)));
+
+        assert_eq!(outcome, EditorOutcome::Continue);
+        assert_eq!(editor.capturing_key(), None);
+        assert_eq!(
+            editor.config.keys.full,
+            KeyBinding::Special(SpecialKey::F(2))
+        );
+
+        // A second F2, now outside capture, saves as usual.
+        match editor.handle_key(press(KeyCode::F(2))) {
+            EditorOutcome::Save(config) => {
+                assert_eq!(config.keys.full, KeyBinding::Special(SpecialKey::F(2)))
+            }
+            other => panic!("expected Save, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capture_binds_ctrl_and_space() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Config));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(editor.config.keys.config, KeyBinding::Ctrl('n'));
+
+        select(&mut editor, Row::Key(KeyField::Full));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(character(' '));
+        assert_eq!(
+            editor.config.keys.full,
+            KeyBinding::Special(SpecialKey::Space)
+        );
+    }
+
+    #[test]
+    fn capture_swaps_duplicate_bindings() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Quit));
+        editor.handle_key(press(KeyCode::Enter));
+
+        editor.handle_key(character('a'));
+
+        assert_eq!(editor.capturing_key(), None);
+        assert_eq!(editor.config.keys.quit, ch('a'));
+        assert_eq!(editor.config.keys.dec1, ch('q'));
+        assert_eq!(editor.message.as_deref(), Some("Swapped with dec1"));
+    }
+
+    #[test]
+    fn escape_cancels_capture_without_closing_the_modal() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Dec1));
+        editor.handle_key(press(KeyCode::Enter));
+
+        let outcome = editor.handle_key(press(KeyCode::Esc));
+
+        assert_eq!(outcome, EditorOutcome::Continue);
+        assert_eq!(editor.capturing_key(), None);
+        assert_eq!(editor.config.keys.dec1, ch('a'));
+        assert_eq!(editor.message, None);
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            EditorOutcome::Cancel
+        );
+    }
+
+    #[test]
+    fn capture_rejects_alt_and_super_with_a_message() {
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::SUPER] {
+            let mut editor = editor();
+            select(&mut editor, Row::Key(KeyField::Dec1));
+            editor.handle_key(press(KeyCode::Enter));
+
+            editor.handle_key(KeyEvent::new(KeyCode::Char('x'), modifiers));
+
+            assert_eq!(editor.config.keys.dec1, ch('a'));
+            assert_eq!(editor.capturing_key(), Some(KeyField::Dec1));
+            assert_eq!(
+                editor.message.as_deref(),
+                Some("Alt/Super are not supported")
+            );
+            assert!(!editor.is_dirty());
+        }
+    }
+
+    #[test]
+    fn capture_rejects_reserved_keys_and_stays_active() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Quit));
+        editor.handle_key(press(KeyCode::Enter));
+
+        editor.handle_key(press(KeyCode::Left));
+
+        assert_eq!(editor.config.keys.quit, ch('q'));
+        assert_eq!(editor.capturing_key(), Some(KeyField::Quit));
         assert_eq!(
             editor.message.as_deref(),
-            Some("quit: 'a' is already bound to dec1")
+            Some("quit: 'left' is reserved for a fixed shortcut")
         );
-        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn capture_ignores_release_events() {
+        let mut editor = editor();
+        select(&mut editor, Row::Key(KeyField::Dec1));
+        editor.handle_key(press(KeyCode::Enter));
+
+        editor.handle_key(KeyEvent {
+            code: KeyCode::Char('z'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        });
+
+        assert_eq!(editor.capturing_key(), Some(KeyField::Dec1));
+        assert_eq!(editor.config.keys.dec1, ch('a'));
     }
 
     #[test]
@@ -501,12 +774,12 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_rebind_clears_a_conflict_message() {
+    fn a_valid_rebind_clears_a_swap_message() {
         let mut editor = editor();
         select(&mut editor, Row::Key(KeyField::Quit));
 
         editor.handle_key(character('a'));
-        assert!(editor.message.is_some());
+        assert_eq!(editor.message.as_deref(), Some("Swapped with dec1"));
 
         editor.handle_key(character('z'));
 

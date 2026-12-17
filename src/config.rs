@@ -202,6 +202,35 @@ impl KeyConfig {
         Ok(())
     }
 
+    /// Assign `key` to `field`, swapping with the field that already uses it.
+    ///
+    /// Returns the field that received the old binding of `field`, if any.
+    /// Reserved bindings are rejected without changing anything; assigning a
+    /// field's own binding is a no-op.
+    pub fn assign_or_swap(
+        &mut self,
+        field: KeyField,
+        key: KeyBinding,
+    ) -> Result<Option<KeyField>, KeyConflict> {
+        match self.binding_available(field, key) {
+            Ok(()) => {
+                let key = key.normalised();
+                if field.get(self).normalised() == key {
+                    return Ok(None);
+                }
+                field.set(self, key);
+                Ok(None)
+            }
+            Err(KeyConflict::Reserved { field, key }) => Err(KeyConflict::Reserved { field, key }),
+            Err(KeyConflict::Duplicate { field, key, other }) => {
+                let old = field.get(self).normalised();
+                other.set(self, old);
+                field.set(self, key);
+                Ok(Some(other))
+            }
+        }
+    }
+
     /// The first conflicting binding in the configuration, if any.
     pub fn conflict(&self) -> Option<KeyConflict> {
         let mut seen: Vec<(KeyBinding, KeyField)> = Vec::new();
@@ -380,16 +409,41 @@ pub fn interactive_config_at(
             )?;
             output.flush()?;
 
-            let Some(line) = read_line(input)? else {
-                writeln!(output, "\nInput closed, changes discarded")?;
-                return Ok(());
-            };
+            loop {
+                let Some(line) = read_line(input)? else {
+                    writeln!(output, "\nInput closed, changes discarded")?;
+                    return Ok(());
+                };
 
-            let trimmed = line.trim();
-            if let Some(character) = trimmed.chars().next()
-                && !character.is_control()
-            {
-                field.set(&mut config.keys, KeyBinding::from_char(character));
+                let raw = line.trim_end_matches(['\r', '\n']);
+                let binding_text = if raw == " " {
+                    Some("space")
+                } else {
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                };
+
+                let Some(text) = binding_text else {
+                    break;
+                };
+
+                match text.parse::<KeyBinding>() {
+                    Ok(binding) => {
+                        field.set(&mut config.keys, binding);
+                        break;
+                    }
+                    Err(err) => {
+                        writeln!(output, "{err}")?;
+                        write!(
+                            output,
+                            "{} ({}): [{}] ",
+                            field.label(),
+                            field.name(),
+                            field.get(&config.keys)
+                        )?;
+                        output.flush()?;
+                    }
+                }
             }
         }
 
@@ -1170,10 +1224,12 @@ quit = \"r\"
     }
 
     #[test]
-    fn dialog_rebinds_keys_using_first_lowercased_character() {
+    fn dialog_parses_canonical_key_bindings() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let lines = ["50", "A", "B", "", "Xyz", "F", "", "C", "V", "Q", "w"];
+        let lines = [
+            "50", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "z", "w",
+        ];
 
         let output = run_dialog(&path, &lines);
 
@@ -1182,18 +1238,61 @@ quit = \"r\"
         assert_eq!(
             config.keys,
             KeyConfig {
-                dec1: ch('a'),
-                dec10: ch('b'),
-                inc1: ch('d'),
-                inc10: ch('x'),
-                full: ch('f'),
-                none: ch('e'),
-                config: ch('c'),
-                verbose: ch('v'),
-                quit: ch('q'),
+                dec1: KeyBinding::Ctrl('a'),
+                dec10: KeyBinding::Special(SpecialKey::F(5)),
+                inc1: KeyBinding::Special(SpecialKey::Space),
+                inc10: KeyBinding::Special(SpecialKey::Enter),
+                full: KeyBinding::Special(SpecialKey::Tab),
+                none: KeyBinding::Special(SpecialKey::BackTab),
+                config: KeyBinding::Ctrl('n'),
+                verbose: KeyBinding::Special(SpecialKey::Delete),
+                quit: ch('z'),
             }
         );
         assert!(!output.contains("Changes discarded"));
+    }
+
+    #[test]
+    fn dialog_accepts_a_literal_space_as_binding() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut lines = vec!["50"];
+        lines.extend(["", "", " ", "", "", "", "", "", ""]);
+        lines.push("w");
+
+        run_dialog(&path, &lines);
+
+        let config = read(&path).expect("dialog should write the file");
+        assert_eq!(config.keys.inc1, KeyBinding::Special(SpecialKey::Space));
+    }
+
+    #[test]
+    fn dialog_normalizes_uppercase_binding_strings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let lines = ["50", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "Z", "w"];
+
+        run_dialog(&path, &lines);
+
+        let config = read(&path).expect("dialog should write the file");
+        assert_eq!(config.keys.dec1, ch('a'));
+        assert_eq!(config.keys.dec10, KeyBinding::Ctrl('n'));
+        assert_eq!(config.keys.quit, ch('z'));
+    }
+
+    #[test]
+    fn dialog_rejects_invalid_binding_and_reprompts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut lines = vec!["50", "alt+n", "z"];
+        lines.extend(["", "", "", "", "", "", "", ""]);
+        lines.push("w");
+
+        let output = run_dialog(&path, &lines);
+
+        assert!(output.contains("invalid key binding 'alt+n'"));
+        assert!(output.contains("only Ctrl is supported as a modifier"));
+        assert_eq!(read(&path).unwrap().keys.dec1, ch('z'));
     }
 
     #[test]
@@ -1290,6 +1389,21 @@ quit = \"r\"
         let output = run_dialog(&path, &lines);
 
         assert!(output.contains("Invalid keybindings: dec1: 'h' is reserved for a fixed shortcut"));
+        assert_eq!(read(&path).unwrap().keys.dec1, ch('b'));
+    }
+
+    #[test]
+    fn dialog_rejects_plus_as_reserved_and_reprompts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut lines = vec!["50"];
+        lines.extend(["+", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", ""]);
+        lines.push("w");
+
+        let output = run_dialog(&path, &lines);
+
+        assert!(output.contains("Invalid keybindings: dec1: '+' is reserved for a fixed shortcut"));
         assert_eq!(read(&path).unwrap().keys.dec1, ch('b'));
     }
 

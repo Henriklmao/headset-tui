@@ -259,7 +259,11 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
             }
             Row::Key(field) => {
                 let label = format!("{} ({}):", field.label(), field.name());
-                format!("{label:<38} [{}]", field.get(&editor.config.keys))
+                if editor.capturing_key() == Some(*field) {
+                    format!("{label:<38} [Press key...]")
+                } else {
+                    format!("{label:<38} [{}]", field.get(&editor.config.keys))
+                }
             }
             Row::Save => "Save changes".to_string(),
             Row::Cancel => "Cancel".to_string(),
@@ -284,15 +288,18 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     }
 
     lines.push(Line::from(Span::styled(
-        "↑/↓ select • type a key to bind • digits edit the level",
+        "↑/↓ select • type a key to bind • Enter captures a key",
         Style::default().fg(Color::DarkGray),
     )));
+    let footer = if editor.capturing_key().is_some() {
+        "Press key • Esc cancel • Alt/Super unsupported"
+    } else if editor.is_editing_sidetone() {
+        "Enter confirm • Esc cancel edit • F2 save"
+    } else {
+        "Enter confirm • F2 save • Esc cancel"
+    };
     lines.push(Line::from(Span::styled(
-        if editor.is_editing_sidetone() {
-            "Enter confirm • Esc cancel edit • F2 save"
-        } else {
-            "Enter confirm • F2 save • Esc cancel"
-        },
+        footer,
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -711,6 +718,19 @@ mod tests {
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
 
         assert!(rendered.contains("[6_]"));
+    }
+
+    #[test]
+    fn config_modal_shows_the_capture_prompt() {
+        let mut editor = editor();
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("[Press key...]"));
+        assert!(rendered.contains("Esc cancel"));
+        assert!(rendered.contains("Alt/Super unsupported"));
     }
 
     #[test]
