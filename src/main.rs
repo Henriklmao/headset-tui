@@ -23,7 +23,7 @@ use app::{Outcome, SidetoneChange, UiState};
 use cli::{Cli, Command, Mode};
 use config::KeyConfig;
 use config_editor::{ConfigEditor, EditorOutcome};
-use headset::{Headset, HeadsetControl};
+use headset::{DeviceId, Headset, HeadsetControl};
 use input::Action;
 
 /// How often the battery is re-read while the TUI is idle.
@@ -47,6 +47,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let mode = cli.mode;
+    let device = cli.device;
+
     match cli.command {
         Command::Help => {
             println!("{}", cli::help_text());
@@ -56,36 +59,48 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             let mut output = io::stdout();
-            config::interactive_config(cli.mode, &mut input, &mut output)?;
+            config::interactive_config(mode, &mut input, &mut output)?;
             Ok(())
         }
         Command::WaybarStatus => {
-            print_waybar_status(cli.mode);
+            print_waybar_status(mode, device);
             Ok(())
         }
-        Command::ToggleSidetone => toggle_sidetone(cli.mode),
-        Command::Increase(steps) => change_sidetone(cli.mode, SidetoneChange::Increase(steps)),
-        Command::Decrease(steps) => change_sidetone(cli.mode, SidetoneChange::Decrease(steps)),
-        Command::SetSidetone(level) => change_sidetone(cli.mode, SidetoneChange::Set(level)),
-        Command::Tui => run_tui(cli.mode),
+        Command::ToggleSidetone => toggle_sidetone(mode, device),
+        Command::Increase(steps) => change_sidetone(mode, device, SidetoneChange::Increase(steps)),
+        Command::Decrease(steps) => change_sidetone(mode, device, SidetoneChange::Decrease(steps)),
+        Command::SetSidetone(level) => change_sidetone(mode, device, SidetoneChange::Set(level)),
+        Command::Tui => run_tui(mode, device),
     }
 }
 
 /// One `--waybar-status` run: always prints a JSON object Waybar can consume.
-fn print_waybar_status(mode: Mode) {
-    let headset = HeadsetControl::new(mode);
+fn print_waybar_status(mode: Mode, device: Option<DeviceId>) {
+    let config = config::load(mode);
+    let explicit = config::resolve_device(device, &config);
 
-    let output = match headset.status() {
-        Ok(status) => waybar::status_output(&status),
+    let output = match HeadsetControl::resolve(mode, explicit) {
+        Ok((headset, initial_status)) => {
+            let status = match initial_status {
+                Some(status) => Ok(status),
+                None => headset.status(),
+            };
+
+            match status {
+                Ok(status) => waybar::status_output(&status),
+                Err(_) => waybar::error_output(mode),
+            }
+        }
         Err(_) => waybar::error_output(mode),
     };
 
     println!("{}", output.to_json());
 }
 
-fn toggle_sidetone(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
+fn toggle_sidetone(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load(mode);
     let level_path = config::level_path(mode);
+    let explicit = config::resolve_device(device, &config);
 
     // The configured default wins, but when it is unset (0) fall back to the
     // level this app set last, so toggling keeps working after persistence.
@@ -99,7 +114,7 @@ fn toggle_sidetone(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let headset = HeadsetControl::new(mode);
+    let (headset, _) = HeadsetControl::resolve(mode, explicit)?;
     let on = app::toggle_sidetone(&headset, level, &config::state_path(mode))?;
 
     if !on {
@@ -113,23 +128,32 @@ fn toggle_sidetone(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn change_sidetone(mode: Mode, change: SidetoneChange) -> Result<(), Box<dyn std::error::Error>> {
+fn change_sidetone(
+    mode: Mode,
+    device: Option<DeviceId>,
+    change: SidetoneChange,
+) -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load(mode);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
-    let headset = HeadsetControl::new(mode);
+    let explicit = config::resolve_device(device, &config);
+    let (headset, _) = HeadsetControl::resolve(mode, explicit)?;
 
     app::change_sidetone(&headset, change, &config, &level_path, &state_path)?;
     Ok(())
 }
 
-fn run_tui(mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
+fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = config::load(mode);
-    let headset = HeadsetControl::new(mode);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
+    let explicit = config::resolve_device(device, &config);
+    let (headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
 
-    let status = headset.status();
+    let status = match initial_status {
+        Some(status) => Ok(status),
+        None => headset.status(),
+    };
     let reported = status
         .as_ref()
         .ok()

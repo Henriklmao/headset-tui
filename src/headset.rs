@@ -182,6 +182,29 @@ impl HeadsetControl {
         Self { mode, device }
     }
 
+    /// Select the backend and initial status for a command.
+    ///
+    /// An explicit device (from `--device` or `config.toml`) is used as is.
+    /// In test mode without one, the first device from a status query is used
+    /// so all later calls pass `-d` for the mock device.
+    pub fn resolve(
+        mode: Mode,
+        explicit: Option<DeviceId>,
+    ) -> Result<(Self, Option<HeadsetStatus>), HeadsetError> {
+        if explicit.is_none() && !mode.is_test() {
+            return Ok((Self::new(mode), None));
+        }
+
+        let mut probed = None;
+        let device = choose_device(mode, explicit, || {
+            let status = Self::with_device(mode, None).status()?;
+            probed = Some(status.clone());
+            Ok(status)
+        })?;
+
+        Ok((Self::with_device(mode, device), probed))
+    }
+
     /// The command used for every HeadsetControl call.
     ///
     /// In test mode `--test-device` is prepended so HeadsetControl talks to its
@@ -200,6 +223,30 @@ impl HeadsetControl {
 
         command
     }
+}
+
+/// Choose the device for a command, probing status in test mode if needed.
+///
+/// Without an explicit selection, test mode takes the device ID from the first
+/// device of the status response so writes can pass `-d` even when HeadsetControl
+/// also lists real hardware. Errors from the probe are returned unchanged.
+pub fn choose_device<F>(
+    mode: Mode,
+    explicit: Option<DeviceId>,
+    probe: F,
+) -> Result<Option<DeviceId>, HeadsetError>
+where
+    F: FnOnce() -> Result<HeadsetStatus, HeadsetError>,
+{
+    if let Some(device) = explicit {
+        return Ok(Some(device));
+    }
+
+    if mode.is_test() {
+        return Ok(probe()?.device_id);
+    }
+
+    Ok(None)
 }
 
 impl Headset for HeadsetControl {
@@ -1279,6 +1326,75 @@ mod tests {
 
         assert_eq!(args_of(&new.command()), args_of(&explicit_none.command()));
         assert!(args_of(&new.command()).is_empty());
+    }
+
+    // --- device resolution -------------------------------------------------
+
+    #[test]
+    fn test_mode_without_explicit_device_uses_first_status_device_id() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        let device = choose_device(Mode::Test, None, || Ok(status)).unwrap();
+
+        assert_eq!(device, Some(DeviceId::new(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn explicit_device_wins_without_probing_status() {
+        let explicit = DeviceId::new(0x1b1c, 0x0a4f);
+
+        for mode in [Mode::Normal, Mode::Test] {
+            let device = choose_device(mode, Some(explicit), || {
+                panic!("status must not be queried with an explicit device")
+            })
+            .unwrap();
+            assert_eq!(device, Some(explicit), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn normal_mode_without_explicit_device_does_not_probe_status() {
+        let device = choose_device(Mode::Normal, None, || {
+            panic!("normal mode must not probe for a device")
+        })
+        .unwrap();
+
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn test_mode_propagates_probe_errors() {
+        let error =
+            choose_device(Mode::Test, None, || parse_status(br#"{"devices": []}"#)).unwrap_err();
+
+        assert_eq!(error, HeadsetError::NoDevice);
+
+        let error = choose_device(Mode::Test, None, || {
+            Err::<HeadsetStatus, _>(HeadsetError::CommandFailed(1))
+        })
+        .unwrap_err();
+        assert_eq!(error, HeadsetError::CommandFailed(1));
+    }
+
+    #[test]
+    fn test_mode_without_a_reported_id_falls_back_to_no_device_flag() {
+        let status = parse_status(
+            br#"{"devices": [{"product": "No ID", "battery": {"status": "BATTERY_AVAILABLE", "level": 50}}]}"#,
+        )
+        .unwrap();
+
+        let device = choose_device(Mode::Test, None, || Ok(status)).unwrap();
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn resolve_with_explicit_device_returns_a_backend_for_it() {
+        let device = DeviceId::new(0x1038, 0x12ad);
+
+        let (headset, status) = HeadsetControl::resolve(Mode::Normal, Some(device)).unwrap();
+
+        assert!(status.is_none());
+        assert_eq!(args_of(&headset.command()), vec!["-d", "1038:12ad"]);
     }
 
     // --- constants ---------------------------------------------------------
