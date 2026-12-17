@@ -184,13 +184,21 @@ fn run_app(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
     let mut editor: Option<ConfigEditor> = None;
+    let mut writer = app::SidetoneWriter::new(state.sidetone);
+    let mut pending_since: Option<Instant> = None;
+    let mut last_change: Option<Instant> = None;
 
     loop {
         terminal.draw(|frame| {
             ui::draw_with_modal(frame, state, keys, editor.as_ref());
         })?;
 
-        let key = input::poll_key();
+        let poll_timeout = if writer.has_pending() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(100)
+        };
+        let key = input::poll_key(poll_timeout);
 
         // While the modal is open it owns the keyboard.
         if editor.is_some() {
@@ -224,7 +232,14 @@ fn run_app(
                             // it visible immediately instead of only on the
                             // next start. This includes 0 (sidetone off).
                             if default_changed && state.has_sidetone {
-                                app::set_sidetone_level(state, headset, config.default_sidetone);
+                                app::set_sidetone_level(
+                                    state,
+                                    &mut writer,
+                                    config.default_sidetone,
+                                );
+                                writer.flush(state, headset);
+                                pending_since = None;
+                                last_change = None;
 
                                 if let Err(err) =
                                     save_sidetone_state(level_path, state_path, state.sidetone)
@@ -255,8 +270,15 @@ fn run_app(
         // Idle ticks refresh the battery display. Polling that often would run
         // headsetcontrol several times per second, so throttle it.
         if action == Action::None && last_refresh.elapsed() >= STATUS_REFRESH {
+            // A pending write must reach the device before a read could
+            // overwrite the level shown locally.
+            writer.flush(state, headset);
+            pending_since = None;
+            last_change = None;
+
             let before = state.sidetone;
             app::apply_status(state, headset.status());
+            writer.sync_baseline(state.sidetone);
 
             // A device that can report its level may have been changed
             // elsewhere; remember the new value.
@@ -269,16 +291,45 @@ fn run_app(
 
         let before = state.sidetone;
 
-        match app::apply_action(action, state, headset) {
-            Outcome::Quit => break,
+        match app::apply_action(action, state, &mut writer) {
+            Outcome::Quit => {
+                writer.flush(state, headset);
+
+                if state.sidetone != before {
+                    remember_sidetone(state, level_path, state_path);
+                }
+                break;
+            }
             Outcome::Continue => {}
             Outcome::OpenConfig => {
+                // Make queued changes visible before the modal opens; nothing
+                // can flush while the modal owns the keyboard.
+                writer.flush(state, headset);
+                pending_since = None;
+                last_change = None;
                 editor = Some(ConfigEditor::new(config::load(state.mode)));
             }
         }
 
         if state.sidetone != before {
             remember_sidetone(state, level_path, state_path);
+
+            let now = Instant::now();
+            last_change = Some(now);
+            if pending_since.is_none() {
+                pending_since = Some(now);
+            }
+        }
+
+        if writer.has_pending() {
+            let now = Instant::now();
+            let first = pending_since.unwrap_or(now);
+            let last = last_change.unwrap_or(now);
+            if app::write_due(first, last, now) {
+                writer.flush(state, headset);
+                pending_since = None;
+                last_change = None;
+            }
         }
     }
 
