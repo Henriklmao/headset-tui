@@ -144,7 +144,7 @@ COMMANDS:
     (none)              Launch the interactive TUI
     --waybar-status     Print the Waybar JSON for the battery module
     --toggle-sidetone   Toggle sidetone between off and the default or last level
-    --config            Edit keybindings and default sidetone
+    --config            Edit keybindings, presets and default sidetone
     -h, --help          Show this help
 
 OPTIONS:

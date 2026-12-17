@@ -1,5 +1,5 @@
 use crate::app::UiState;
-use crate::config::{KeyConfig, KeyField};
+use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::config_editor::{ConfigEditor, Row};
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
@@ -188,9 +188,10 @@ pub fn draw_with_help(
         // columns (the layout margin leaves 98).
         groups.concat()
     };
+    let preset_values = format_presets(&state.presets.map(|value| value.min(SIDETONE_MAX)));
     let help_text = format!(
         "{first_line}\n\
-         ←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10",
+         ←/h/- -1   →/l/+ +1   ↓/j -10   ↑/k +10   1-5 Presets: {preset_values}",
     );
 
     let help = Paragraph::new(help_text)
@@ -199,7 +200,7 @@ pub fn draw_with_help(
     f.render_widget(help, chunks[3]);
 
     if show_help {
-        draw_help_overlay(f, keys);
+        draw_help_overlay(f, keys, &state.presets);
     }
 
     if let Some(editor) = editor {
@@ -208,13 +209,15 @@ pub fn draw_with_help(
 }
 
 /// Lines rendered inside the key help overlay.
-pub fn help_overlay_lines(keys: &KeyConfig) -> Vec<String> {
+pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
+    let preset_values = format_presets(&presets.map(|value| value.min(SIDETONE_MAX)));
     let mut lines = vec![
         "Fixed shortcuts".to_string(),
         "  ←/h/-   Decrease sidetone by 1".to_string(),
         "  →/l/+   Increase sidetone by 1".to_string(),
         "  ↓/j     Decrease sidetone by 10".to_string(),
         "  ↑/k     Increase sidetone by 10".to_string(),
+        format!("  1-5     Sidetone presets: {preset_values}"),
         "  Esc     Quit".to_string(),
         "Configured bindings".to_string(),
     ];
@@ -230,9 +233,9 @@ pub fn help_overlay_lines(keys: &KeyConfig) -> Vec<String> {
 }
 
 /// Draw the key help overlay centered over the main screen.
-fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig) {
+fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5]) {
     let area = f.area();
-    let lines = help_overlay_lines(keys);
+    let lines = help_overlay_lines(keys, presets);
     let content_width = lines
         .iter()
         .map(|line| line.chars().count())
@@ -348,6 +351,14 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
                 };
                 format!("{:<38} {value}", "Default sidetone level (0-128):")
             }
+            Row::Presets => {
+                let value = if editor.is_editing_presets() {
+                    format!("[{}_]", editor.presets_buffer())
+                } else {
+                    format!("[{}]", format_presets(&editor.config.presets))
+                };
+                format!("{:<38} {value}", "Sidetone presets (1-5):")
+            }
             Row::Key(field) => {
                 let label = format!("{} ({}):", field.label(), field.name());
                 if editor.capturing_key() == Some(*field) {
@@ -384,7 +395,7 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     )));
     let footer = if editor.capturing_key().is_some() {
         "Press key • Esc cancel • Alt/Super unsupported"
-    } else if editor.is_editing_sidetone() {
+    } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
         "Enter confirm • Esc cancel edit • F2 save"
     } else {
         "Enter confirm • F2 save • Esc cancel"
@@ -401,7 +412,7 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
 mod tests {
     use super::*;
     use crate::cli::Mode;
-    use crate::config::Config;
+    use crate::config::{Config, DEFAULT_PRESETS};
     use crate::keybinding::KeyBinding;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
@@ -773,6 +784,7 @@ mod tests {
         for expected in [
             "Configuration",
             "Default sidetone level (0-128):",
+            "Sidetone presets (1-5):",
             "Decrease sidetone by 1 (dec1):",
             "Decrease sidetone by 10 (dec10):",
             "Increase sidetone by 1 (inc1):",
@@ -800,6 +812,7 @@ mod tests {
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
 
         assert!(rendered.contains("[0]"));
+        assert!(rendered.contains("[0,32,64,96,128]"));
         assert!(rendered.contains("[a]"));
     }
 
@@ -824,8 +837,21 @@ mod tests {
     }
 
     #[test]
+    fn config_modal_shows_the_presets_edit_buffer() {
+        let mut editor = editor();
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("[0,32,64,96,128_]"));
+        assert!(rendered.contains("Esc cancel edit"));
+    }
+
+    #[test]
     fn config_modal_shows_the_capture_prompt() {
         let mut editor = editor();
+        editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
 
@@ -907,6 +933,28 @@ mod tests {
     }
 
     #[test]
+    fn help_footer_shows_preset_keys_and_values() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        assert!(
+            rendered.contains("1-5 Presets: 0,32,64,96,128"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn help_footer_follows_configured_presets_and_clamps_them() {
+        let mut state = state();
+        state.presets = [200, 129, 128, 0, 255];
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(
+            rendered.contains("1-5 Presets: 128,128,128,0,128"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn help_footer_shortcuts_fit_at_the_documented_width() {
         let rendered = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 100, 24));
 
@@ -922,6 +970,7 @@ mod tests {
             "[?] Help",
             "[Q] Quit",
             "↑/k +10",
+            "1-5 Presets: 0,32,64,96,128",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -981,6 +1030,8 @@ mod tests {
             "→/l/+",
             "↓/j",
             "↑/k",
+            "1-5",
+            "Sidetone presets: 0,32,64,96,128",
             "Esc",
             "Configured bindings",
             "Decrease sidetone by 1",
@@ -1007,7 +1058,7 @@ mod tests {
             ..KeyConfig::default()
         };
 
-        let lines = help_overlay_lines(&keys);
+        let lines = help_overlay_lines(&keys, &DEFAULT_PRESETS);
 
         assert!(lines.iter().any(|line| line.starts_with("  z ")));
         assert!(
@@ -1019,6 +1070,18 @@ mod tests {
             !lines
                 .iter()
                 .any(|line| line.ends_with("Show key help") && line.starts_with("  ? "))
+        );
+    }
+
+    #[test]
+    fn help_overlay_lists_and_clamps_current_presets() {
+        let lines = help_overlay_lines(&KeyConfig::default(), &[200, 129, 128, 0, 255]);
+
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Sidetone presets: 128,128,128,0,128")),
+            "{lines:?}"
         );
     }
 

@@ -3,7 +3,7 @@
 //! The editor is a small form rendered as a modal over the main screen. It owns
 //! a copy of the configuration, so cancelling never touches the file on disk.
 
-use crate::config::{Config, KeyField};
+use crate::config::{Config, KeyField, format_presets, parse_presets};
 use crate::headset::SIDETONE_MAX;
 use crate::keybinding::{KeyBinding, SpecialKey, is_forbidden_binding_char, normalise_char};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -12,6 +12,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     DefaultSidetone,
+    Presets,
     Key(KeyField),
     Save,
     Cancel,
@@ -37,6 +38,10 @@ pub struct ConfigEditor {
     /// True when the buffer was prefilled with Enter and the next digit should
     /// replace it instead of appending.
     sidetone_fresh: bool,
+    editing_presets: bool,
+    presets_buffer: String,
+    /// True when Enter prefilled the buffer and the next digit should replace it.
+    presets_fresh: bool,
     capturing_key: Option<KeyField>,
     pub message: Option<String>,
 }
@@ -44,7 +49,7 @@ pub struct ConfigEditor {
 impl ConfigEditor {
     /// Rows in display order, built from the single key field table.
     pub fn rows() -> Vec<Row> {
-        let mut rows = vec![Row::DefaultSidetone];
+        let mut rows = vec![Row::DefaultSidetone, Row::Presets];
         rows.extend(KeyField::ALL.iter().copied().map(Row::Key));
         rows.push(Row::Save);
         rows.push(Row::Cancel);
@@ -62,6 +67,9 @@ impl ConfigEditor {
             editing_sidetone: false,
             sidetone_buffer: String::new(),
             sidetone_fresh: false,
+            editing_presets: false,
+            presets_buffer: String::new(),
+            presets_fresh: false,
             capturing_key: None,
             message,
         }
@@ -90,6 +98,16 @@ impl ConfigEditor {
         &self.sidetone_buffer
     }
 
+    /// Whether the preset list is currently being typed.
+    pub fn is_editing_presets(&self) -> bool {
+        self.editing_presets
+    }
+
+    /// Current preset list edit buffer.
+    pub fn presets_buffer(&self) -> &str {
+        &self.presets_buffer
+    }
+
     /// The key field currently waiting for a captured key press.
     pub fn capturing_key(&self) -> Option<KeyField> {
         self.capturing_key
@@ -112,6 +130,10 @@ impl ConfigEditor {
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
         if self.editing_sidetone {
             return self.handle_sidetone_edit(key);
+        }
+
+        if self.editing_presets {
+            return self.handle_presets_edit(key);
         }
 
         if self.capturing_key.is_some() {
@@ -158,6 +180,10 @@ impl ConfigEditor {
                 self.begin_sidetone_edit();
                 EditorOutcome::Continue
             }
+            Row::Presets => {
+                self.begin_presets_edit();
+                EditorOutcome::Continue
+            }
             Row::Key(field) => {
                 self.begin_capture(field);
                 EditorOutcome::Continue
@@ -187,6 +213,14 @@ impl ConfigEditor {
                     self.message = None;
                 }
             }
+            Row::Presets => {
+                if character.is_ascii_digit() {
+                    self.editing_presets = true;
+                    self.presets_buffer = character.to_string();
+                    self.presets_fresh = false;
+                    self.message = None;
+                }
+            }
             Row::Key(field) => {
                 let key = KeyBinding::from_char(character);
                 self.bind_key(field, key);
@@ -202,6 +236,13 @@ impl ConfigEditor {
         self.sidetone_buffer = self.config.default_sidetone.to_string();
         // Let the first typed digit replace the prefilled value.
         self.sidetone_fresh = true;
+        self.message = None;
+    }
+
+    fn begin_presets_edit(&mut self) {
+        self.editing_presets = true;
+        self.presets_buffer = format_presets(&self.config.presets);
+        self.presets_fresh = true;
         self.message = None;
     }
 
@@ -317,6 +358,74 @@ impl ConfigEditor {
                 }
             }
             _ => EditorOutcome::Continue,
+        }
+    }
+
+    fn handle_presets_edit(&mut self, key: KeyEvent) -> EditorOutcome {
+        if key.kind == KeyEventKind::Release {
+            return EditorOutcome::Continue;
+        }
+
+        match key.code {
+            KeyCode::Char(character)
+                if character.is_ascii_digit() || character == ',' || character == ' ' =>
+            {
+                if self.presets_fresh {
+                    if !character.is_ascii_digit() {
+                        return EditorOutcome::Continue;
+                    }
+                    self.presets_fresh = false;
+                    self.presets_buffer.clear();
+                }
+                self.presets_buffer.push(character);
+                self.message = None;
+                EditorOutcome::Continue
+            }
+            KeyCode::Backspace => {
+                self.presets_buffer.pop();
+                self.presets_fresh = false;
+                self.message = None;
+                EditorOutcome::Continue
+            }
+            KeyCode::Enter => {
+                if self.commit_presets() {
+                    self.next();
+                }
+                EditorOutcome::Continue
+            }
+            KeyCode::Esc => {
+                self.editing_presets = false;
+                self.presets_fresh = false;
+                self.presets_buffer.clear();
+                self.message = None;
+                EditorOutcome::Continue
+            }
+            KeyCode::F(2) => {
+                if self.commit_presets() {
+                    self.save()
+                } else {
+                    EditorOutcome::Continue
+                }
+            }
+            _ => EditorOutcome::Continue,
+        }
+    }
+
+    /// Validate and store the preset edit buffer. Returns whether it was
+    /// committed.
+    fn commit_presets(&mut self) -> bool {
+        match parse_presets(&self.presets_buffer) {
+            Ok(presets) => {
+                self.config.presets = presets;
+                self.editing_presets = false;
+                self.presets_fresh = false;
+                self.message = None;
+                true
+            }
+            Err(message) => {
+                self.message = Some(message.to_string());
+                false
+            }
         }
     }
 
@@ -440,11 +549,12 @@ mod tests {
         let rows = ConfigEditor::rows();
 
         assert_eq!(rows[0], Row::DefaultSidetone);
-        assert_eq!(rows[1], Row::Key(KeyField::Dec1));
-        assert_eq!(rows[1 + KeyField::ALL.len()], Row::Save);
-        assert_eq!(rows[2 + KeyField::ALL.len()], Row::Cancel);
+        assert_eq!(rows[1], Row::Presets);
+        assert_eq!(rows[2], Row::Key(KeyField::Dec1));
+        assert_eq!(rows[2 + KeyField::ALL.len()], Row::Save);
+        assert_eq!(rows[3 + KeyField::ALL.len()], Row::Cancel);
         for (index, field) in KeyField::ALL.iter().enumerate() {
-            assert_eq!(rows[index + 1], Row::Key(*field));
+            assert_eq!(rows[index + 2], Row::Key(*field));
         }
         assert!(rows.contains(&Row::Key(KeyField::Help)));
     }
@@ -474,7 +584,9 @@ mod tests {
         let mut editor = editor();
 
         editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.selected_row(), Row::Presets);
 
+        editor.handle_key(press(KeyCode::Down));
         assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec1));
     }
 
@@ -502,7 +614,13 @@ mod tests {
         let mut editor = editor();
 
         editor.handle_key(press(KeyCode::Tab));
+        assert_eq!(editor.selected_row(), Row::Presets);
+
+        editor.handle_key(press(KeyCode::Tab));
         assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec1));
+
+        editor.handle_key(press(KeyCode::BackTab));
+        assert_eq!(editor.selected_row(), Row::Presets);
 
         editor.handle_key(press(KeyCode::BackTab));
         assert_eq!(editor.selected_row(), Row::DefaultSidetone);
@@ -951,7 +1069,7 @@ mod tests {
 
         assert_eq!(editor.config.default_sidetone, 64);
         assert!(!editor.is_editing_sidetone());
-        assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec1));
+        assert_eq!(editor.selected_row(), Row::Presets);
         assert!(editor.is_dirty());
     }
 
@@ -1004,6 +1122,144 @@ mod tests {
         editor.handle_key(press(KeyCode::Enter));
 
         assert_eq!(editor.config.default_sidetone, 0);
+    }
+
+    // -- sidetone presets --------------------------------------------------
+
+    #[test]
+    fn enter_on_the_presets_row_prefills_the_comma_separated_list() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert!(editor.is_editing_presets());
+        assert_eq!(editor.presets_buffer(), "0,32,64,96,128");
+    }
+
+    #[test]
+    fn typing_a_digit_starts_editing_the_presets() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+
+        editor.handle_key(character('2'));
+
+        assert!(editor.is_editing_presets());
+        assert_eq!(editor.presets_buffer(), "2");
+    }
+
+    #[test]
+    fn presets_edit_accepts_a_valid_comma_separated_list() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+
+        for typed in "1, 20,30,40,120".chars() {
+            editor.handle_key(character(typed));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert_eq!(editor.config.presets, [1, 20, 30, 40, 120]);
+        assert!(!editor.is_editing_presets());
+        assert_eq!(editor.selected_row(), Row::Key(KeyField::Dec1));
+        assert_eq!(editor.message, None);
+        assert!(editor.is_dirty());
+    }
+
+    #[test]
+    fn typing_after_enter_replaces_the_prefilled_presets() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+        editor.handle_key(press(KeyCode::Enter));
+
+        editor.handle_key(character('1'));
+        assert_eq!(editor.presets_buffer(), "1");
+        editor.handle_key(character(','));
+        editor.handle_key(character('2'));
+        assert_eq!(editor.presets_buffer(), "1,2");
+    }
+
+    #[test]
+    fn presets_edit_rejects_invalid_lists_and_stays_active() {
+        for invalid in ["0,1,2,3,129", "0,1,2,3", "0,1,2,3,4,5", "0,,2,3,4"] {
+            let mut editor = editor();
+            select(&mut editor, Row::Presets);
+            editor.handle_key(press(KeyCode::Enter));
+
+            // Replace the prefilled list with the invalid candidate.
+            for typed in invalid.chars() {
+                editor.handle_key(character(typed));
+            }
+            let outcome = editor.handle_key(press(KeyCode::Enter));
+
+            assert_eq!(outcome, EditorOutcome::Continue, "{invalid:?}");
+            assert!(editor.is_editing_presets(), "{invalid:?}");
+            assert_eq!(
+                editor.message.as_deref(),
+                Some("Presets must be 5 numbers between 0 and 128"),
+                "{invalid:?}"
+            );
+            assert_eq!(editor.config.presets, [0, 32, 64, 96, 128]);
+            assert!(!editor.is_dirty());
+        }
+    }
+
+    #[test]
+    fn backspace_edits_the_presets_buffer() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+        for typed in "0,16,32,64,120".chars() {
+            editor.handle_key(character(typed));
+        }
+
+        editor.handle_key(press(KeyCode::Backspace));
+
+        assert_eq!(editor.presets_buffer(), "0,16,32,64,12");
+    }
+
+    #[test]
+    fn escape_cancels_a_presets_edit_without_closing_the_form() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(character('9'));
+
+        let outcome = editor.handle_key(press(KeyCode::Esc));
+
+        assert_eq!(outcome, EditorOutcome::Continue);
+        assert_eq!(editor.config.presets, [0, 32, 64, 96, 128]);
+        assert!(!editor.is_editing_presets());
+        assert_eq!(editor.selected_row(), Row::Presets);
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn f2_commits_and_saves_a_valid_presets_edit() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+        for typed in "0,16,32,64,120".chars() {
+            editor.handle_key(character(typed));
+        }
+
+        match editor.handle_key(press(KeyCode::F(2))) {
+            EditorOutcome::Save(config) => assert_eq!(config.presets, [0, 16, 32, 64, 120]),
+            other => panic!("expected Save, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f2_does_not_save_an_invalid_presets_edit() {
+        let mut editor = editor();
+        select(&mut editor, Row::Presets);
+        for typed in "0,16,32".chars() {
+            editor.handle_key(character(typed));
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(2))),
+            EditorOutcome::Continue
+        );
+        assert!(editor.is_editing_presets());
+        assert!(editor.message.is_some());
     }
 
     // -- save and cancel ---------------------------------------------------

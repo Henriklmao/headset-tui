@@ -265,12 +265,70 @@ impl KeyConfig {
     }
 }
 
+/// Default sidetone values assigned to the fixed `1`-`5` shortcuts.
+pub const DEFAULT_PRESETS: [u8; 5] = [0, 32, 64, 96, 128];
+
+/// Serde default for [`Config::presets`].
+pub fn default_presets() -> [u8; 5] {
+    DEFAULT_PRESETS
+}
+
+/// Message shown when a comma-separated preset list is invalid.
+const INVALID_PRESETS: &str = "Presets must be 5 numbers between 0 and 128";
+
+/// Parse exactly five comma-separated preset values, each 0-128.
+pub fn parse_presets(input: &str) -> Result<[u8; 5], &'static str> {
+    let parts: Vec<&str> = input.split(',').collect();
+
+    if parts.len() != DEFAULT_PRESETS.len() {
+        return Err(INVALID_PRESETS);
+    }
+
+    let mut presets = DEFAULT_PRESETS;
+
+    for (slot, part) in presets.iter_mut().zip(parts) {
+        let trimmed = part.trim();
+
+        if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID_PRESETS);
+        }
+
+        match trimmed.parse::<u16>() {
+            Ok(value) if value <= u16::from(SIDETONE_MAX) => *slot = value as u8,
+            _ => return Err(INVALID_PRESETS),
+        }
+    }
+
+    Ok(presets)
+}
+
+/// Format presets as a comma-separated list.
+pub fn format_presets(presets: &[u8; 5]) -> String {
+    presets
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Persisted configuration.
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
     pub keys: KeyConfig,
     pub default_sidetone: u8,
+    #[serde(default = "default_presets")]
+    pub presets: [u8; 5],
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            keys: KeyConfig::default(),
+            default_sidetone: 0,
+            presets: default_presets(),
+        }
+    }
 }
 
 /// `~/.config/headset-tui`.
@@ -401,6 +459,33 @@ pub fn interactive_config_at(
             }
             Ok(_) => writeln!(output, "Please enter a value between 0 and 128")?,
             Err(_) => writeln!(output, "Invalid input")?,
+        }
+    }
+
+    loop {
+        write!(
+            output,
+            "Sidetone presets (1-5): [{}] ",
+            format_presets(&config.presets)
+        )?;
+        output.flush()?;
+
+        let Some(line) = read_line(input)? else {
+            writeln!(output, "\nInput closed, changes discarded")?;
+            return Ok(());
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+
+        match parse_presets(trimmed) {
+            Ok(presets) => {
+                config.presets = presets;
+                break;
+            }
+            Err(message) => writeln!(output, "{message}")?,
         }
     }
 
@@ -574,7 +659,7 @@ quit = \"r\"
 
     /// Answers that keep every current value and then write the file.
     fn keep_all_then<'a>(sidetone: &'a str, save: &'a str) -> Vec<&'a str> {
-        let mut lines = vec![sidetone];
+        let mut lines = vec![sidetone, ""];
         lines.extend(EMPTY_KEYS);
         lines.push(save);
         lines
@@ -709,11 +794,50 @@ quit = \"r\"
     }
 
     #[test]
-    fn config_default_uses_default_keys_and_zero_sidetone() {
+    fn config_default_uses_default_keys_presets_and_zero_sidetone() {
         let config = Config::default();
 
         assert_eq!(config.keys, KeyConfig::default());
         assert_eq!(config.default_sidetone, 0);
+        assert_eq!(config.presets, [0, 32, 64, 96, 128]);
+        assert_eq!(config.presets, DEFAULT_PRESETS);
+    }
+
+    #[test]
+    fn parse_presets_accepts_five_values() {
+        assert_eq!(parse_presets("0,32,64,96,128"), Ok([0, 32, 64, 96, 128]));
+        assert_eq!(
+            parse_presets(" 1 , 20, 30 , 40,  128 "),
+            Ok([1, 20, 30, 40, 128])
+        );
+    }
+
+    #[test]
+    fn parse_presets_rejects_invalid_lists() {
+        for input in [
+            "",
+            "1,2,3,4",
+            "1,2,3,4,5,6",
+            "1,2,3,4,129",
+            "1,2,3,4,-1",
+            "1,2,3,4,x",
+            "1,2,3,4,",
+            "1,,3,4,5",
+            "1,2,3,4,256",
+            "1 2,3,4,5,6",
+        ] {
+            assert_eq!(
+                parse_presets(input),
+                Err("Presets must be 5 numbers between 0 and 128"),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_presets_joins_with_commas() {
+        assert_eq!(format_presets(&[0, 32, 64, 96, 128]), "0,32,64,96,128");
+        assert_eq!(format_presets(&[1, 2, 3, 4, 5]), "1,2,3,4,5");
     }
 
     // ------------------------------------------------------------ key fields
@@ -951,8 +1075,36 @@ quit = \"r\"
             Some(Config {
                 keys: custom_keys(),
                 default_sidetone: 37,
+                presets: DEFAULT_PRESETS,
             })
         );
+    }
+
+    #[test]
+    fn old_config_without_presets_uses_default_presets() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, FULL_TOML).unwrap();
+
+        let config = read(&path).expect("old config without presets should load");
+
+        assert_eq!(config.presets, DEFAULT_PRESETS);
+    }
+
+    #[test]
+    fn read_parses_configured_presets() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "default_sidetone = 37\npresets = [1, 20, 30, 40, 128]\n",
+        )
+        .unwrap();
+
+        let config = read(&path).expect("explicit presets should load");
+
+        assert_eq!(config.presets, [1, 20, 30, 40, 128]);
+        assert_eq!(config.keys, KeyConfig::default());
     }
 
     #[test]
@@ -1067,6 +1219,7 @@ quit = \"r\"
         let config = Config {
             keys: custom_keys(),
             default_sidetone: 77,
+            presets: [1, 2, 3, 4, 5],
         };
 
         save_to_path(&path, &config).unwrap();
@@ -1081,6 +1234,7 @@ quit = \"r\"
         let config = Config {
             keys: KeyConfig::default(),
             default_sidetone: 3,
+            ..Config::default()
         };
 
         assert!(!path.parent().unwrap().exists());
@@ -1099,6 +1253,7 @@ quit = \"r\"
         let config = Config {
             keys: custom_keys(),
             default_sidetone: 21,
+            ..Config::default()
         };
 
         save_to_path(&path, &config).unwrap();
@@ -1107,6 +1262,7 @@ quit = \"r\"
 
         assert!(content.contains("[keys]"));
         assert!(content.contains("default_sidetone"));
+        assert!(content.contains("presets"));
         assert_eq!(toml::from_str::<Config>(&content).unwrap(), config);
     }
 
@@ -1119,6 +1275,7 @@ quit = \"r\"
         let config = Config {
             keys: KeyConfig::default(),
             default_sidetone: 10,
+            ..Config::default()
         };
 
         save_to_path(&path, &config).unwrap();
@@ -1149,6 +1306,7 @@ quit = \"r\"
         let stored = Config {
             keys: custom_keys(),
             default_sidetone: 55,
+            ..Config::default()
         };
         save_to_path(&path, &stored).unwrap();
         let before = fs::read_to_string(&path).unwrap();
@@ -1207,7 +1365,7 @@ quit = \"r\"
     fn dialog_rejects_non_numeric_then_accepts_valid_sidetone() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["not-a-number", "64"];
+        let mut lines = vec!["not-a-number", "64", ""];
         lines.extend(EMPTY_KEYS);
         lines.push("w");
 
@@ -1221,7 +1379,7 @@ quit = \"r\"
     fn dialog_rejects_out_of_range_then_accepts_valid_sidetone() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["129", "64"];
+        let mut lines = vec!["129", "64", ""];
         lines.extend(EMPTY_KEYS);
         lines.push("w");
 
@@ -1238,6 +1396,7 @@ quit = \"r\"
         let stored = Config {
             keys: KeyConfig::default(),
             default_sidetone: 42,
+            ..Config::default()
         };
         save_to_path(&path, &stored).unwrap();
 
@@ -1247,12 +1406,57 @@ quit = \"r\"
     }
 
     #[test]
+    fn dialog_saves_presets() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut lines = vec!["64", "1, 20,30,40,120"];
+        lines.extend(EMPTY_KEYS);
+        lines.push("w");
+
+        run_dialog(&path, &lines);
+
+        let config = read(&path).expect("dialog should write the file");
+        assert_eq!(config.default_sidetone, 64);
+        assert_eq!(config.presets, [1, 20, 30, 40, 120]);
+    }
+
+    #[test]
+    fn dialog_rejects_invalid_presets_and_reprompts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut lines = vec!["64", "1,2,3", "1,2,3,4,129", "0,16,32,64,128"];
+        lines.extend(EMPTY_KEYS);
+        lines.push("w");
+
+        let output = run_dialog(&path, &lines);
+
+        assert!(output.contains("Presets must be 5 numbers between 0 and 128"));
+        let config = read(&path).expect("dialog should write the file");
+        assert_eq!(config.presets, [0, 16, 32, 64, 128]);
+    }
+
+    #[test]
+    fn dialog_empty_presets_keep_existing_value() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let stored = Config {
+            presets: [1, 2, 3, 4, 5],
+            ..Config::default()
+        };
+        save_to_path(&path, &stored).unwrap();
+
+        run_dialog(&path, &keep_all_then("", "w"));
+
+        assert_eq!(read(&path).unwrap().presets, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
     fn dialog_parses_canonical_key_bindings() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            "50", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "?", "z",
-            "w",
+            "50", "", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "?",
+            "z", "w",
         ];
 
         let output = run_dialog(&path, &lines);
@@ -1281,7 +1485,7 @@ quit = \"r\"
     fn dialog_accepts_a_literal_space_as_binding() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50"];
+        let mut lines = vec!["50", ""];
         lines.extend(["", "", " ", "", "", "", "", "", "", ""]);
         lines.push("w");
 
@@ -1296,7 +1500,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            "50", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "?", "Z", "w",
+            "50", "", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "?", "Z", "w",
         ];
 
         run_dialog(&path, &lines);
@@ -1311,7 +1515,7 @@ quit = \"r\"
     fn dialog_rejects_invalid_binding_and_reprompts() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50", "alt+n", "z"];
+        let mut lines = vec!["50", "", "alt+n", "z"];
         lines.extend(["", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
@@ -1327,7 +1531,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            " 64 ", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " s ", " ? ", " r ", " W ",
+            " 64 ", "", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " s ", " ? ", " r ", " W ",
         ];
 
         run_dialog(&path, &lines);
@@ -1368,11 +1572,12 @@ quit = \"r\"
         let stored = Config {
             keys: custom_keys(),
             default_sidetone: 42,
+            ..Config::default()
         };
         save_to_path(&path, &stored).unwrap();
         let before = fs::read_to_string(&path).unwrap();
 
-        let mut lines = vec!["10"];
+        let mut lines = vec!["10", ""];
         lines.extend(["b", "c", "d", "e", "g", "i", "m", "n", "o", "p"]);
         lines.push("esc");
         run_dialog(&path, &lines);
@@ -1385,7 +1590,7 @@ quit = \"r\"
     fn dialog_rejects_duplicate_bindings_and_reprompts() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50"];
+        let mut lines = vec!["50", ""];
 
         // First pass: dec1 collides with the default dec10 binding.
         lines.extend(["s", "", "", "", "", "", "", "", "", ""]);
@@ -1405,7 +1610,7 @@ quit = \"r\"
     fn dialog_rejects_reserved_bindings_and_reprompts() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50"];
+        let mut lines = vec!["50", ""];
 
         // First pass: h is reserved for the fixed sidetone shortcut.
         lines.extend(["h", "", "", "", "", "", "", "", "", ""]);
@@ -1423,7 +1628,7 @@ quit = \"r\"
     fn dialog_rejects_plus_as_reserved_and_reprompts() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50"];
+        let mut lines = vec!["50", ""];
         lines.extend(["+", "", "", "", "", "", "", "", "", ""]);
         lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
@@ -1438,7 +1643,7 @@ quit = \"r\"
     fn dialog_allows_swapping_two_bindings_in_one_pass() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["50"];
+        let mut lines = vec!["50", ""];
         lines.extend(["s", "a", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
@@ -1453,7 +1658,7 @@ quit = \"r\"
     fn dialog_unknown_save_answer_then_writes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["64"];
+        let mut lines = vec!["64", ""];
         lines.extend(EMPTY_KEYS);
         lines.extend(["maybe", "w"]);
 
@@ -1476,7 +1681,7 @@ quit = \"r\"
     }
 
     #[test]
-    fn dialog_eof_at_key_prompt_discards() {
+    fn dialog_eof_at_presets_prompt_discards() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
@@ -1487,10 +1692,21 @@ quit = \"r\"
     }
 
     #[test]
+    fn dialog_eof_at_key_prompt_discards() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let output = run_dialog(&path, &["64", ""]);
+
+        assert!(!path.exists());
+        assert!(output.contains("Input closed, changes discarded"));
+    }
+
+    #[test]
     fn dialog_eof_at_save_prompt_discards() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut lines = vec!["64"];
+        let mut lines = vec!["64", ""];
         lines.extend(EMPTY_KEYS);
 
         let output = run_dialog(&path, &lines);
@@ -1509,6 +1725,7 @@ quit = \"r\"
         for expected in [
             "=== Headset Control Configuration ===",
             "Default sidetone level (0-128):",
+            "Sidetone presets (1-5):",
             "=== Key Bindings ===",
             "Decrease sidetone by 1 (dec1):",
             "Decrease sidetone by 10 (dec10):",
@@ -1538,12 +1755,14 @@ quit = \"r\"
                 ..KeyConfig::default()
             },
             default_sidetone: 42,
+            ..Config::default()
         };
         save_to_path(&path, &stored).unwrap();
 
         let output = run_dialog(&path, &keep_all_then("", "esc"));
 
         assert!(output.contains("Default sidetone level (0-128): [42]"));
+        assert!(output.contains("Sidetone presets (1-5): [0,32,64,96,128]"));
         assert!(output.contains("Decrease sidetone by 1 (dec1): [z]"));
         assert!(output.contains("Decrease sidetone by 10 (dec10): [s]"));
     }
