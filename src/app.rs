@@ -106,6 +106,8 @@ fn shift(state: &mut UiState, headset: &dyn Headset, delta: i16) {
 /// Devices without sidetone support are left untouched: no write is attempted
 /// and the gauge keeps its previous value.
 pub fn set_sidetone_level(state: &mut UiState, headset: &dyn Headset, level: u8) {
+    let level = level.min(SIDETONE_MAX);
+
     if !state.has_sidetone || state.sidetone == level {
         return;
     }
@@ -165,6 +167,12 @@ pub fn toggle_sidetone(
     let was_on = toggle_state(state_path);
 
     if default_sidetone == 0 {
+        return Ok(was_on);
+    }
+
+    // Never write to a device that cannot control sidetone (or whose status
+    // cannot be read); the toggle state stays unchanged in that case.
+    if !matches!(headset.status(), Ok(status) if status.has_sidetone) {
         return Ok(was_on);
     }
 
@@ -674,6 +682,17 @@ mod tests {
     }
 
     #[test]
+    fn set_sidetone_level_clamps_above_max() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+
+        set_sidetone_level(&mut state, &headset, 200);
+
+        assert_eq!(state.sidetone, SIDETONE_MAX);
+        assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+    }
+
+    #[test]
     fn backend_failure_still_updates_state() {
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
@@ -1057,6 +1076,33 @@ mod tests {
         assert!(!result);
         assert_eq!(headset.calls(), vec![0]);
         assert_eq!(read(&path), "off");
+    }
+
+    #[test]
+    fn toggle_sidetone_skips_writes_without_sidetone_support() {
+        let dir = temp_dir();
+        let path = dir.path().join("state");
+        let headset = MockHeadset::new(Ok(status(false)));
+
+        let result = toggle_sidetone(&headset, 50, &path).unwrap();
+
+        assert!(!result);
+        assert!(headset.calls().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn toggle_sidetone_fails_closed_when_status_errors() {
+        let dir = temp_dir();
+        let path = dir.path().join("state");
+        std::fs::write(&path, "on").unwrap();
+        let headset = MockHeadset::missing();
+
+        let result = toggle_sidetone(&headset, 50, &path).unwrap();
+
+        assert!(result);
+        assert!(headset.calls().is_empty());
+        assert_eq!(read(&path), "on");
     }
 
     #[test]
