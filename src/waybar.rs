@@ -125,6 +125,7 @@ mod tests {
             chatmix: None,
             volume: None,
             equalizer_presets: Vec::new(),
+            equalizer_presets_count: None,
         }
     }
 

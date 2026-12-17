@@ -150,6 +150,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
     let lights_state_path = config::lights_state_path(mode);
+    let device_state_path = config::device_state_path(mode);
     let explicit = config::resolve_device(device, &config);
     let (headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
 
@@ -166,6 +167,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
 
     let mut state = UiState::new(initial, mode);
     state.lights_on = app::lights_state(&lights_state_path);
+    state.device_state = app::load_device_state(&device_state_path);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
 
@@ -199,14 +201,18 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let paths = CachePaths {
+        level: &level_path,
+        state: &state_path,
+        lights: &lights_state_path,
+        device_state: &device_state_path,
+    };
     let result = run_app(
         &mut terminal,
         &mut config.keys,
         &mut state,
         &headset,
-        &level_path,
-        &state_path,
-        &lights_state_path,
+        &paths,
     );
 
     // Restore terminal
@@ -217,14 +223,20 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     result
 }
 
+/// Cache file paths used by the interactive event loop.
+struct CachePaths<'a> {
+    level: &'a Path,
+    state: &'a Path,
+    lights: &'a Path,
+    device_state: &'a Path,
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     keys: &mut KeyConfig,
     state: &mut UiState,
     headset: &dyn Headset,
-    level_path: &Path,
-    state_path: &Path,
-    lights_path: &Path,
+    paths: &CachePaths<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
     let mut editor: Option<ConfigEditor> = None;
@@ -294,9 +306,11 @@ fn run_app(
                                 pending_since = None;
                                 last_change = None;
 
-                                if let Err(err) =
-                                    app::save_sidetone_state(level_path, state_path, state.sidetone)
-                                {
+                                if let Err(err) = app::save_sidetone_state(
+                                    paths.level,
+                                    paths.state,
+                                    state.sidetone,
+                                ) {
                                     state.last_error =
                                         Some(format!("could not save sidetone state: {err}"));
                                 }
@@ -332,11 +346,72 @@ fn run_app(
                 }
                 DeviceOutcome::SetLights(on) => {
                     if let Some(active) = device_editor.as_mut() {
-                        match app::write_lights(headset, on, lights_path) {
+                        match app::write_lights(headset, on, paths.lights) {
                             Ok(()) => {
                                 active.lights_on = on;
                                 active.message = None;
                                 state.lights_on = on;
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetVolume(level) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_volume(
+                            headset,
+                            level,
+                            &mut state.device_state,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.volume = level.min(headset::SIDETONE_MAX);
+                                active.message = None;
+                                state.reported_volume = None;
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetAnc(mode) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_anc(
+                            headset,
+                            mode,
+                            &mut state.device_state,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.anc_mode = mode;
+                                active.message = None;
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetEqualizerPreset(index) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_equalizer_preset(
+                            headset,
+                            index,
+                            &mut state.device_state,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.equalizer_preset = index;
+                                active.message = None;
                                 state.last_error = None;
                             }
                             Err(message) => {
@@ -383,7 +458,7 @@ fn run_app(
             // A device that can report its level may have been changed
             // elsewhere; remember the new value.
             if state.sidetone != before {
-                remember_sidetone(state, level_path, state_path);
+                remember_sidetone(state, paths);
             }
 
             last_refresh = Instant::now();
@@ -396,7 +471,7 @@ fn run_app(
                 writer.flush(state, headset);
 
                 if state.sidetone != before {
-                    remember_sidetone(state, level_path, state_path);
+                    remember_sidetone(state, paths);
                 }
                 break;
             }
@@ -424,7 +499,7 @@ fn run_app(
         }
 
         if state.sidetone != before {
-            remember_sidetone(state, level_path, state_path);
+            remember_sidetone(state, paths);
 
             let now = Instant::now();
             last_change = Some(now);
@@ -449,8 +524,8 @@ fn run_app(
 }
 
 /// Persist the level shown in the TUI and record any write error on the state.
-fn remember_sidetone(state: &mut UiState, level_path: &Path, state_path: &Path) {
-    if let Err(err) = app::save_sidetone_state(level_path, state_path, state.sidetone) {
+fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
+    if let Err(err) = app::save_sidetone_state(paths.level, paths.state, state.sidetone) {
         state.last_error = Some(format!("could not save sidetone state: {err}"));
     }
 }

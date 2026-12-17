@@ -23,9 +23,9 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
   overrides the config
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
-- **Device Controls** - Press `m` to open a capability-aware modal with a
-  lights On/Off toggle plus read-only microphone and chatmix status when the
-  headset reports them
+- **Device Controls** - Press `m` to open a capability-aware modal for lights,
+  volume, ANC and equalizer presets, plus read-only microphone and chatmix
+  status when the headset reports them
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
   `Esc`, `?` or `Enter` close it
 - **Verbose Mode** - Press `v` to show the battery state, remaining/full time, sidetone source, mode and key status
@@ -189,23 +189,42 @@ the rows the connected headset supports:
 
 - `Lights: On` / `Lights: Off` when the `lights` capability is reported;
   `Enter` or `Space` toggles the lights and writes the new state.
+- `Volume: <value>/128` when the `headset volume` capability is reported or a
+  volume reading is present. `Enter` starts a digit edit (0-128, `Enter`
+  confirms, `Esc` cancels the edit), `←`/`→` adjust by 1 and `↑`/`↓` by 10.
+  Values above 128 are rejected with a message. A device volume reading takes
+  precedence over the locally remembered value in the display.
+- `ANC: Off` / `ANC: Noise cancelling` / `ANC: Ambient` when the `anc`
+  capability is reported; `Enter` or `Space` cycles `0 -> 1 -> 2 -> 0` and
+  writes the selected mode.
+- `EQ preset: <Name> (i/N)` when the `equalizer preset` capability is
+  reported; `Enter` or `Space` cycles through the presets and writes the
+  selected index. Preset names come from `equalizer_presets` in `-p` index
+  order, falling back to `Preset 1..N` when the device reports no names.
 - `Mic: muted` / `Mic: unmuted` when microphone mute status is reported or the
   `microphone mute status` capability is present (read-only).
 - `Mic attached: yes` / `Mic attached: no` when attachment status is reported
   or the `microphone attachment status` capability is present (read-only).
 - `Chatmix: <value>/128` when a chatmix reading is reported (read-only).
 
-Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, or jump with `Home`/`End`; `Esc`
-closes the modal. Devices without any of these controls show
+Use `Tab`/`Shift+Tab` to move between rows, `Home`/`End` to jump, and `Esc` to
+close the modal. On the volume row `↑`/`↓` adjust the volume instead of moving
+the selection; `Tab` moves on to the next row. Values that did not change are
+not written to the device. Devices without any available controls show
 `No device controls available`. Write errors are shown in the modal and on the
-main screen, and status refreshes pause while the modal owns the keyboard.
+main screen, the remembered value stays unchanged, and status refreshes pause
+while the modal owns the keyboard.
 
-The lights state has no read-back from HeadsetControl, so the app remembers the
-last state it set in `~/.cache/headset-tui-lights-state` (`.test` suffix in
-test mode). A missing file means lights off, and the state is only updated
-after a successful write; failed writes leave the remembered state unchanged.
-Many headsets, including several Corsair models, only support lights and
-microphone status.
+Lights, volume, ANC and equalizer presets have no reliable read-back from
+HeadsetControl, so the app caches the values it set. Lights use
+`~/.cache/headset-tui-lights-state` (`.test` suffix in test mode; a missing
+file means off). Volume, ANC and equalizer preset are stored together in
+`~/.cache/headset-tui-device-state` as TOML with optional `volume`, `anc` and
+`equalizer_preset` fields; a missing or corrupt file falls back to defaults.
+Both cache files are updated only after a successful write, and failed writes
+leave the remembered values unchanged. Many headsets, including the Corsair
+HS70 and several other Corsair models, only support lights and microphone
+status; unsupported controls are simply not shown.
 
 To preselect a headset, add its USB vendor and product ID to `config.toml`:
 
@@ -296,10 +315,12 @@ What `--test` changes:
 | Sidetone toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
 | Last set sidetone | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
 | Lights state | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
+| Device state (volume, ANC, EQ preset) | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
 
 The mock device reports a battery level of 42%, advertises sidetone support
-(including a readable sidetone level of 85) and does not keep modifications
-between invocations, so the TUI starts from the level reported by the mock.
+(including a readable sidetone level of 85), reports volume 77 plus four named
+equalizer presets, and does not keep modifications between invocations, so the
+TUI starts from the values reported by the mock.
 
 Notes:
 
