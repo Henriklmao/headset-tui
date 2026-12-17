@@ -102,8 +102,11 @@ fn shift(state: &mut UiState, headset: &dyn Headset, delta: i16) {
 }
 
 /// Set the sidetone level, update the gauge and remember any backend failure.
+///
+/// Devices without sidetone support are left untouched: no write is attempted
+/// and the gauge keeps its previous value.
 pub fn set_sidetone_level(state: &mut UiState, headset: &dyn Headset, level: u8) {
-    if state.sidetone == level {
+    if !state.has_sidetone || state.sidetone == level {
         return;
     }
 
@@ -574,6 +577,82 @@ mod tests {
         apply_action(Action::SetNone, &mut state, &headset);
 
         assert_eq!(state.sidetone, 0);
+        assert!(headset.calls().is_empty());
+    }
+
+    // -- apply_action: unsupported sidetone -------------------------------
+
+    #[test]
+    fn level_actions_are_ignored_without_sidetone_support() {
+        for action in [
+            Action::DecBy1,
+            Action::DecBy10,
+            Action::IncBy1,
+            Action::IncBy10,
+            Action::SetFull,
+            Action::SetNone,
+        ] {
+            let headset = MockHeadset::available();
+            let mut state = ui_state(50);
+            state.has_sidetone = false;
+            let before = state.clone();
+
+            let outcome = apply_action(action, &mut state, &headset);
+
+            assert_eq!(outcome, Outcome::Continue, "{action:?}");
+            assert_eq!(state, before, "{action:?}");
+            assert!(headset.calls().is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_sidetone_keeps_a_previous_error_visible() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(50);
+        state.has_sidetone = false;
+        state.last_error = Some("previous failure".to_string());
+
+        apply_action(Action::SetNone, &mut state, &headset);
+
+        assert_eq!(state.last_error.as_deref(), Some("previous failure"));
+        assert_eq!(state.sidetone, 50);
+        assert!(headset.calls().is_empty());
+    }
+
+    #[test]
+    fn status_without_sidetone_support_blocks_following_actions() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(50);
+
+        apply_status(&mut state, Ok(status(false)));
+        let before = state.clone();
+        apply_action(Action::IncBy1, &mut state, &headset);
+
+        assert!(!state.has_sidetone);
+        assert_eq!(state, before);
+        assert!(headset.calls().is_empty());
+    }
+
+    #[test]
+    fn error_status_blocks_following_level_actions() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(50);
+
+        apply_status(&mut state, Err(HeadsetError::NoDevice));
+        let before = state.clone();
+        for action in [
+            Action::DecBy1,
+            Action::DecBy10,
+            Action::IncBy1,
+            Action::IncBy10,
+            Action::SetFull,
+            Action::SetNone,
+        ] {
+            apply_action(action, &mut state, &headset);
+        }
+
+        assert!(!state.has_sidetone);
+        assert_eq!(state, before);
         assert!(headset.calls().is_empty());
     }
 
