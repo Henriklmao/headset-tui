@@ -11,7 +11,8 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
 ## Features
 
 - **Battery Display** - Shows battery percentage with color-coded icons (green >50%, yellow 15-50%, red <15%)
-- **Sidetone Control** - Interactive TUI to adjust sidetone levels (0-128)
+- **Sidetone Control** - Interactive TUI to adjust sidetone levels (0-128); held
+  keys update the gauge immediately and send only the final level to the device
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone in a modal
 - **Verbose Mode** - Press `v` to show the battery state, sidetone source, mode and key status
