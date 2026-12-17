@@ -104,11 +104,16 @@ Configuration is automatically created at `~/.config/headset-tui/config.toml`.
 
 To configure interactively, either:
 
-- Run: `headset-tui --config`
+- Run: `headset-tui --config`, which accepts canonical binding strings such as
+  `a`, `space`, `ctrl+n`, `enter`, `f5` or `?`.
 - Or press `c` inside the TUI. This opens a configuration modal without leaving
   the interface:
   - `↑`/`↓` or `Tab`/`Shift+Tab` select a row.
-  - Type a key while a binding row is selected to rebind it.
+  - Type a key while a binding row is selected to rebind it immediately, or
+    press `Enter` on a binding row to capture the next key; special keys,
+    function keys and `Ctrl+<key>` combinations are supported. `Esc` cancels
+    capture, and Alt/Super combinations are rejected.
+  - Binding a key that another action already uses swaps the two bindings.
   - Type digits while the default sidetone row is selected, then `Enter` to
     confirm.
   - `F2` saves and closes; `Esc` cancels.
