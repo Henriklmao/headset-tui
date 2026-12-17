@@ -421,6 +421,7 @@ mod tests {
             quit: ch('x'),
             config: ch('y'),
             verbose: ch('h'),
+            help: ch('?'),
         }
     }
 

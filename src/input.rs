@@ -13,6 +13,7 @@ pub enum Action {
     SetNone,
     ToggleVerbose,
     Config,
+    Help,
     Quit,
     None,
 }
@@ -29,6 +30,7 @@ impl KeyField {
             KeyField::None => Action::SetNone,
             KeyField::Config => Action::Config,
             KeyField::Verbose => Action::ToggleVerbose,
+            KeyField::Help => Action::Help,
             KeyField::Quit => Action::Quit,
         }
     }
@@ -186,6 +188,7 @@ mod tests {
             quit: ch('y'),
             config: ch('n'),
             verbose: ch('m'),
+            help: ch('g'),
         }
     }
 
@@ -202,6 +205,7 @@ mod tests {
             ('q', Action::Quit),
             ('c', Action::Config),
             ('v', Action::ToggleVerbose),
+            ('?', Action::Help),
         ];
 
         for (character, expected) in bindings {
@@ -227,6 +231,7 @@ mod tests {
             ('Q', Action::Quit),
             ('C', Action::Config),
             ('V', Action::ToggleVerbose),
+            ('?', Action::Help),
         ] {
             assert_eq!(key_to_action(press(character), &keys), expected);
             assert_eq!(
@@ -237,6 +242,31 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn question_mark_opens_help_with_or_without_shift() {
+        let keys = KeyConfig::default();
+
+        assert_eq!(key_to_action(press('?'), &keys), Action::Help);
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+                &keys
+            ),
+            Action::Help
+        );
+        assert_eq!(
+            key_to_action(
+                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::CONTROL),
+                &keys
+            ),
+            Action::None
+        );
+        assert_eq!(
+            key_to_action(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT), &keys),
+            Action::None
+        );
     }
 
     #[test]
@@ -253,6 +283,7 @@ mod tests {
             ('y', Action::Quit),
             ('n', Action::Config),
             ('m', Action::ToggleVerbose),
+            ('g', Action::Help),
         ] {
             assert_eq!(key_to_action(press(character), &keys), expected);
         }
@@ -345,7 +376,7 @@ mod tests {
     fn old_default_letters_stop_mapping_after_rebinding() {
         let keys = custom_keys();
 
-        for character in ['a', 's', 'd', 'w', 'f', 'e', 'q', 'c', 'v'] {
+        for character in ['a', 's', 'd', 'w', 'f', 'e', 'q', 'c', 'v', '?'] {
             assert_eq!(
                 key_to_action(press(character), &keys),
                 Action::None,
@@ -358,7 +389,7 @@ mod tests {
     fn unknown_printable_characters_map_to_none() {
         let keys = KeyConfig::default();
 
-        for character in ['z', '0', '7', '?', '!', '/', '\n'] {
+        for character in ['z', '0', '7', '!', '/', '\n'] {
             assert_eq!(key_to_action(press(character), &keys), Action::None);
         }
     }

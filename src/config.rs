@@ -22,6 +22,7 @@ pub struct KeyConfig {
     pub quit: KeyBinding,
     pub config: KeyBinding,
     pub verbose: KeyBinding,
+    pub help: KeyBinding,
 }
 
 impl Default for KeyConfig {
@@ -36,6 +37,7 @@ impl Default for KeyConfig {
             quit: KeyBinding::Char('q'),
             config: KeyBinding::Char('c'),
             verbose: KeyBinding::Char('v'),
+            help: KeyBinding::Char('?'),
         }
     }
 }
@@ -51,12 +53,13 @@ pub enum KeyField {
     None,
     Config,
     Verbose,
+    Help,
     Quit,
 }
 
 impl KeyField {
     /// Every keybinding, in the order the dialogs list them.
-    pub const ALL: [KeyField; 9] = [
+    pub const ALL: [KeyField; 10] = [
         KeyField::Dec1,
         KeyField::Dec10,
         KeyField::Inc1,
@@ -65,6 +68,7 @@ impl KeyField {
         KeyField::None,
         KeyField::Config,
         KeyField::Verbose,
+        KeyField::Help,
         KeyField::Quit,
     ];
 
@@ -79,6 +83,7 @@ impl KeyField {
             KeyField::None => "Set sidetone to none (0)",
             KeyField::Config => "Open configuration menu",
             KeyField::Verbose => "Toggle verbose mode",
+            KeyField::Help => "Show key help",
             KeyField::Quit => "Quit the application",
         }
     }
@@ -94,6 +99,7 @@ impl KeyField {
             KeyField::None => "none",
             KeyField::Config => "config",
             KeyField::Verbose => "verbose",
+            KeyField::Help => "help",
             KeyField::Quit => "quit",
         }
     }
@@ -109,6 +115,7 @@ impl KeyField {
             KeyField::None => keys.none,
             KeyField::Config => keys.config,
             KeyField::Verbose => keys.verbose,
+            KeyField::Help => keys.help,
             KeyField::Quit => keys.quit,
         }
     }
@@ -124,6 +131,7 @@ impl KeyField {
             KeyField::None => keys.none = value,
             KeyField::Config => keys.config = value,
             KeyField::Verbose => keys.verbose = value,
+            KeyField::Help => keys.help = value,
             KeyField::Quit => keys.quit = value,
         }
     }
@@ -505,8 +513,8 @@ mod tests {
     use std::io::Cursor;
     use tempfile::tempdir;
 
-    /// One empty answer for each of the nine key prompts.
-    const EMPTY_KEYS: [&str; 9] = [""; 9];
+    /// One empty answer for each of the ten key prompts.
+    const EMPTY_KEYS: [&str; 10] = [""; 10];
 
     const FULL_TOML: &str = "\
 default_sidetone = 37
@@ -537,6 +545,7 @@ quit = \"r\"
             none: ch('u'),
             config: ch('t'),
             verbose: ch('s'),
+            help: ch('?'),
             quit: ch('r'),
         }
     }
@@ -696,6 +705,7 @@ quit = \"r\"
         assert_eq!(keys.quit, ch('q'));
         assert_eq!(keys.config, ch('c'));
         assert_eq!(keys.verbose, ch('v'));
+        assert_eq!(keys.help, ch('?'));
     }
 
     #[test]
@@ -746,6 +756,7 @@ quit = \"r\"
             (KeyField::None, "Set sidetone to none (0)", "none"),
             (KeyField::Config, "Open configuration menu", "config"),
             (KeyField::Verbose, "Toggle verbose mode", "verbose"),
+            (KeyField::Help, "Show key help", "help"),
             (KeyField::Quit, "Quit the application", "quit"),
         ] {
             assert_eq!(field.label(), label, "{field:?}");
@@ -942,6 +953,18 @@ quit = \"r\"
                 default_sidetone: 37,
             })
         );
+    }
+
+    #[test]
+    fn old_config_without_help_binds_question_mark() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, FULL_TOML).unwrap();
+
+        let config = read(&path).expect("old config without help should load");
+
+        assert_eq!(config.keys.help, ch('?'));
+        assert_eq!(config.keys, custom_keys());
     }
 
     #[test]
@@ -1228,7 +1251,8 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            "50", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "z", "w",
+            "50", "ctrl+a", "f5", "space", "enter", "tab", "backtab", "ctrl+n", "delete", "?", "z",
+            "w",
         ];
 
         let output = run_dialog(&path, &lines);
@@ -1246,6 +1270,7 @@ quit = \"r\"
                 none: KeyBinding::Special(SpecialKey::BackTab),
                 config: KeyBinding::Ctrl('n'),
                 verbose: KeyBinding::Special(SpecialKey::Delete),
+                help: ch('?'),
                 quit: ch('z'),
             }
         );
@@ -1257,7 +1282,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50"];
-        lines.extend(["", "", " ", "", "", "", "", "", ""]);
+        lines.extend(["", "", " ", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         run_dialog(&path, &lines);
@@ -1270,7 +1295,9 @@ quit = \"r\"
     fn dialog_normalizes_uppercase_binding_strings() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let lines = ["50", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "Z", "w"];
+        let lines = [
+            "50", "A", "CTRL+N", "F", "W", "E", "C", "V", "Q", "?", "Z", "w",
+        ];
 
         run_dialog(&path, &lines);
 
@@ -1285,7 +1312,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50", "alt+n", "z"];
-        lines.extend(["", "", "", "", "", "", "", ""]);
+        lines.extend(["", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1300,7 +1327,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let lines = [
-            " 64 ", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " s ", " r ", " W ",
+            " 64 ", " Z ", " y ", " x ", " w ", " v ", " u ", " t ", " s ", " ? ", " r ", " W ",
         ];
 
         run_dialog(&path, &lines);
@@ -1346,7 +1373,7 @@ quit = \"r\"
         let before = fs::read_to_string(&path).unwrap();
 
         let mut lines = vec!["10"];
-        lines.extend(["b", "c", "d", "e", "g", "i", "m", "n", "o"]);
+        lines.extend(["b", "c", "d", "e", "g", "i", "m", "n", "o", "p"]);
         lines.push("esc");
         run_dialog(&path, &lines);
 
@@ -1361,9 +1388,9 @@ quit = \"r\"
         let mut lines = vec!["50"];
 
         // First pass: dec1 collides with the default dec10 binding.
-        lines.extend(["s", "", "", "", "", "", "", "", ""]);
+        lines.extend(["s", "", "", "", "", "", "", "", "", ""]);
         // Second pass: move dec1 to a free key.
-        lines.extend(["b", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1381,9 +1408,9 @@ quit = \"r\"
         let mut lines = vec!["50"];
 
         // First pass: h is reserved for the fixed sidetone shortcut.
-        lines.extend(["h", "", "", "", "", "", "", "", ""]);
+        lines.extend(["h", "", "", "", "", "", "", "", "", ""]);
         // Second pass: use a free key.
-        lines.extend(["b", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1397,8 +1424,8 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50"];
-        lines.extend(["+", "", "", "", "", "", "", "", ""]);
-        lines.extend(["b", "", "", "", "", "", "", "", ""]);
+        lines.extend(["+", "", "", "", "", "", "", "", "", ""]);
+        lines.extend(["b", "", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         let output = run_dialog(&path, &lines);
@@ -1412,7 +1439,7 @@ quit = \"r\"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut lines = vec!["50"];
-        lines.extend(["s", "a", "", "", "", "", "", "", ""]);
+        lines.extend(["s", "a", "", "", "", "", "", "", "", ""]);
         lines.push("w");
 
         run_dialog(&path, &lines);
@@ -1491,6 +1518,7 @@ quit = \"r\"
             "Set sidetone to none (0) (none):",
             "Open configuration menu (config):",
             "Toggle verbose mode (verbose):",
+            "Show key help (help):",
             "Quit the application (quit):",
             "Save changes? (w - write, esc - discard)",
             "> ",

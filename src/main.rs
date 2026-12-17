@@ -309,6 +309,7 @@ fn run_app(
                 last_change = None;
                 editor = Some(ConfigEditor::new(config::load(state.mode)));
             }
+            Outcome::OpenHelp => {}
         }
 
         if state.sidetone != before {

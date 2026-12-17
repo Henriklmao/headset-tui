@@ -122,6 +122,7 @@ pub enum Outcome {
     Continue,
     Quit,
     OpenConfig,
+    OpenHelp,
 }
 
 /// Copy a status (or its absence) into the UI state.
@@ -166,6 +167,7 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
         Action::SetNone => set_sidetone_level(state, writer, 0),
         Action::ToggleVerbose => state.verbose_mode = !state.verbose_mode,
         Action::Config => return Outcome::OpenConfig,
+        Action::Help => return Outcome::OpenHelp,
         Action::Quit => return Outcome::Quit,
         Action::None => {}
     }
@@ -983,6 +985,18 @@ mod tests {
         let outcome = apply_action(Action::Config, &mut state, &headset);
 
         assert_eq!(outcome, Outcome::OpenConfig);
+        assert!(headset.calls().is_empty());
+        assert_eq!(state, ui_state(10));
+    }
+
+    #[test]
+    fn help_opens_help_overlay_without_backend_calls() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+
+        let outcome = apply_action(Action::Help, &mut state, &headset);
+
+        assert_eq!(outcome, Outcome::OpenHelp);
         assert!(headset.calls().is_empty());
         assert_eq!(state, ui_state(10));
     }
