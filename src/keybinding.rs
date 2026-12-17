@@ -150,16 +150,16 @@ pub struct ParseKeyBindingError {
 }
 
 impl ParseKeyBindingError {
-    fn new(input: impl Into<String>) -> Self {
+    fn new(input: &str) -> Self {
         Self {
-            input: input.into(),
+            input: input.chars().take(32).collect(),
             reason: "not a valid key binding",
         }
     }
 
-    fn unsupported_modifier(input: impl Into<String>) -> Self {
+    fn unsupported_modifier(input: &str) -> Self {
         Self {
-            input: input.into(),
+            input: input.chars().take(32).collect(),
             reason: "only Ctrl is supported as a modifier",
         }
     }
@@ -197,7 +197,7 @@ impl FromStr for KeyBinding {
             let Some(character) = characters.next() else {
                 return Err(ParseKeyBindingError::new(input));
             };
-            if characters.next().is_some() || character.is_whitespace() {
+            if characters.next().is_some() || character.is_whitespace() || character.is_control() {
                 return Err(ParseKeyBindingError::new(input));
             }
             return Ok(KeyBinding::Ctrl(normalise_char(character)));
@@ -210,6 +210,9 @@ impl FromStr for KeyBinding {
         {
             if character == ' ' {
                 return Ok(KeyBinding::Special(SpecialKey::Space));
+            }
+            if character.is_whitespace() || character.is_control() {
+                return Err(ParseKeyBindingError::new(input));
             }
             return Ok(KeyBinding::Char(normalise_char(character)));
         }
@@ -336,9 +339,20 @@ mod tests {
             "abc",
             "aa",
             "ctrl+n ",
+            "\t",
+            "\u{1b}",
+            "ctrl+\u{1}",
+            "\u{00a0}",
         ] {
             assert!(input.parse::<KeyBinding>().is_err(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn error_input_is_truncated() {
+        let long = "x".repeat(500);
+        let error = long.parse::<KeyBinding>().unwrap_err();
+        assert!(error.to_string().len() < 120);
     }
 
     #[test]

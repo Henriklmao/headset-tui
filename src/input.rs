@@ -50,7 +50,13 @@ pub fn poll_key() -> Option<KeyEvent> {
 }
 
 fn has_unsupported_modifiers(modifiers: KeyModifiers) -> bool {
-    modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
 }
 
 fn special_key_code(code: KeyCode, special: SpecialKey) -> bool {
