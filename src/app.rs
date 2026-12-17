@@ -415,6 +415,12 @@ mod tests {
             time_to_full_min: None,
             has_sidetone,
             sidetone_level: None,
+            capabilities: Vec::new(),
+            mic_muted: None,
+            mic_attached: None,
+            chatmix: None,
+            volume: None,
+            equalizer_presets: Vec::new(),
         }
     }
 

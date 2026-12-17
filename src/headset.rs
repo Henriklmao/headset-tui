@@ -139,6 +139,36 @@ impl BatteryState {
     }
 }
 
+/// Active noise cancelling mode passed to `headsetcontrol --anc`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AncMode {
+    Off,
+    NoiseCancelling,
+    Ambient,
+}
+
+#[allow(dead_code)]
+impl AncMode {
+    /// Numeric argument accepted by `headsetcontrol --anc`.
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            AncMode::Off => "0",
+            AncMode::NoiseCancelling => "1",
+            AncMode::Ambient => "2",
+        }
+    }
+
+    /// Short human readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            AncMode::Off => "Off",
+            AncMode::NoiseCancelling => "Noise cancelling",
+            AncMode::Ambient => "Ambient",
+        }
+    }
+}
+
 /// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
@@ -158,12 +188,44 @@ pub struct HeadsetStatus {
     /// sidetone level, so HeadsetControl omits this. `None` means "unknown, use
     /// the last level this app set".
     pub sidetone_level: Option<u8>,
+    /// Raw `capabilities_str` values reported by HeadsetControl.
+    pub capabilities: Vec<String>,
+    /// Whether the microphone is currently muted, when reported.
+    pub mic_muted: Option<bool>,
+    /// Whether the boom microphone is attached, when reported.
+    pub mic_attached: Option<bool>,
+    /// Chat-mix balance (0-128), when reported.
+    pub chatmix: Option<u8>,
+    /// Headset volume level (0-128), when reported.
+    pub volume: Option<u8>,
+    /// Equalizer preset names in device order (the `-p` index order).
+    pub equalizer_presets: Vec<String>,
+}
+
+impl HeadsetStatus {
+    /// Whether HeadsetControl reported the exact capability string.
+    ///
+    /// Examples: `"lights"`, `"microphone mute status"`, `"chatmix"`,
+    /// `"headset volume"`, `"anc"`, `"equalizer preset"`, `"sidetone"`.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|reported| reported == capability)
+    }
 }
 
 /// Device access used by the application.
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_lights(&self, on: bool) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError>;
+    #[allow(dead_code)]
+    fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -223,6 +285,49 @@ impl HeadsetControl {
 
         command
     }
+
+    /// A device write command with quiet stdout/stderr; `args` are appended
+    /// after the test/device selection flags.
+    fn write_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[allow(dead_code)]
+    fn lights_command(&self, on: bool) -> Command {
+        self.write_command(&["-l", if on { "1" } else { "0" }])
+    }
+
+    #[allow(dead_code)]
+    fn volume_command(&self, level: u8) -> Command {
+        self.write_command(&["--volume", &level.to_string()])
+    }
+
+    #[allow(dead_code)]
+    fn anc_command(&self, mode: AncMode) -> Command {
+        self.write_command(&["--anc", mode.as_arg()])
+    }
+
+    #[allow(dead_code)]
+    fn equalizer_preset_command(&self, preset: u8) -> Command {
+        self.write_command(&["-p", &preset.to_string()])
+    }
+
+    fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
+        let status = command
+            .status()
+            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(HeadsetError::CommandFailed(status.code().unwrap_or(-1)))
+        }
+    }
 }
 
 /// Choose the device for a command, probing status in test mode if needed.
@@ -270,20 +375,23 @@ impl Headset for HeadsetControl {
     }
 
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
-        let status = self
-            .command()
-            .arg("-s")
-            .arg(level.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+        Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
+    }
 
-        if status.success() {
-            Ok(())
-        } else {
-            Err(HeadsetError::CommandFailed(status.code().unwrap_or(-1)))
-        }
+    fn set_lights(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.lights_command(on))
+    }
+
+    fn set_volume(&self, level: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.volume_command(level))
+    }
+
+    fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.anc_command(mode))
+    }
+
+    fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.equalizer_preset_command(preset))
     }
 }
 
@@ -300,12 +408,124 @@ struct Device {
     id_vendor: Option<serde_json::Value>,
     #[serde(default)]
     id_product: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_capabilities")]
     capabilities_str: Vec<String>,
     battery: Battery,
     /// Present only on devices that can report the current sidetone level.
     #[serde(default)]
     sidetone: Option<SidetoneReading>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool_flag")]
+    mic_muted: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool_flag")]
+    mic_attached: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_level")]
+    chatmix: Option<u8>,
+    #[serde(
+        default,
+        rename = "headset_volume",
+        deserialize_with = "deserialize_optional_volume"
+    )]
+    volume: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_optional_presets")]
+    equalizer_presets: Vec<String>,
+}
+
+/// Keep the valid string entries of `capabilities_str` and ignore malformed
+/// values instead of rejecting the whole status document.
+fn deserialize_capabilities<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn json_i64(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|value| value as i64)
+        }),
+        serde_json::Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_bool_flag(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value? {
+        serde_json::Value::Bool(flag) => Some(*flag),
+        serde_json::Value::String(text) => match text.trim() {
+            "0" | "false" => Some(false),
+            "1" | "true" => Some(true),
+            _ => None,
+        },
+        value => match json_i64(value)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+    }
+}
+
+fn deserialize_optional_bool_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(parse_bool_flag(value.as_ref()))
+}
+
+/// Parse a numeric reading and clamp it to 0-128. Missing, malformed and
+/// negative values are unavailable (`None`).
+fn parse_level(value: Option<&serde_json::Value>) -> Option<u8> {
+    let value = json_i64(value?)?;
+    (value >= 0).then(|| value.min(128) as u8)
+}
+
+fn deserialize_optional_level<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(parse_level(value.as_ref()))
+}
+
+fn deserialize_optional_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let level = value
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .and_then(|object| parse_level(object.get("level")));
+    Ok(level)
+}
+
+/// Equalizer preset names in JSON object order, which matches `-p` indices
+/// because `serde_json` is built with `preserve_order`.
+fn deserialize_optional_presets<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+
+    Ok(match value {
+        Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
+        _ => Vec::new(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,7 +608,9 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         _ => None,
     };
 
-    Ok(HeadsetStatus {
+    let capabilities = device.capabilities_str.clone();
+
+    let mut status = HeadsetStatus {
         device_name: device.product.clone(),
         device_id,
         battery_level: device.battery.level,
@@ -398,10 +620,7 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         ),
         time_to_empty_min: non_negative_minutes(device.battery.time_to_empty_min),
         time_to_full_min: non_negative_minutes(device.battery.time_to_full_min),
-        has_sidetone: device
-            .capabilities_str
-            .iter()
-            .any(|capability| capability == "sidetone"),
+        has_sidetone: false,
         sidetone_level: device
             .sidetone
             .as_ref()
@@ -412,7 +631,15 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
                 // status document.
                 (level >= 0).then(|| level.min(i64::from(SIDETONE_MAX)) as u8)
             }),
-    })
+        capabilities,
+        mic_muted: device.mic_muted,
+        mic_attached: device.mic_attached,
+        chatmix: device.chatmix,
+        volume: device.volume,
+        equalizer_presets: device.equalizer_presets.clone(),
+    };
+    status.has_sidetone = status.has_capability("sidetone");
+    Ok(status)
 }
 
 /// Errors from any [`Headset`] backend.
@@ -453,10 +680,15 @@ pub mod mock {
     use super::*;
     use std::cell::RefCell;
 
-    /// Records every sidetone write and returns a canned status.
+    /// Records every device write and returns a canned status.
     pub struct MockHeadset {
         status: RefCell<Result<HeadsetStatus, HeadsetError>>,
         pub sidetone_calls: RefCell<Vec<u8>>,
+        pub lights_calls: RefCell<Vec<bool>>,
+        pub volume_calls: RefCell<Vec<u8>>,
+        pub anc_calls: RefCell<Vec<AncMode>>,
+        pub equalizer_preset_calls: RefCell<Vec<u8>>,
+        /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
 
@@ -465,6 +697,10 @@ pub mod mock {
             Self {
                 status: RefCell::new(status),
                 sidetone_calls: RefCell::new(Vec::new()),
+                lights_calls: RefCell::new(Vec::new()),
+                volume_calls: RefCell::new(Vec::new()),
+                anc_calls: RefCell::new(Vec::new()),
+                equalizer_preset_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -480,6 +716,12 @@ pub mod mock {
                 time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: None,
+                capabilities: Vec::new(),
+                mic_muted: None,
+                mic_attached: None,
+                chatmix: None,
+                volume: None,
+                equalizer_presets: Vec::new(),
             }))
         }
 
@@ -494,6 +736,12 @@ pub mod mock {
                 time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: Some(level),
+                capabilities: Vec::new(),
+                mic_muted: None,
+                mic_attached: None,
+                chatmix: None,
+                volume: None,
+                equalizer_presets: Vec::new(),
             }))
         }
 
@@ -514,6 +762,46 @@ pub mod mock {
 
         fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
             self.sidetone_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_lights(&self, on: bool) -> Result<(), HeadsetError> {
+            self.lights_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_volume(&self, level: u8) -> Result<(), HeadsetError> {
+            self.volume_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError> {
+            self.anc_calls.borrow_mut().push(mode);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
+            self.equalizer_preset_calls.borrow_mut().push(preset);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -771,28 +1059,113 @@ mod tests {
         assert_eq!(status.time_to_full_min, None);
         assert!(status.has_sidetone);
         assert_eq!(status.sidetone_level, None);
+        assert_eq!(
+            status.capabilities,
+            vec!["battery", "sidetone", "notifications"]
+        );
+        assert_eq!(status.mic_muted, None);
+        assert_eq!(status.mic_attached, None);
+        assert_eq!(status.chatmix, None);
+        assert_eq!(status.volume, None);
+        assert!(status.equalizer_presets.is_empty());
     }
 
+    /// Output of `headsetcontrol --test-device -o json` (4.3.0).
     const TEST_DEVICE_FIXTURE: &str = r#"
     {
       "devices": [
         {
           "status": "success",
           "device": "HeadsetControl Test device",
+          "vendor": "HeadsetControl",
           "product": "Test Device",
           "id_vendor": "0xf00b",
           "id_product": "0xa00c",
-          "capabilities_str": ["sidetone", "battery"],
-          "battery": {"status": "BATTERY_AVAILABLE", "level": 42}
-        },
+          "capabilities_str": [
+            "sidetone",
+            "battery",
+            "notification sound",
+            "lights",
+            "inactive time",
+            "chatmix",
+            "voice prompts",
+            "rotate to mute",
+            "equalizer preset",
+            "equalizer",
+            "parametric equalizer",
+            "microphone mute led brightness",
+            "microphone volume",
+            "volume limiter",
+            "bluetooth when powered on",
+            "bluetooth call volume",
+            "microphone noise filter",
+            "sidetone status",
+            "anc",
+            "anc startup mode",
+            "anc button modes",
+            "microphone attachment status",
+            "microphone mute status",
+            "headset volume",
+            "light color"
+          ],
+          "battery": {
+            "status": "BATTERY_AVAILABLE",
+            "level": 42,
+            "voltage_mv": 3650,
+            "time_to_empty_min": 302
+          },
+          "equalizer_presets": {
+            "flat": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "bass boost": [6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "treble boost": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 6.0, 6.0],
+            "v-shape": [4.0, 2.0, 0.0, -2.0, -2.0, -2.0, 0.0, 2.0, 4.0, 4.0]
+          },
+          "chatmix": 64,
+          "sidetone": {"level": 85, "device_level": 2, "name": "Medium"},
+          "headset_volume": {"level": 77, "device_level": 15},
+          "mic_attached": 1,
+          "mic_muted": 0
+        }
+      ]
+    }
+    "#;
+
+    /// Output of `headsetcontrol --test-device -o json` for the Corsair mock
+    /// (partial status, write-only capabilities, battery unavailable).
+    const CORSAIR_FIXTURE: &str = r#"
+    {
+      "devices": [
         {
           "status": "partial",
           "device": "Corsair Headset Device",
+          "vendor": "Corsair",
           "product": "CORSAIR HS70 Pro Wireless Gaming Headset",
           "id_vendor": "0x1b1c",
           "id_product": "0x0a4f",
-          "capabilities_str": ["sidetone", "battery"],
-          "battery": {"status": "BATTERY_AVAILABLE", "level": 80}
+          "capabilities_str": [
+            "sidetone",
+            "battery",
+            "notification sound",
+            "lights",
+            "microphone mute status"
+          ],
+          "readable_capabilities_str": [],
+          "battery": {"status": "BATTERY_UNAVAILABLE", "level": -1},
+          "errors": {
+            "battery": "Device is offline or not responding",
+            "microphone mute status": "Device is offline or not responding"
+          }
+        }
+      ]
+    }
+    "#;
+
+    const MINIMAL_DEVICE_FIXTURE: &str = r#"
+    {
+      "devices": [
+        {
+          "product": "Minimal Headset",
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
         }
       ]
     }
@@ -804,6 +1177,242 @@ mod tests {
 
         assert_eq!(status.device_name, "Test Device");
         assert_eq!(status.device_id, Some(DeviceId::new(0xf00b, 0xa00c)));
+    }
+
+    #[test]
+    fn parse_status_reads_all_test_device_readings_and_capabilities() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(status.battery_level, 42);
+        assert_eq!(status.battery_state, BatteryState::Medium);
+        assert_eq!(status.time_to_empty_min, Some(302));
+        assert_eq!(status.time_to_full_min, None);
+        assert!(status.has_sidetone);
+        assert_eq!(status.sidetone_level, Some(85));
+        assert_eq!(status.mic_muted, Some(false));
+        assert_eq!(status.mic_attached, Some(true));
+        assert_eq!(status.chatmix, Some(64));
+        assert_eq!(status.volume, Some(77));
+        assert_eq!(
+            status.equalizer_presets,
+            vec!["flat", "bass boost", "treble boost", "v-shape"]
+        );
+        assert_eq!(status.capabilities.len(), 25);
+        assert_eq!(status.capabilities[0], "sidetone");
+        assert_eq!(status.capabilities[24], "light color");
+
+        for capability in [
+            "sidetone",
+            "lights",
+            "microphone mute status",
+            "microphone attachment status",
+            "chatmix",
+            "headset volume",
+            "anc",
+            "equalizer preset",
+        ] {
+            assert!(status.has_capability(capability), "missing {capability:?}");
+        }
+        assert!(!status.has_capability("Sidetone"));
+        assert!(!status.has_capability("equalizer presets"));
+        assert!(!status.has_capability("battery status"));
+    }
+
+    #[test]
+    fn parse_status_reads_corsair_fixture() {
+        let status = parse_status(CORSAIR_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(
+            status.device_name,
+            "CORSAIR HS70 Pro Wireless Gaming Headset"
+        );
+        assert_eq!(status.device_id, Some(DeviceId::new(0x1b1c, 0x0a4f)));
+        assert_eq!(status.battery_level, -1);
+        assert_eq!(status.battery_state, BatteryState::Unavailable);
+        assert_eq!(
+            status.capabilities,
+            vec![
+                "sidetone",
+                "battery",
+                "notification sound",
+                "lights",
+                "microphone mute status",
+            ]
+        );
+        assert!(status.has_sidetone);
+        for capability in [
+            "sidetone",
+            "battery",
+            "notification sound",
+            "lights",
+            "microphone mute status",
+        ] {
+            assert!(status.has_capability(capability), "missing {capability:?}");
+        }
+        assert!(!status.has_capability("chatmix"));
+        assert!(!status.has_capability("anc"));
+        assert_eq!(status.sidetone_level, None);
+        assert_eq!(status.mic_muted, None);
+        assert_eq!(status.mic_attached, None);
+        assert_eq!(status.chatmix, None);
+        assert_eq!(status.volume, None);
+        assert!(status.equalizer_presets.is_empty());
+    }
+
+    #[test]
+    fn parse_status_reads_minimal_device_fixture() {
+        let status = parse_status(MINIMAL_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(status.device_name, "Minimal Headset");
+        assert_eq!(status.device_id, None);
+        assert_eq!(status.battery_level, 50);
+        assert_eq!(status.battery_state, BatteryState::Medium);
+        assert_eq!(status.time_to_empty_min, None);
+        assert_eq!(status.time_to_full_min, None);
+        assert!(!status.has_sidetone);
+        assert_eq!(status.sidetone_level, None);
+        assert!(status.capabilities.is_empty());
+        assert_eq!(status.mic_muted, None);
+        assert_eq!(status.mic_attached, None);
+        assert_eq!(status.chatmix, None);
+        assert_eq!(status.volume, None);
+        assert!(status.equalizer_presets.is_empty());
+        assert!(!status.has_capability("lights"));
+    }
+
+    #[test]
+    fn parse_status_tolerates_negative_and_malformed_optional_readings() {
+        for (fields, expected_flag, expected_attached, expected_chatmix, expected_volume) in [
+            (
+                r#""mic_muted": -1, "mic_attached": -2, "chatmix": -1, "headset_volume": {"level": -1}"#,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#""mic_muted": 1, "mic_attached": 0, "chatmix": 0, "headset_volume": {"level": 0}"#,
+                Some(true),
+                Some(false),
+                Some(0),
+                Some(0),
+            ),
+            (
+                r#""mic_muted": "bad", "mic_attached": {"unexpected": true}, "chatmix": "unknown", "headset_volume": "bad""#,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#""mic_muted": null, "mic_attached": null, "chatmix": null, "headset_volume": null, "equalizer_presets": ["not", "an", "object"]"#,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#""mic_muted": "1", "mic_attached": true, "chatmix": "64", "headset_volume": {"level": "77"}"#,
+                Some(true),
+                Some(true),
+                Some(64),
+                Some(77),
+            ),
+            (
+                r#""mic_muted": 2, "mic_attached": false, "chatmix": 129, "headset_volume": {"level": 255}"#,
+                None,
+                Some(false),
+                Some(128),
+                Some(128),
+            ),
+        ] {
+            let json = format!(
+                r#"{{
+                  "devices": [
+                    {{
+                      "product": "Optional Fields",
+                      {fields},
+                      "battery": {{"status": "BATTERY_AVAILABLE", "level": 50}}
+                    }}
+                  ]
+                }}"#
+            );
+
+            let status = parse_status(json.as_bytes()).unwrap();
+
+            assert_eq!(status.mic_muted, expected_flag, "{fields}");
+            assert_eq!(status.mic_attached, expected_attached, "{fields}");
+            assert_eq!(status.chatmix, expected_chatmix, "{fields}");
+            assert_eq!(status.volume, expected_volume, "{fields}");
+        }
+    }
+
+    #[test]
+    fn parse_status_tolerates_malformed_capabilities_and_presets() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Malformed Extras",
+              "capabilities_str": ["lights", 42, null, "sidetone"],
+              "equalizer_presets": [],
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert_eq!(status.capabilities, vec!["lights", "sidetone"]);
+        assert!(status.has_sidetone);
+        assert!(status.equalizer_presets.is_empty());
+
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Bad Capabilities Type",
+              "capabilities_str": "sidetone",
+              "equalizer_presets": "bad",
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert!(status.capabilities.is_empty());
+        assert!(!status.has_sidetone);
+        assert!(status.equalizer_presets.is_empty());
+    }
+
+    #[test]
+    fn parse_status_preserves_equalizer_preset_order() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Preset Order",
+              "equalizer_presets": {
+                "zebra": [],
+                "alpha": [],
+                "middle": [],
+                "beta": []
+              },
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert_eq!(
+            status.equalizer_presets,
+            vec!["zebra", "alpha", "middle", "beta"]
+        );
     }
 
     #[test]
@@ -1328,6 +1937,71 @@ mod tests {
         assert!(args_of(&new.command()).is_empty());
     }
 
+    #[test]
+    fn write_commands_use_the_expected_flags() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(args_of(&headset.lights_command(true)), vec!["-l", "1"]);
+        assert_eq!(args_of(&headset.lights_command(false)), vec!["-l", "0"]);
+        assert_eq!(args_of(&headset.volume_command(77)), vec!["--volume", "77"]);
+        assert_eq!(args_of(&headset.volume_command(0)), vec!["--volume", "0"]);
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Off)),
+            vec!["--anc", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::NoiseCancelling)),
+            vec!["--anc", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Ambient)),
+            vec!["--anc", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(3)),
+            vec!["-p", "3"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(0)),
+            vec!["-p", "0"]
+        );
+    }
+
+    #[test]
+    fn write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.lights_command(true)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-l", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.volume_command(96)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--volume", "96"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_command(AncMode::Ambient)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--anc", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.equalizer_preset_command(2)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-p", "2"]
+        );
+    }
+
+    #[test]
+    fn anc_mode_args_and_labels_are_stable() {
+        for (mode, arg, label) in [
+            (AncMode::Off, "0", "Off"),
+            (AncMode::NoiseCancelling, "1", "Noise cancelling"),
+            (AncMode::Ambient, "2", "Ambient"),
+        ] {
+            assert_eq!(mode.as_arg(), arg, "{mode:?}");
+            assert_eq!(mode.label(), label, "{mode:?}");
+        }
+    }
+
     // --- device resolution -------------------------------------------------
 
     #[test]
@@ -1467,6 +2141,12 @@ mod tests {
                 time_to_full_min: None,
                 has_sidetone: true,
                 sidetone_level: None,
+                capabilities: Vec::new(),
+                mic_muted: None,
+                mic_attached: None,
+                chatmix: None,
+                volume: None,
+                equalizer_presets: Vec::new(),
             }
         );
         assert!(headset.calls().is_empty());
@@ -1489,6 +2169,47 @@ mod tests {
             Err(HeadsetError::CommandFailed(1))
         );
         assert_eq!(headset.calls(), vec![SIDETONE_MAX]);
+    }
+
+    #[test]
+    fn mock_records_extended_device_writes() {
+        let headset = mock::MockHeadset::available();
+
+        headset.set_lights(true).unwrap();
+        headset.set_lights(false).unwrap();
+        headset.set_volume(77).unwrap();
+        headset.set_anc(AncMode::Ambient).unwrap();
+        headset.set_equalizer_preset(2).unwrap();
+
+        assert_eq!(*headset.lights_calls.borrow(), vec![true, false]);
+        assert_eq!(*headset.volume_calls.borrow(), vec![77]);
+        assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::Ambient]);
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![2]);
+    }
+
+    #[test]
+    fn mock_can_fail_extended_device_writes() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+
+        assert_eq!(
+            headset.set_lights(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(headset.set_volume(64), Err(HeadsetError::CommandFailed(1)));
+        assert_eq!(
+            headset.set_anc(AncMode::NoiseCancelling),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_equalizer_preset(1),
+            Err(HeadsetError::CommandFailed(1))
+        );
+
+        assert_eq!(*headset.lights_calls.borrow(), vec![true]);
+        assert_eq!(*headset.volume_calls.borrow(), vec![64]);
+        assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::NoiseCancelling]);
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1]);
     }
 
     #[test]
