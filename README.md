@@ -191,7 +191,7 @@ the rows the connected headset supports:
   `Enter` or `Space` toggles the lights and writes the new state.
 - `Volume: <value>/128` when the `headset volume` capability is reported or a
   volume reading is present. `Enter` starts a digit edit (0-128, `Enter`
-  confirms, `Esc` cancels the edit), `←`/`→` adjust by 1 and `↑`/`↓` by 10.
+  confirms, `Esc` cancels the edit).
   Values above 128 are rejected with a message. A device volume reading takes
   precedence over the locally remembered value in the display.
 - `ANC: Off` / `ANC: Noise cancelling` / `ANC: Ambient` when the `anc`
@@ -207,9 +207,9 @@ the rows the connected headset supports:
   or the `microphone attachment status` capability is present (read-only).
 - `Chatmix: <value>/128` when a chatmix reading is reported (read-only).
 
-Use `Tab`/`Shift+Tab` to move between rows, `Home`/`End` to jump, and `Esc` to
-close the modal. On the volume row `↑`/`↓` adjust the volume instead of moving
-the selection; `Tab` moves on to the next row. Values that did not change are
+Use `↑`/`↓`, `Tab`/`Shift+Tab` to move between rows, `Home`/`End` to jump, and
+`Esc` to close the modal. Arrow keys always move the selection, so the list
+stays scrollable on every row. Values that did not change are
 not written to the device. Devices without any available controls show
 `No device controls available`. Write errors are shown in the modal and on the
 main screen, the remembered value stays unchanged, and status refreshes pause

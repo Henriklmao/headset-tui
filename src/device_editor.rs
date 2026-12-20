@@ -241,35 +241,14 @@ impl DeviceEditor {
 
         match key.code {
             KeyCode::Up => {
-                if self.selected_row() == Some(DeviceRow::Volume) {
-                    self.adjust_volume(10)
-                } else {
-                    self.previous(total);
-                    DeviceOutcome::Continue
-                }
+                self.previous(total);
+                DeviceOutcome::Continue
             }
             KeyCode::Down => {
-                if self.selected_row() == Some(DeviceRow::Volume) {
-                    self.adjust_volume(-10)
-                } else {
-                    self.next(total);
-                    DeviceOutcome::Continue
-                }
+                self.next(total);
+                DeviceOutcome::Continue
             }
-            KeyCode::Left => {
-                if self.selected_row() == Some(DeviceRow::Volume) {
-                    self.adjust_volume(-1)
-                } else {
-                    DeviceOutcome::Continue
-                }
-            }
-            KeyCode::Right => {
-                if self.selected_row() == Some(DeviceRow::Volume) {
-                    self.adjust_volume(1)
-                } else {
-                    DeviceOutcome::Continue
-                }
-            }
+            KeyCode::Left | KeyCode::Right => DeviceOutcome::Continue,
             KeyCode::BackTab => {
                 self.previous(total);
                 DeviceOutcome::Continue
@@ -290,17 +269,6 @@ impl DeviceEditor {
             KeyCode::Enter => self.activate(),
             KeyCode::Char(' ') => self.activate_space(),
             _ => DeviceOutcome::Continue,
-        }
-    }
-
-    fn adjust_volume(&mut self, delta: i16) -> DeviceOutcome {
-        let level = (i16::from(self.volume) + delta).clamp(0, i16::from(SIDETONE_MAX)) as u8;
-
-        if level == self.volume {
-            DeviceOutcome::Continue
-        } else {
-            self.message = None;
-            DeviceOutcome::SetVolume(level)
         }
     }
 
@@ -861,57 +829,29 @@ mod tests {
     }
 
     #[test]
-    fn arrow_keys_adjust_volume_by_1_and_10_and_clamp() {
+    fn arrows_on_volume_row_navigate_instead_of_changing_volume() {
         let mut editor = all_controls_editor();
         editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Volume));
+        let before = editor.volume;
 
-        for (key, expected) in [
-            (KeyCode::Right, Some(78)),
-            (KeyCode::Left, Some(77)),
-            (KeyCode::Up, Some(87)),
-            (KeyCode::Down, Some(77)),
+        for (key, expected_row) in [
+            (KeyCode::Down, Some(DeviceRow::Anc)),
+            (KeyCode::Up, Some(DeviceRow::Volume)),
+            (KeyCode::Up, Some(DeviceRow::Lights)),
+            (KeyCode::Down, Some(DeviceRow::Volume)),
         ] {
             let outcome = editor.handle_key(press(key));
-            assert_eq!(
-                outcome,
-                expected.map_or(DeviceOutcome::Continue, DeviceOutcome::SetVolume)
-            );
-            apply_outcome(&mut editor, outcome);
+            assert_eq!(outcome, DeviceOutcome::Continue);
+            assert_eq!(editor.selected_row(), expected_row);
+            assert_eq!(editor.volume, before);
         }
-
-        let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
-        editor.volume = 128;
-        assert_eq!(
-            editor.handle_key(press(KeyCode::Up)),
-            DeviceOutcome::Continue
-        );
-        assert_eq!(
-            editor.handle_key(press(KeyCode::Right)),
-            DeviceOutcome::Continue
-        );
-
-        editor.volume = 0;
-        assert_eq!(
-            editor.handle_key(press(KeyCode::Down)),
-            DeviceOutcome::Continue
-        );
-        assert_eq!(
-            editor.handle_key(press(KeyCode::Left)),
-            DeviceOutcome::Continue
-        );
-    }
-
-    #[test]
-    fn arrow_adjustments_on_other_rows_do_not_change_volume() {
-        let mut editor = all_controls_editor();
-        let before = editor.volume;
 
         for key in [KeyCode::Left, KeyCode::Right] {
             assert_eq!(editor.handle_key(press(key)), DeviceOutcome::Continue);
+            assert_eq!(editor.selected_row(), Some(DeviceRow::Volume));
+            assert_eq!(editor.volume, before);
         }
-        assert_eq!(editor.volume, before);
-        assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
     }
 
     #[test]

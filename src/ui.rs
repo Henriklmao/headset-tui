@@ -603,7 +603,7 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     } else {
         (
             "↑/↓/Tab select • Home/End jump • Enter/Space activate",
-            "Esc close • Volume: Enter edit, ←/→ ±1, ↑/↓ ±10",
+            "Esc close • Volume: Enter edit",
         )
     };
     lines.push(Line::from(Span::styled(
@@ -1474,7 +1474,7 @@ mod tests {
             "Volume: 77/128",
             "ANC: Noise cancelling",
             "EQ preset: bass (2/2)",
-            "←/→ ±1",
+            "Enter edit",
         ] {
             assert!(
                 rendered.contains(expected),
