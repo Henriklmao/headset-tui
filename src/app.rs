@@ -233,6 +233,7 @@ pub enum Outcome {
     Quit,
     OpenConfig,
     OpenDevice,
+    OpenPicker,
     OpenHelp,
 }
 
@@ -302,6 +303,7 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
         Action::ToggleVerbose => state.verbose_mode = !state.verbose_mode,
         Action::Config => return Outcome::OpenConfig,
         Action::Device => return Outcome::OpenDevice,
+        Action::PickDevice => return Outcome::OpenPicker,
         Action::Help => return Outcome::OpenHelp,
         Action::Quit => return Outcome::Quit,
         Action::None => {}
@@ -2214,6 +2216,18 @@ mod tests {
         let outcome = apply_action(Action::Device, &mut state, &headset);
 
         assert_eq!(outcome, Outcome::OpenDevice);
+        assert!(headset.calls().is_empty());
+        assert_eq!(state, ui_state(10));
+    }
+
+    #[test]
+    fn pick_device_opens_picker_without_backend_calls() {
+        let headset = MockHeadset::available();
+        let mut state = ui_state(10);
+
+        let outcome = apply_action(Action::PickDevice, &mut state, &headset);
+
+        assert_eq!(outcome, Outcome::OpenPicker);
         assert!(headset.calls().is_empty());
         assert_eq!(state, ui_state(10));
     }
