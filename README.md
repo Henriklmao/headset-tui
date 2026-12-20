@@ -86,6 +86,10 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, v
   </tr>
 </table>
 
+### Equalizer Editor
+
+<img src="docs/tui-equalizer.png" alt="headset-tui parametric equalizer editor showing colored side-by-side bands with per-band Hz labels and colored Freq, Gain, Q and Type fields" width="760" />
+
 ---
 
 ## Requirements
