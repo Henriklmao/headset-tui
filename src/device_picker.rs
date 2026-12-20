@@ -83,7 +83,10 @@ impl DevicePicker {
             }
             KeyCode::Enter => match self.selected_entry() {
                 Some(entry) => match entry.device_id {
-                    Some(device_id) => PickerOutcome::Select(device_id),
+                    Some(device_id) => {
+                        self.message = None;
+                        PickerOutcome::Select(device_id)
+                    }
                     None => {
                         self.message = Some("Device has no USB ID".to_string());
                         PickerOutcome::Continue

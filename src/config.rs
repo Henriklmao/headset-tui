@@ -383,12 +383,15 @@ pub fn level_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-sidetone-level{}", mode.suffix()))
 }
 
-/// Path builder for the remembered lights state file inside `dir`.
+/// Legacy file path builder for the remembered lights state.
+///
+/// Only used as a read-only fallback; new writes go into the per-device state
+/// file from [`device_state_path_in`].
 pub fn lights_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-lights-state{}", mode.suffix()))
 }
 
-/// Path builder for the write-only device state cache inside `dir`.
+/// Path builder for the per-device state cache inside `dir`.
 pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-device-state{}", mode.suffix()))
 }
@@ -411,12 +414,15 @@ pub fn level_path(mode: Mode) -> PathBuf {
     level_path_in(&cache_dir(), mode)
 }
 
-/// File that remembers whether the headset lights were last set on.
+/// Legacy file that remembered whether the headset lights were last set on.
+///
+/// Only read as a fallback when migrating to the per-device cache; new writes
+/// store `lights_on` in [`device_state_path`].
 pub fn lights_state_path(mode: Mode) -> PathBuf {
     lights_state_path_in(&cache_dir(), mode)
 }
 
-/// Cache file for write-only device values (volume, ANC, equalizer preset).
+/// Cache file for per-device values (volume, ANC, equalizer preset, lights).
 pub fn device_state_path(mode: Mode) -> PathBuf {
     device_state_path_in(&cache_dir(), mode)
 }

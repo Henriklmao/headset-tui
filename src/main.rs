@@ -225,16 +225,14 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         .copied()
         .unwrap_or_default();
 
-    apply_startup_sidetone(
-        &headset,
-        &mut state,
-        &config,
-        &level_path,
-        &state_path,
-        reported,
-        saved,
-        initial,
-    );
+    let paths = CachePaths {
+        level: &level_path,
+        state: &state_path,
+        lights: &lights_state_path,
+        device_state: &device_state_path,
+    };
+
+    apply_startup_sidetone(&headset, &mut state, &config, &paths, reported, saved);
 
     // Setup terminal
     enable_raw_mode()?;
@@ -243,12 +241,6 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let paths = CachePaths {
-        level: &level_path,
-        state: &state_path,
-        lights: &lights_state_path,
-        device_state: &device_state_path,
-    };
     let mut keys = config.keys.clone();
     let result = run_app(
         &mut terminal,
@@ -285,17 +277,17 @@ fn apply_startup_sidetone(
     headset: &dyn Headset,
     state: &mut UiState,
     config: &config::Config,
-    level_path: &Path,
-    state_path: &Path,
+    paths: &CachePaths<'_>,
     reported: Option<u8>,
     saved: Option<u8>,
-    initial: u8,
 ) {
+    let initial = app::initial_level(reported, saved, config.default_sidetone);
+
     match reported {
         // The device can report its level, so trust it and keep the local
         // memory in sync with what is actually configured.
         Some(level) => {
-            if let Err(err) = app::save_sidetone_state(level_path, state_path, level) {
+            if let Err(err) = app::save_sidetone_state(paths.level, paths.state, level) {
                 state.last_error = Some(format!("could not save sidetone state: {err}"));
             }
         }
@@ -304,7 +296,7 @@ fn apply_startup_sidetone(
         None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
             match headset.set_sidetone(initial) {
                 Ok(()) => {
-                    if let Err(err) = app::save_sidetone_state(level_path, state_path, initial) {
+                    if let Err(err) = app::save_sidetone_state(paths.level, paths.state, initial) {
                         state.last_error = Some(format!("could not save sidetone state: {err}"));
                     }
                 }
@@ -575,16 +567,7 @@ fn run_app(
                         Err(err) => state.last_error = Some(err.to_string()),
                     }
                     app::apply_status(state, status);
-                    apply_startup_sidetone(
-                        &*headset,
-                        state,
-                        &new_config,
-                        paths.level,
-                        paths.state,
-                        reported,
-                        saved,
-                        initial,
-                    );
+                    apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
 
                     *device_states = app::load_device_states(paths.device_state, state.device_id);
                     state.lights_on =
