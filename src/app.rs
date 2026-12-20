@@ -598,6 +598,7 @@ mod tests {
             battery_state: BatteryState::Good,
             time_to_empty_min: None,
             time_to_full_min: None,
+            battery_voltage_mv: None,
             has_sidetone,
             sidetone_level: None,
             capabilities: Vec::new(),
