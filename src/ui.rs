@@ -1022,16 +1022,63 @@ fn eq_value_row(value: f64, min: f64, max: f64, rows: usize) -> usize {
     (ratio * (rows - 1) as f64).round() as usize
 }
 
-/// Render the vertical side-by-side equalizer band chart and its label rows.
-fn eq_chart_lines(
-    gains: &[f64],
-    selected: usize,
+/// Format a parametric band frequency so it fits `width` terminal columns.
+///
+/// Exact `Hz` is preferred; larger values fall back to an exact `kHz`
+/// representation and `None` when even that does not fit.
+fn format_eq_frequency(freq: u16, width: usize) -> Option<String> {
+    let exact = format!("{freq}Hz");
+    if exact.chars().count() <= width {
+        return Some(exact);
+    }
+    if freq < 1000 {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    if freq.is_multiple_of(1000) {
+        candidates.push(format!("{}kHz", freq / 1000));
+    }
+    let khz = f64::from(freq) / 1000.0;
+    for precision in [1usize, 2] {
+        let rounded = format!("{khz:.precision$}");
+        let Ok(parsed) = rounded.parse::<f64>() else {
+            continue;
+        };
+        if (parsed * 1000.0 - f64::from(freq)).abs() >= 0.5 {
+            continue;
+        }
+        let trimmed = rounded
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string();
+        candidates.push(format!("{trimmed}kHz"));
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.chars().count() <= width)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EqScale {
     min: f64,
     max: f64,
     baseline: f64,
+}
+
+/// Render the vertical side-by-side equalizer band chart and its label rows.
+///
+/// `freqs` is optional; the custom equalizer has no reported band frequencies,
+/// while parametric bands label each column with its frequency when it fits.
+fn eq_chart_lines(
+    gains: &[f64],
+    freqs: Option<&[u16]>,
+    selected: usize,
+    scale: EqScale,
     inner_width: usize,
     rows: usize,
 ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let EqScale { min, max, baseline } = scale;
     let total = gains.len();
     let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
     let mut chart_lines = Vec::with_capacity(rows);
@@ -1084,6 +1131,17 @@ fn eq_chart_lines(
         chart_lines.push(Line::from(spans));
     }
 
+    let frequency_labels: Option<Vec<String>> = freqs
+        .filter(|freqs| freqs.len() == total)
+        .and_then(|freqs| {
+            freqs
+                .iter()
+                .map(|freq| format_eq_frequency(*freq, metrics.col_width))
+                .collect()
+        });
+    let band_labels: Vec<String> =
+        frequency_labels.unwrap_or_else(|| (1..=total).map(|index| index.to_string()).collect());
+
     let mut label_lines = Vec::new();
     if metrics.show_labels {
         let mut spans = Vec::new();
@@ -1093,7 +1151,7 @@ fn eq_chart_lines(
         if metrics.left_pad > 0 {
             spans.push(Span::raw(" ".repeat(metrics.left_pad)));
         }
-        for index in 0..total {
+        for (index, label) in band_labels.iter().enumerate() {
             let color = eq_band_color(index);
             let style = if index == selected {
                 Style::default()
@@ -1103,8 +1161,10 @@ fn eq_chart_lines(
             } else {
                 Style::default().fg(color)
             };
-            let label = center_eq_text(&(index + 1).to_string(), metrics.col_width);
-            spans.push(Span::styled(label, style));
+            spans.push(Span::styled(
+                center_eq_text(label, metrics.col_width),
+                style,
+            ));
         }
         label_lines.push(Line::from(spans));
     }
@@ -1206,10 +1266,13 @@ fn custom_equalizer_lines(
         if chart_rows >= 3 {
             let (chart_lines, label_lines) = eq_chart_lines(
                 &custom.bands,
+                None,
                 selected,
-                info.min,
-                info.max,
-                info.baseline,
+                EqScale {
+                    min: info.min,
+                    max: info.max,
+                    baseline: info.baseline,
+                },
                 inner_width,
                 chart_rows,
             );
@@ -1295,14 +1358,14 @@ fn parametric_equalizer_lines(
             0
         };
         let gains: Vec<f64> = param.bands.iter().map(|band| band.gain).collect();
+        let freqs: Vec<u16> = param.bands.iter().map(|band| band.freq).collect();
 
         if chart_rows >= 3 {
             let (chart_lines, label_lines) = eq_chart_lines(
                 &gains,
+                Some(&freqs),
                 selected,
-                min,
-                max,
-                baseline,
+                EqScale { min, max, baseline },
                 inner_width,
                 chart_rows,
             );
@@ -3818,6 +3881,8 @@ mod tests {
         for expected in [
             "2 bands · gain -12..12 dB",
             "Band 1/2 · lowshelf",
+            "100Hz",
+            "1000Hz",
             "Freq: 100 Hz",
             "Gain: +2.0 dB",
             "Q: 1.50",
@@ -3855,7 +3920,18 @@ mod tests {
                 .any(|cell| cell.style().fg == Some(Color::LightGreen))
         );
 
-        // Bands are displayed side by side in a colored chart.
+        // Bands are displayed side by side in a colored chart, with their
+        // reported frequencies sharing one label row.
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("100Hz") && row.contains("1000Hz")),
+            "frequency labels should share one row:\n{rendered}"
+        );
         let mut bar_colors = Vec::new();
         for cell in buffer.content() {
             if matches!(cell.symbol(), "█" | "│")
@@ -3985,5 +4061,20 @@ mod tests {
                 .any(|row| row.contains('1') && row.contains('2') && row.contains("10")),
             "band labels should share one row:\n{rendered}"
         );
+
+        let wide = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(wide.contains("1000Hz"), "{wide}");
+        assert!(wide.contains("1900Hz"), "{wide}");
+    }
+
+    #[test]
+    fn format_eq_frequency_prefers_exact_hz_and_falls_back_to_khz() {
+        assert_eq!(format_eq_frequency(100, 6).as_deref(), Some("100Hz"));
+        assert_eq!(format_eq_frequency(1000, 7).as_deref(), Some("1000Hz"));
+        assert_eq!(format_eq_frequency(1000, 5).as_deref(), Some("1kHz"));
+        assert_eq!(format_eq_frequency(20000, 6).as_deref(), Some("20kHz"));
+        assert_eq!(format_eq_frequency(1250, 6).as_deref(), Some("1250Hz"));
+        assert_eq!(format_eq_frequency(1250, 5), None);
+        assert_eq!(format_eq_frequency(20, 3), None);
     }
 }
