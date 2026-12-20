@@ -627,6 +627,83 @@ fn run_app(
                         }
                     }
                 }
+                DeviceOutcome::SetLightColor(color) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_light_color(
+                            &*headset,
+                            color,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.light_color = Some(color);
+                                active.lights_on = true;
+                                active.message = None;
+                                state.lights_on = true;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetNotificationSound(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_notification_sound(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.notification_sound = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetVoicePrompts(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_voice_prompts(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.voice_prompts = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
             }
 
             continue;

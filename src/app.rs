@@ -3,10 +3,11 @@
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
 use crate::headset::{
-    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, NoiseFilter,
+    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, NoiseFilter, Rgb,
     SIDETONE_MAX,
 };
 use crate::input::Action;
+use serde::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -60,6 +61,15 @@ pub struct DeviceState {
         deserialize_with = "deserialize_mic_mute_led_brightness"
     )]
     pub mic_mute_led_brightness: Option<u8>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_rgb"
+    )]
+    pub light_color: Option<Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_sound: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_prompts: Option<bool>,
 }
 
 /// Deserialize a value tolerantly; invalid values or types become `None`.
@@ -102,6 +112,21 @@ where
 {
     let value: Option<u64> = deserialize_tolerant(deserializer)?;
     Ok(value.map(|value| value.min(u64::from(MIC_MUTE_LED_MAX)) as u8))
+}
+
+/// Tolerantly deserialize an optional RGB color field.
+///
+/// A malformed color string or a value of the wrong type becomes `None`
+/// instead of discarding the whole cache or device entry.
+fn deserialize_optional_rgb<'de, D>(deserializer: D) -> Result<Option<Rgb>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<toml::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(toml::Value::String(text)) => Rgb::parse(&text),
+        _ => None,
+    })
 }
 
 /// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
@@ -867,6 +892,64 @@ pub fn write_equalizer_preset(
     commit_device_states(path, states, device, previous)
 }
 
+/// Write a light color from the device modal and persist it on success.
+///
+/// HeadsetControl turns the lights on when a color is written (and the color
+/// wins over `-l`), so a successful write also records `lights_on = true`.
+pub fn write_light_color(
+    headset: &dyn Headset,
+    color: Rgb,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_light_color(color)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    let entry = states.entry(device);
+    entry.light_color = Some(color);
+    entry.lights_on = Some(true);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the notification sound setting from the device modal and persist it
+/// on success.
+pub fn write_notification_sound(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_notification_sound(on)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).notification_sound = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the voice prompt setting from the device modal and persist it on
+/// success.
+pub fn write_voice_prompts(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_voice_prompts(on)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).voice_prompts = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1525,6 +1608,9 @@ mod tests {
                 noise_filter: Some(NoiseFilter::High),
                 rotate_to_mute: Some(true),
                 mic_mute_led_brightness: Some(2),
+                light_color: Some(Rgb::new(0x1a, 0x2b, 0x3c)),
+                notification_sound: Some(true),
+                voice_prompts: Some(false),
             },
         );
         states.devices.insert(
@@ -1549,6 +1635,9 @@ mod tests {
         assert!(text.contains("noise_filter = 2"));
         assert!(text.contains("rotate_to_mute = true"));
         assert!(text.contains("mic_mute_led_brightness = 2"));
+        assert!(text.contains("light_color = \"1a2b3c\""));
+        assert!(text.contains("notification_sound = true"));
+        assert!(text.contains("voice_prompts = false"));
     }
 
     #[test]
@@ -1570,6 +1659,9 @@ mod tests {
         assert!(!text.contains("noise_filter"));
         assert!(!text.contains("rotate_to_mute"));
         assert!(!text.contains("mic_mute_led_brightness"));
+        assert!(!text.contains("light_color"));
+        assert!(!text.contains("notification_sound"));
+        assert!(!text.contains("voice_prompts"));
     }
 
     #[test]
@@ -1771,6 +1863,179 @@ mod tests {
         let error = write_volume(&headset, 90, &mut states, device, &path).unwrap_err();
         assert!(error.contains("could not save device state"), "{error}");
         assert_eq!(states.get(device).unwrap().volume, Some(40));
+    }
+
+    #[test]
+    fn load_device_states_ignores_invalid_light_colors_without_dropping_the_entry() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for content in [
+            "[devices.\"f00b:a00c\"]\nlight_color = \"bogus\"\nvolume = 80\nanc = 1\n",
+            "[devices.\"f00b:a00c\"]\nlight_color = \"#fff\"\nvolume = 80\nanc = 1\n",
+            "[devices.\"f00b:a00c\"]\nlight_color = 123\nvolume = 80\nanc = 1\n",
+            "[devices.\"f00b:a00c\"]\nlight_color = [\"ffffff\"]\nvolume = 80\nanc = 1\n",
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let states = load_device_states(&path, active);
+            let state = states.get(active).unwrap_or_else(|| panic!("{content:?}"));
+            assert_eq!(state.light_color, None, "{content:?}");
+            assert_eq!(state.volume, Some(80), "{content:?}");
+            assert_eq!(state.anc, Some(AncMode::NoiseCancelling), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn load_device_states_accepts_light_colors_with_or_without_hash() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for (text, expected) in [
+            ("1A2b3C", Rgb::new(0x1a, 0x2b, 0x3c)),
+            ("#ff00aa", Rgb::new(0xff, 0x00, 0xaa)),
+        ] {
+            std::fs::write(
+                &path,
+                format!("[devices.\"f00b:a00c\"]\nlight_color = \"{text}\"\n"),
+            )
+            .unwrap();
+            let states = load_device_states(&path, active);
+            assert_eq!(states.get(active).unwrap().light_color, Some(expected));
+        }
+    }
+
+    #[test]
+    fn write_light_color_persists_color_and_turns_lights_on() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).lights_on = Some(false);
+
+        let color = Rgb::new(0x12, 0x34, 0x56);
+        write_light_color(&headset, color, &mut states, device, &path).unwrap();
+
+        assert_eq!(*headset.light_color_calls.borrow(), vec![color]);
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.light_color, Some(color));
+        assert_eq!(cached.lights_on, Some(true));
+        let loaded = load_device_states(&path, device);
+        let loaded = loaded.get(device).unwrap();
+        assert_eq!(loaded.light_color, Some(color));
+        assert_eq!(loaded.lights_on, Some(true));
+    }
+
+    #[test]
+    fn write_light_color_backend_failure_leaves_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).lights_on = Some(false);
+        states.entry(device).light_color = Some(Rgb::new(1, 2, 3));
+        save_device_states(&path, &states).unwrap();
+        let before = read(&path);
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+
+        let color = Rgb::new(0x12, 0x34, 0x56);
+        let error = write_light_color(&headset, color, &mut states, device, &path).unwrap_err();
+
+        assert!(error.contains("headsetcontrol exited with status 1"));
+        assert_eq!(*headset.light_color_calls.borrow(), vec![color]);
+        assert_eq!(
+            states.get(device).unwrap().light_color,
+            Some(Rgb::new(1, 2, 3))
+        );
+        assert_eq!(states.get(device).unwrap().lights_on, Some(false));
+        assert_eq!(read(&path), before);
+    }
+
+    #[test]
+    fn write_light_color_save_failure_rolls_back_color_and_lights() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).lights_on = Some(false);
+        states.entry(device).light_color = Some(Rgb::new(1, 2, 3));
+
+        let error = write_light_color(
+            &headset,
+            Rgb::new(0x12, 0x34, 0x56),
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("could not save device state"), "{error}");
+        let state = states.get(device).unwrap();
+        assert_eq!(state.light_color, Some(Rgb::new(1, 2, 3)));
+        assert_eq!(state.lights_on, Some(false));
+    }
+
+    #[test]
+    fn write_notification_sound_and_voice_prompts_persist_on_success() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+
+        write_notification_sound(&headset, true, &mut states, device, &path).unwrap();
+        write_voice_prompts(&headset, false, &mut states, device, &path).unwrap();
+
+        assert_eq!(*headset.notification_sound_calls.borrow(), vec![true]);
+        assert_eq!(*headset.voice_prompts_calls.borrow(), vec![false]);
+        let cached = load_device_states(&path, device);
+        let cached = cached.get(device).unwrap();
+        assert_eq!(cached.notification_sound, Some(true));
+        assert_eq!(cached.voice_prompts, Some(false));
+    }
+
+    #[test]
+    fn write_notification_sound_and_voice_prompts_backend_failure_leave_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).notification_sound = Some(false);
+        states.entry(device).voice_prompts = Some(true);
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+
+        assert!(write_notification_sound(&headset, true, &mut states, device, &path).is_err());
+        assert!(write_voice_prompts(&headset, false, &mut states, device, &path).is_err());
+        assert_eq!(*headset.notification_sound_calls.borrow(), vec![true]);
+        assert_eq!(*headset.voice_prompts_calls.borrow(), vec![false]);
+        let state = states.get(device).unwrap();
+        assert_eq!(state.notification_sound, Some(false));
+        assert_eq!(state.voice_prompts, Some(true));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn write_notification_sound_and_voice_prompts_save_failure_roll_back() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).notification_sound = Some(false);
+        states.entry(device).voice_prompts = Some(true);
+
+        assert!(write_notification_sound(&headset, true, &mut states, device, &path).is_err());
+        assert!(write_voice_prompts(&headset, false, &mut states, device, &path).is_err());
+        let state = states.get(device).unwrap();
+        assert_eq!(state.notification_sound, Some(false));
+        assert_eq!(state.voice_prompts, Some(true));
     }
 
     #[test]
