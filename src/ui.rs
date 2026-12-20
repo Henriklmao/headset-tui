@@ -2088,6 +2088,10 @@ mod tests {
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -2104,11 +2108,10 @@ mod tests {
 
         for expected in [
             "Device controls",
-            "Lights: Off",
-            "Light color: #0000ff",
-            "Notification sound: On",
-            "Voice prompts: On",
+            "Mic mute LED: 1/3",
+            "Mic noise filter: Off",
             "Mic attached: yes",
+            "more up",
             "Esc close",
         ] {
             assert!(
@@ -2116,8 +2119,23 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        assert!(!rendered.contains("Lights: Off"), "{rendered}");
 
         editor.handle_key(key(KeyCode::Home));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in [
+            "Lights: Off",
+            "Light color: #0000ff",
+            "Notification sound: On",
+            "Voice prompts: On",
+            "more down",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
         let rendered = render_with_device(&state(), &editor, 40, 16);
@@ -2137,6 +2155,10 @@ mod tests {
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -2302,11 +2324,14 @@ mod tests {
     }
 
     #[test]
-    fn device_modal_scrolls_the_expanded_row_list_in_a_small_terminal() {
+    fn device_modal_scrolls_the_combined_row_list_in_a_small_terminal() {
         let mut editor = DeviceEditor::new(
             "Test Device",
             vec![
                 "lights".to_string(),
+                "light color".to_string(),
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),

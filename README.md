@@ -364,7 +364,7 @@ Selecting a headset with the picker (`p`) updates the `device` value above. Olde
 
 ## Sidetone Persistence & Caching
 
-Many headsets (including several Corsair models) support *writing* sidetone, lights, volume, ANC, EQ presets, or microphone controls, but do not expose readable status back through HeadsetControl. `headset-tui` handles this transparently:
+Many headsets (including several Corsair models) support *writing* controls such as sidetone, lights, light color, notification sound, voice prompts, volume, ANC, EQ presets, or microphone controls, but do not expose readable status back through HeadsetControl. `headset-tui` handles this transparently:
 
 1. **Readable hardware state**: When HeadsetControl reports a `sidetone` or `headset_volume` object in `-o json`, the live device value is used and synced.
 2. **Local state fallback**: Otherwise, `headset-tui` remembers the last successful value it wrote and restores sidetone on TUI startup:
