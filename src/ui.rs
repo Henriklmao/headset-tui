@@ -603,14 +603,13 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
 fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     let area = f.area();
     let rows = editor.rows();
-    let (content_rows, extra_rows) = match editor.view() {
-        DeviceView::List => (rows.len().max(1), 7),
-        DeviceView::AncButtonModes(_) => (ButtonModesEditor::LABELS.len() + 1, 7),
-        DeviceView::EqualizerCurve(custom) => (custom.bands.len().max(1), 9),
-        DeviceView::Parametric(param) => (param.bands.len().max(1), 9),
+    let desired_height = match editor.view() {
+        DeviceView::List => rows.len().max(1) as u16 + 7,
+        DeviceView::AncButtonModes(_) => (ButtonModesEditor::LABELS.len() + 1) as u16 + 7,
+        DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
     };
     let width = area.width.saturating_sub(4).min(78);
-    let height = (content_rows as u16 + extra_rows).min(area.height.saturating_sub(2));
+    let height = desired_height.min(area.height.saturating_sub(2));
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -923,42 +922,236 @@ fn format_eq_number(value: f64) -> String {
     }
 }
 
-fn scroll_window(
-    total: usize,
+const EQ_BAND_PALETTE: [Color; 12] = [
+    Color::Cyan,
+    Color::LightGreen,
+    Color::Yellow,
+    Color::LightMagenta,
+    Color::LightBlue,
+    Color::LightCyan,
+    Color::LightYellow,
+    Color::Magenta,
+    Color::Green,
+    Color::LightRed,
+    Color::Blue,
+    Color::Red,
+];
+
+fn eq_band_color(index: usize) -> Color {
+    EQ_BAND_PALETTE[index % EQ_BAND_PALETTE.len()]
+}
+
+fn parametric_field_color(field: ParametricField) -> Color {
+    match field {
+        ParametricField::Freq => Color::Cyan,
+        ParametricField::Gain => Color::LightGreen,
+        ParametricField::Q => Color::LightMagenta,
+        ParametricField::Kind => Color::Yellow,
+    }
+}
+
+struct EqChartMetrics {
+    with_axis: bool,
+    axis_label_width: usize,
+    col_width: usize,
+    bar_width: usize,
+    left_pad: usize,
+    show_labels: bool,
+    show_gains: bool,
+    show_units: bool,
+}
+
+impl EqChartMetrics {
+    fn new(inner_width: usize, total: usize, min: f64, max: f64, baseline: f64) -> Self {
+        let axis_label_width = [min, max, baseline]
+            .iter()
+            .map(|value| format_eq_number(*value).chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(3);
+        let axis_width = axis_label_width + 2;
+        let with_axis = inner_width >= 60;
+        let usable_width = inner_width.saturating_sub(if with_axis { axis_width } else { 0 });
+        let raw_col_width = usable_width.checked_div(total).unwrap_or(1);
+        let col_width = raw_col_width.clamp(1, 12);
+        let bar_width = match col_width {
+            0..=3 => 1,
+            4..=8 => 3,
+            _ => 5,
+        };
+        let left_pad = usable_width.saturating_sub(col_width * total) / 2;
+        let show_labels = col_width >= 2;
+        let show_gains = col_width >= 5;
+        let show_units = col_width >= 9;
+        Self {
+            with_axis,
+            axis_label_width,
+            col_width,
+            bar_width,
+            left_pad,
+            show_labels,
+            show_gains,
+            show_units,
+        }
+    }
+
+    fn label_rows(&self) -> usize {
+        usize::from(self.show_labels) + usize::from(self.show_gains)
+    }
+
+    fn axis_gutter(&self, label: &str) -> String {
+        format!("{label:>width$} │", width = self.axis_label_width)
+    }
+}
+
+fn center_eq_text(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() >= width {
+        return chars[..width].iter().collect();
+    }
+    let left = (width - chars.len()) / 2;
+    let right = width - chars.len() - left;
+    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
+}
+
+fn eq_value_row(value: f64, min: f64, max: f64, rows: usize) -> usize {
+    if rows <= 1 || max <= min {
+        return 0;
+    }
+    let ratio = ((max - value) / (max - min)).clamp(0.0, 1.0);
+    (ratio * (rows - 1) as f64).round() as usize
+}
+
+/// Render the vertical side-by-side equalizer band chart and its label rows.
+fn eq_chart_lines(
+    gains: &[f64],
     selected: usize,
-    list_height: usize,
-) -> (usize, usize, bool, bool, bool) {
-    let scrolling = total > list_height;
-    let content_height = if scrolling {
-        list_height.saturating_sub(2).max(1)
-    } else {
-        total.max(1)
-    };
-    let mut start = 0usize;
-    if scrolling && selected >= content_height {
-        start = selected + 1 - content_height;
+    min: f64,
+    max: f64,
+    baseline: f64,
+    inner_width: usize,
+    rows: usize,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let total = gains.len();
+    let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
+    let mut chart_lines = Vec::with_capacity(rows);
+    if total == 0 || rows == 0 {
+        return (chart_lines, Vec::new());
     }
-    if scrolling {
-        start = start.min(total.saturating_sub(content_height));
+
+    let baseline_row = eq_value_row(baseline, min, max, rows);
+    let axis_style = Style::default().fg(Color::DarkGray);
+    for row in 0..rows {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if metrics.with_axis {
+            let label = if row == 0 {
+                format_eq_number(max)
+            } else if row == rows - 1 {
+                format_eq_number(min)
+            } else if row == baseline_row {
+                format_eq_number(baseline)
+            } else {
+                String::new()
+            };
+            spans.push(Span::styled(metrics.axis_gutter(&label), axis_style));
+        }
+        if metrics.left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
+        }
+        for (index, gain) in gains.iter().enumerate() {
+            let gain_row = eq_value_row(*gain, min, max, rows);
+            let low = gain_row.min(baseline_row);
+            let high = gain_row.max(baseline_row);
+            let filled = gain_row != baseline_row && row >= low && row <= high;
+            let mut cell = vec![' '; metrics.col_width];
+            let bar_start = (metrics.col_width - metrics.bar_width) / 2;
+            if filled {
+                for cell_item in &mut cell[bar_start..bar_start + metrics.bar_width] {
+                    *cell_item = '█';
+                }
+            } else if row == baseline_row {
+                let center = bar_start + metrics.bar_width / 2;
+                cell[center] = '│';
+            }
+            let color = eq_band_color(index);
+            let style = if index == selected {
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            spans.push(Span::styled(cell.into_iter().collect::<String>(), style));
+        }
+        chart_lines.push(Line::from(spans));
     }
-    if scrolling && selected < start {
-        start = selected;
+
+    let mut label_lines = Vec::new();
+    if metrics.show_labels {
+        let mut spans = Vec::new();
+        if metrics.with_axis {
+            spans.push(Span::styled(metrics.axis_gutter(""), axis_style));
+        }
+        if metrics.left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
+        }
+        for index in 0..total {
+            let color = eq_band_color(index);
+            let style = if index == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            let label = center_eq_text(&(index + 1).to_string(), metrics.col_width);
+            spans.push(Span::styled(label, style));
+        }
+        label_lines.push(Line::from(spans));
     }
-    let end = (start + content_height).min(total);
-    let show_up = scrolling && start > 0;
-    let show_down = scrolling && end < total;
-    let draw_indicators = scrolling && list_height >= 3;
-    (start, end, show_up, show_down, draw_indicators)
+    if metrics.show_gains {
+        let mut spans = Vec::new();
+        if metrics.with_axis {
+            spans.push(Span::styled(metrics.axis_gutter(""), axis_style));
+        }
+        if metrics.left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
+        }
+        for (index, gain) in gains.iter().enumerate() {
+            let color = eq_band_color(index);
+            let style = if index == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            let text = if metrics.show_units {
+                format!("{:+.1} dB", gain)
+            } else {
+                format!("{:+.1}", gain)
+            };
+            spans.push(Span::styled(
+                center_eq_text(&text, metrics.col_width),
+                style,
+            ));
+        }
+        label_lines.push(Line::from(spans));
+    }
+    (chart_lines, label_lines)
 }
 
 fn custom_equalizer_lines(
     inner: Rect,
-    editor: &DeviceEditor,
+    _editor: &DeviceEditor,
     custom: &CustomEqEditor,
     message: Option<&String>,
     message_lines: usize,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
+    let total = custom.bands.len();
+    let selected = custom.selected().min(total.saturating_sub(1));
+    let inner_width = usize::from(inner.width);
     let mut lines = Vec::new();
     let header = format!(
         "{} bands · step {} dB · range {}..{}",
@@ -967,86 +1160,79 @@ fn custom_equalizer_lines(
         format_eq_number(info.min),
         format_eq_number(info.max)
     );
+    let header = if header.chars().count() > inner_width {
+        format!(
+            "{} bands · {}..{} dB · step {}",
+            info.bands,
+            format_eq_number(info.min),
+            format_eq_number(info.max),
+            format_eq_number(info.step)
+        )
+    } else {
+        header
+    };
     lines.push(Line::from(Span::styled(
         header,
         Style::default().fg(Color::DarkGray),
     )));
 
-    let list_height = usize::from(inner.height).saturating_sub(1 + 2 + message_lines);
-    let total = custom.bands.len();
-    let selected = custom.selected().min(total.saturating_sub(1));
-    let (start, end, show_up, show_down, draw_indicators) =
-        scroll_window(total, selected, list_height);
-    let indicator_style = Style::default().fg(Color::DarkGray);
-
-    if draw_indicators {
-        let top = if show_up { "▲ more up" } else { "" };
-        lines.push(Line::from(Span::styled(top, indicator_style)));
-    }
-
-    let inner_width = usize::from(inner.width);
-    let wide = inner_width >= 40;
     if total == 0 {
-        lines.push(Line::from("No equalizer bands"));
+        lines.push(Line::from(Span::styled(
+            "No equalizer bands",
+            Style::default().fg(Color::DarkGray),
+        )));
     } else {
-        for (index, gain) in custom
-            .bands
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(end - start)
-        {
-            let is_selected = index == selected;
-            let line_style = if is_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let text = if wide {
-                let digits = total.to_string().len();
-                let prefix = format!("{:>digits$}  ", index + 1);
-                let suffix = format!("  {:+.1} dB", gain);
-                let bar_width = inner_width
-                    .saturating_sub(prefix.len() + suffix.len())
-                    .max(3);
-                let range = info.max - info.min;
-                let column = |value: f64| -> usize {
-                    if range <= 0.0 {
-                        return 0;
-                    }
-                    let ratio = ((value - info.min) / range).clamp(0.0, 1.0);
-                    (ratio * (bar_width.saturating_sub(1)) as f64).round() as usize
-                };
-                let base_col = column(info.baseline);
-                let gain_col = column(*gain);
-                let mut bar = vec!['─'; bar_width];
-                bar[base_col] = '│';
-                if gain_col > base_col {
-                    for cell in &mut bar[(base_col + 1)..=gain_col] {
-                        *cell = '█';
-                    }
-                } else if gain_col < base_col {
-                    for cell in &mut bar[gain_col..base_col] {
-                        *cell = '█';
-                    }
-                }
-                let bar: String = bar.into_iter().collect();
-                let text = format!("{prefix}{bar}{suffix}");
-                format!("{text:<inner_width$}")
-            } else {
-                let text = format!("{}: {:+.1} dB", index + 1, gain);
-                format!("{text:<inner_width$}")
-            };
-            lines.push(Line::from(Span::styled(text, line_style)));
-        }
+        let color = eq_band_color(selected);
+        let gain = custom.bands.get(selected).copied().unwrap_or(info.baseline);
+        lines.push(Line::from(vec![
+            Span::styled("Band ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{}/{}", selected + 1, total),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{gain:+.1} dB"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
     }
 
-    if draw_indicators {
-        let bottom = if show_down { "▼ more down" } else { "" };
-        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+    let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
+    let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
+    let fixed_lines = 2 + label_rows + 2 + message_lines;
+    let chart_rows = usize::from(inner.height).saturating_sub(fixed_lines);
+    if total > 0 {
+        if chart_rows >= 3 {
+            let (chart_lines, label_lines) = eq_chart_lines(
+                &custom.bands,
+                selected,
+                info.min,
+                info.max,
+                info.baseline,
+                inner_width,
+                chart_rows,
+            );
+            lines.extend(chart_lines);
+            lines.extend(label_lines);
+        } else if chart_rows >= 1 {
+            let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
+            let mut spans = Vec::new();
+            for index in 0..total {
+                let color = eq_band_color(index);
+                let style = if index == selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(color)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(color)
+                };
+                let label = center_eq_text(&(index + 1).to_string(), col_width);
+                spans.push(Span::styled(label, style));
+            }
+            lines.push(Line::from(spans));
+        }
     }
 
     if let Some(message) = message {
@@ -1063,7 +1249,6 @@ fn custom_equalizer_lines(
         "F2 apply • Esc discard",
         Style::default().fg(Color::DarkGray),
     )));
-    let _ = editor;
     lines
 }
 
@@ -1077,93 +1262,82 @@ fn parametric_equalizer_lines(
     let (min, max) = param
         .info
         .map_or((-12.0, 12.0), |info| (info.min, info.max));
+    let baseline = param.info.map_or(0.0, |info| info.baseline);
+    let inner_width = usize::from(inner.width);
+    let total = param.bands.len();
+    let selected = param.selected_band().min(total.saturating_sub(1));
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         format!(
             "{} bands · gain {}..{} dB",
-            param.bands.len(),
+            total,
             format_eq_number(min),
             format_eq_number(max)
         ),
         Style::default().fg(Color::DarkGray),
     )));
 
-    let list_height = usize::from(inner.height).saturating_sub(1 + 2 + message_lines);
-    let total = param.bands.len();
-    let selected = param.selected_band().min(total.saturating_sub(1));
-    let (start, end, show_up, show_down, draw_indicators) =
-        scroll_window(total, selected, list_height);
-    let indicator_style = Style::default().fg(Color::DarkGray);
-
-    if draw_indicators {
-        let top = if show_up { "▲ more up" } else { "" };
-        lines.push(Line::from(Span::styled(top, indicator_style)));
-    }
-
-    let inner_width = usize::from(inner.width);
     if total == 0 {
-        lines.push(Line::from("No parametric bands"));
+        lines.push(Line::from(Span::styled(
+            "No parametric bands",
+            Style::default().fg(Color::DarkGray),
+        )));
     } else {
-        for (index, band) in param.bands.iter().enumerate().skip(start).take(end - start) {
-            let band_selected = index == selected;
-            let base_style = if band_selected {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let field_style = |field: ParametricField| {
-                if band_selected && field == param.selected_field() {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    base_style
-                }
-            };
-            let editing = |field: ParametricField| -> bool {
-                param.is_editing()
-                    && band_selected
-                    && param.selected_field() == field
-                    && param.edit_buffer().is_some()
-            };
-            let editing_text = |field: ParametricField| -> Option<String> {
-                editing(field).then(|| format!("[{}_]", param.edit_buffer().unwrap_or("")))
-            };
+        let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
+        // Header, field grid and footer are always visible; the chart,
+        // labels and selected-band heading use the remaining rows.
+        let fixed_lines = 1 + 2 + 2 + message_lines;
+        let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
+        let chart_overhead = 1 + metrics.label_rows();
+        let chart_rows = if remaining > chart_overhead {
+            (remaining - chart_overhead).min(8)
+        } else {
+            0
+        };
+        let gains: Vec<f64> = param.bands.iter().map(|band| band.gain).collect();
 
-            let marker = if band_selected { ">" } else { " " };
-            let mut spans = vec![Span::styled(
-                format!("{marker} {:<2}", index + 1),
-                base_style,
-            )];
-            let freq =
-                editing_text(ParametricField::Freq).unwrap_or_else(|| format!("{} Hz", band.freq));
-            let gain = editing_text(ParametricField::Gain)
-                .unwrap_or_else(|| format!("{:+.1} dB", band.gain));
-            let q = editing_text(ParametricField::Q).unwrap_or_else(|| format!("Q {:.2}", band.q));
-            let kind = band.kind.as_arg().to_string();
-            for (field, text) in [
-                (ParametricField::Freq, freq),
-                (ParametricField::Gain, gain),
-                (ParametricField::Q, q),
-                (ParametricField::Kind, kind),
-            ] {
-                spans.push(Span::styled(format!(" {text} "), field_style(field)));
-            }
-            let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-            if used < inner_width {
-                spans.push(Span::styled(" ".repeat(inner_width - used), base_style));
-            }
-            lines.push(Line::from(spans));
+        if chart_rows >= 3 {
+            let (chart_lines, label_lines) = eq_chart_lines(
+                &gains,
+                selected,
+                min,
+                max,
+                baseline,
+                inner_width,
+                chart_rows,
+            );
+            lines.extend(chart_lines);
+            lines.extend(label_lines);
         }
-    }
 
-    if draw_indicators {
-        let bottom = if show_down { "▼ more down" } else { "" };
-        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+        if let Some(band) = param.bands.get(selected) {
+            if remaining >= 1 {
+                let color = eq_band_color(selected);
+                lines.push(Line::from(vec![
+                    Span::styled("Band ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}/{}", selected + 1, total),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(band.kind.as_arg().to_string(), Style::default().fg(color)),
+                ]));
+            }
+
+            let half = inner_width / 2;
+            let widths = [half, inner_width.saturating_sub(half)];
+            let rows = [
+                [ParametricField::Freq, ParametricField::Gain],
+                [ParametricField::Q, ParametricField::Kind],
+            ];
+            for fields in rows {
+                let mut spans = Vec::new();
+                for (column, field) in fields.iter().enumerate() {
+                    spans.push(parametric_field_cell(param, band, *field, widths[column]));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
     }
 
     if let Some(message) = message {
@@ -1192,6 +1366,43 @@ fn parametric_equalizer_lines(
         )));
     }
     lines
+}
+
+fn parametric_field_cell(
+    param: &ParametricEditor,
+    band: &crate::equalizer::ParametricBand,
+    field: ParametricField,
+    width: usize,
+) -> Span<'static> {
+    let selected = field == param.selected_field();
+    let label = match field {
+        ParametricField::Freq => "Freq",
+        ParametricField::Gain => "Gain",
+        ParametricField::Q => "Q",
+        ParametricField::Kind => "Type",
+    };
+    let value = if selected && param.is_editing() && field != ParametricField::Kind {
+        format!("[{}_]", param.edit_buffer().unwrap_or(""))
+    } else {
+        match field {
+            ParametricField::Freq => format!("{} Hz", band.freq),
+            ParametricField::Gain => format!("{:+.1} dB", band.gain),
+            ParametricField::Q => format!("{:.2}", band.q),
+            ParametricField::Kind => band.kind.as_arg().to_string(),
+        }
+    };
+    let text = format!("{label}: {value}");
+    let truncated: String = text.chars().take(width).collect();
+    let padded = format!("{truncated:<width$}");
+    let style = if selected {
+        Style::default()
+            .fg(Color::Black)
+            .bg(parametric_field_color(field))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(parametric_field_color(field))
+    };
+    Span::styled(padded, style)
 }
 
 /// Draw the headset picker modal centered over the main screen.
@@ -3459,9 +3670,11 @@ mod tests {
         editor.handle_key(key(KeyCode::Left));
         editor.handle_key(key(KeyCode::Down));
 
-        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
         for expected in [
             "3 bands · step 0.5 dB · range -12..12",
+            "Band 3/3",
             "+0.5 dB",
             "+2.0 dB",
             "-2.5 dB",
@@ -3475,28 +3688,77 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+
+        // All bands are drawn side by side with their gain labels on one row.
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("+0.5 dB")
+                && row.contains("+2.0 dB")
+                && row.contains("-2.5 dB")),
+            "gain labels should share one row:\n{rendered}"
+        );
+
+        // Each band uses its own color for bar and labels.
+        let mut bar_colors = Vec::new();
+        for cell in buffer.content() {
+            if cell.symbol() == "█" && !bar_colors.contains(&cell.fg) {
+                bar_colors.push(cell.fg);
+            }
+        }
+        assert!(
+            bar_colors.len() >= 3,
+            "expected a distinct color per band, got {bar_colors:?}"
+        );
     }
 
     #[test]
-    fn custom_equalizer_editor_compact_layout_scrolls_in_small_terminal() {
+    fn custom_equalizer_editor_keeps_bands_side_by_side_in_small_terminal() {
         let info = crate::equalizer::EqualizerInfo::new(10, 0.0, 0.5, -12.0, 12.0).unwrap();
         let curve: Vec<f64> = (0..10).map(|index| index as f64).collect();
         let mut editor = custom_editor_with_curve(curve, Some(info));
         // Wrap left to the last band.
         editor.handle_key(key(KeyCode::Left));
 
-        let rendered = render_with_device(&state(), &editor, 40, 16);
-        for expected in ["10 bands", "10: +9.0 dB", "more up", "F2 apply"] {
+        let buffer = render_with_device_buffer(&state(), &editor, 40, 16);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "10 bands · -12..12 dB · step 0.5",
+            "Band 10/10  +9.0 dB",
+            "█",
+            "F2 apply",
+            "Esc discard",
+        ] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
             );
         }
-        assert!(!rendered.contains('█'));
+        assert!(!rendered.contains("more up"));
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('1') && row.contains('2') && row.contains("10")),
+            "band labels should share one row:\n{rendered}"
+        );
 
         let narrow = render_with_device(&state(), &editor, 30, 16);
-        assert!(narrow.contains("10: +9.0 dB"), "{narrow}");
+        assert!(narrow.contains("10 bands"), "{narrow}");
+        assert!(narrow.contains("Band 10/10"), "{narrow}");
         assert!(narrow.contains("F2 apply"), "{narrow}");
+
+        let tiny = render_with_device(&state(), &editor, 40, 9);
+        assert!(tiny.contains("Band 10/10"), "{tiny}");
+        assert!(tiny.contains("F2 apply"), "{tiny}");
     }
 
     #[test]
@@ -3554,35 +3816,76 @@ mod tests {
         let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
         let rendered = buffer_to_string(&buffer);
         for expected in [
-            "> 1", "100 Hz", "+2.0 dB", "Q 1.50", "lowshelf", "peaking", "F2 apply", "a add", "Esc",
+            "2 bands · gain -12..12 dB",
+            "Band 1/2 · lowshelf",
+            "Freq: 100 Hz",
+            "Gain: +2.0 dB",
+            "Q: 1.50",
+            "Type: lowshelf",
+            "F2 apply",
+            "a add",
+            "Esc",
         ] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        assert!(!rendered.contains("peaking"), "{rendered}");
 
-        // Selected band uses the dark row background while the selected field
-        // is highlighted in cyan inside that row.
+        // The selected field uses its field color as background while the
+        // other field on the same row keeps its own foreground color.
         let width = buffer.area().width as usize;
-        let band_row = buffer
+        let field_row = buffer
             .content()
             .chunks(width)
             .find(|row| {
                 let text: String = row.iter().map(|cell| cell.symbol()).collect();
-                text.contains("100 Hz")
+                text.contains("Freq: 100 Hz")
             })
-            .expect("band row");
+            .expect("field row");
         assert!(
-            band_row
+            field_row
                 .iter()
                 .any(|cell| cell.style().bg == Some(Color::Cyan))
         );
         assert!(
-            band_row
+            field_row
                 .iter()
-                .any(|cell| cell.style().bg == Some(Color::DarkGray))
+                .any(|cell| cell.style().fg == Some(Color::LightGreen))
         );
+
+        // Bands are displayed side by side in a colored chart.
+        let mut bar_colors = Vec::new();
+        for cell in buffer.content() {
+            if matches!(cell.symbol(), "█" | "│")
+                && cell.fg != Color::DarkGray
+                && !bar_colors.contains(&cell.fg)
+            {
+                bar_colors.push(cell.fg);
+            }
+        }
+        assert!(
+            bar_colors.len() >= 2,
+            "expected a distinct color per band, got {bar_colors:?}"
+        );
+
+        // Selecting another band swaps the detail fields below the chart.
+        editor.handle_key(key(KeyCode::Down));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Band 2/2 · peaking",
+            "Freq: 1000 Hz",
+            "Gain: +0.0 dB",
+            "Q: 1.00",
+            "Type: peaking",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Up));
 
         // Move to gain, start numeric input and type a negative decimal.
         editor.handle_key(key(KeyCode::Right));
@@ -3592,7 +3895,7 @@ mod tests {
         }
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         for expected in [
-            "[-1.5_]",
+            "Gain: [-1.5_]",
             "Numeric edit",
             "Enter confirm",
             "Esc cancel input",
@@ -3604,11 +3907,11 @@ mod tests {
         }
         editor.handle_key(key(KeyCode::Enter));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
-        assert!(rendered.contains("-1.5 dB"), "{rendered}");
+        assert!(rendered.contains("Gain: -1.5 dB"), "{rendered}");
     }
 
     #[test]
-    fn parametric_editor_shows_validation_errors_and_scrolls_narrow() {
+    fn parametric_editor_shows_validation_errors_and_side_by_side_bands_narrow() {
         let mut bad = DeviceEditor::new(
             "Test Device",
             vec!["parametric equalizer".to_string()],
@@ -3650,12 +3953,37 @@ mod tests {
         // Wrap up to the last band.
         editor.handle_key(key(KeyCode::Up));
 
-        let rendered = render_with_device(&state(), &editor, 40, 16);
-        for expected in ["> 10", "1900 Hz", "+9.0 dB", "more up", "F2 apply"] {
+        let buffer = render_with_device_buffer(&state(), &editor, 40, 16);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "Band 10/10 · peaking",
+            "Freq: 1900 Hz",
+            "Gain: +9.0 dB",
+            "Q: 1.00",
+            "Type: peaking",
+            "F2 apply",
+        ] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        assert!(!rendered.contains("more up"));
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('█') && row.chars().filter(|c| *c == '█').count() >= 2),
+            "expected side-by-side colored bars:\n{rendered}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('1') && row.contains('2') && row.contains("10")),
+            "band labels should share one row:\n{rendered}"
+        );
     }
 }
