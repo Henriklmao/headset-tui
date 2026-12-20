@@ -4,6 +4,7 @@ mod config;
 mod config_editor;
 mod device_editor;
 mod device_picker;
+mod equalizer;
 mod headset;
 mod input;
 mod keybinding;
@@ -28,6 +29,7 @@ use config::KeyConfig;
 use config_editor::{ConfigEditor, EditorOutcome};
 use device_editor::{DeviceEditor, DeviceOutcome};
 use device_picker::{DevicePicker, PickerOutcome};
+use equalizer::EqualizerMode;
 use headset::{DeviceId, Headset, HeadsetControl};
 use input::Action;
 
@@ -222,7 +224,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         app::apply_legacy_lights(&mut device_states, state.device_id, &lights_state_path);
     state.device_state = device_states
         .get(state.device_id)
-        .copied()
+        .cloned()
         .unwrap_or_default();
 
     let paths = CachePaths {
@@ -439,7 +441,7 @@ fn run_app(
                                 state.lights_on = on;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -465,7 +467,32 @@ fn run_app(
                                 state.reported_volume = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetVolumeLimiter(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_volume_limiter(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.volume_limiter = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -490,7 +517,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -512,10 +539,63 @@ fn run_app(
                         ) {
                             Ok(()) => {
                                 active.equalizer_preset = index;
+                                active.equalizer_mode = Some(EqualizerMode::Preset);
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetEqualizerCurve(bands) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_equalizer_curve(
+                            &*headset,
+                            &bands,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.equalizer_curve = Some(bands);
+                                active.equalizer_mode = Some(EqualizerMode::Custom);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetParametricEqualizer(bands) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_parametric_equalizer(
+                            &*headset,
+                            &bands,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.parametric_equalizer = Some(bands);
+                                active.equalizer_mode = Some(EqualizerMode::Parametric);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -540,7 +620,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -565,7 +645,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -590,7 +670,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -616,7 +696,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -643,7 +723,7 @@ fn run_app(
                                 state.lights_on = true;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -668,7 +748,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -693,7 +773,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -718,7 +798,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -743,7 +823,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -768,7 +848,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -793,7 +873,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -818,7 +898,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -877,7 +957,7 @@ fn run_app(
                         app::apply_legacy_lights(device_states, state.device_id, paths.lights);
                     state.device_state = device_states
                         .get(state.device_id)
-                        .copied()
+                        .cloned()
                         .unwrap_or_default();
                     writer.sync_baseline(state.sidetone);
                     pending_since = None;

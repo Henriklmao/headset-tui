@@ -2,13 +2,18 @@
 //!
 //! The modal shows only the controls and readings the connected device
 //! supports. Lights, light color, notification sound, voice prompts, volume,
-//! ANC, equalizer presets, microphone controls, power-off time, Bluetooth and
-//! ANC startup/button controls are writable; microphone status is read-only.
+//! volume limiter, ANC, equalizer presets, custom and parametric equalizer
+//! editors, microphone controls, power-off time, Bluetooth and ANC
+//! startup/button controls are writable; microphone status is read-only.
 //! Chatmix is read-only and not shown here.
 
 use crate::app::{
     BT_CALL_VOLUME_MAX, DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME,
     INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState,
+};
+use crate::equalizer::{
+    EqualizerInfo, EqualizerMode, ParametricBand, ParametricKind, validate_equalizer_curve,
+    validate_parametric_bands,
 };
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -22,6 +27,15 @@ pub const DEFAULT_LIGHT_COLOR: Rgb = Rgb::new(255, 255, 255);
 /// Message shown when the hex color input cannot be parsed.
 pub const LIGHT_COLOR_ERROR: &str = "Light color must be 6 hex digits (RRGGBB)";
 
+/// Upper bound for parametric equalizer bands (guards against typos).
+pub const MAX_PARAMETRIC_BANDS: usize = 16;
+/// Frequency bounds enforced by the parametric editor.
+pub const PARAMETRIC_FREQ_MIN: u16 = 20;
+pub const PARAMETRIC_FREQ_MAX: u16 = 20_000;
+/// Q bounds enforced by the parametric editor.
+pub const PARAMETRIC_Q_MIN: f64 = 0.1;
+pub const PARAMETRIC_Q_MAX: f64 = 20.0;
+
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRow {
@@ -30,8 +44,11 @@ pub enum DeviceRow {
     NotificationSound,
     VoicePrompts,
     Volume,
+    VolumeLimiter,
     Anc,
     EqualizerPreset,
+    EqualizerCurve,
+    ParametricEqualizer,
     MicVolume,
     NoiseFilter,
     RotateToMute,
@@ -68,7 +85,7 @@ impl DeviceRow {
 }
 
 /// What the event loop should do after the device modal handled a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DeviceOutcome {
     Continue,
     Close,
@@ -76,6 +93,8 @@ pub enum DeviceOutcome {
     SetLights(bool),
     /// The user asked to write this volume level to the device.
     SetVolume(u8),
+    /// The user asked to write this volume limiter state to the device.
+    SetVolumeLimiter(bool),
     /// The user asked to write this ANC mode to the device.
     SetAnc(AncMode),
     /// The user asked to write this equalizer preset index to the device.
@@ -105,6 +124,10 @@ pub enum DeviceOutcome {
     SetAncStartupMode(AncStartupMode),
     /// The user asked to write these ANC button modes to the device.
     SetAncButtonModes(AncButtonModes),
+    /// The user asked to write this custom equalizer curve to the device.
+    SetEqualizerCurve(Vec<f64>),
+    /// The user asked to write this parametric equalizer to the device.
+    SetParametricEqualizer(Vec<ParametricBand>),
 }
 
 /// Draft state for the ANC button modes subview.
@@ -158,11 +181,49 @@ impl ButtonModesEditor {
     }
 }
 
-/// Active view inside the device controls modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which screen of the device modal is currently active.
+#[derive(Debug, Clone, PartialEq)]
 pub enum DeviceView {
     List,
     AncButtonModes(ButtonModesEditor),
+    EqualizerCurve(CustomEqEditor),
+    Parametric(ParametricEditor),
+}
+
+/// Draft state of the custom equalizer band editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomEqEditor {
+    pub info: EqualizerInfo,
+    pub bands: Vec<f64>,
+    selected: usize,
+}
+
+impl CustomEqEditor {
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+}
+
+/// Fields of a parametric band that can be selected in the editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParametricField {
+    Freq,
+    Gain,
+    Q,
+    Kind,
+}
+
+impl ParametricField {
+    pub const ALL: [Self; 4] = [Self::Freq, Self::Gain, Self::Q, Self::Kind];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Freq => "Frequency",
+            Self::Gain => "Gain",
+            Self::Q => "Q",
+            Self::Kind => "Type",
+        }
+    }
 }
 
 /// Inline decimal editor shared by the numeric device rows.
@@ -189,8 +250,199 @@ impl NumericEdit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct NumericInput {
+    band: usize,
+    field: ParametricField,
+    buffer: String,
+    fresh: bool,
+}
+
+/// Draft state of the structured parametric equalizer editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParametricEditor {
+    pub info: Option<EqualizerInfo>,
+    pub bands: Vec<ParametricBand>,
+    selected_band: usize,
+    selected_field: usize,
+    input: Option<NumericInput>,
+}
+
+impl ParametricEditor {
+    pub fn selected_band(&self) -> usize {
+        self.selected_band
+    }
+
+    pub fn selected_field(&self) -> ParametricField {
+        ParametricField::ALL[self.selected_field]
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub fn edit_buffer(&self) -> Option<&str> {
+        self.input.as_ref().map(|input| input.buffer.as_str())
+    }
+
+    fn gain_bounds(&self) -> (f64, f64) {
+        self.info.map_or((-12.0, 12.0), |info| (info.min, info.max))
+    }
+
+    fn gain_step(&self) -> f64 {
+        self.info.map_or(0.5, |info| info.step)
+    }
+
+    fn next_band(&mut self) {
+        let total = self.bands.len();
+        if total == 0 {
+            self.selected_band = 0;
+            return;
+        }
+        self.selected_band = (self.selected_band.min(total - 1) + 1) % total;
+    }
+
+    fn previous_band(&mut self) {
+        let total = self.bands.len();
+        if total == 0 {
+            self.selected_band = 0;
+            return;
+        }
+        let current = self.selected_band.min(total - 1);
+        self.selected_band = (current + total - 1) % total;
+    }
+
+    fn adjust_selected(&mut self, direction: i8) {
+        let field = self.selected_field();
+        let bounds = self.gain_bounds();
+        let step = self.gain_step();
+        let Some(band) = self.bands.get_mut(self.selected_band) else {
+            return;
+        };
+        match field {
+            ParametricField::Freq => {
+                let delta = i32::from(direction) * 100;
+                let value = (i32::from(band.freq) + delta).clamp(
+                    i32::from(PARAMETRIC_FREQ_MIN),
+                    i32::from(PARAMETRIC_FREQ_MAX),
+                );
+                band.freq = value as u16;
+            }
+            ParametricField::Gain => {
+                let value = band.gain + f64::from(direction) * step;
+                band.gain = normalize_f64(value.clamp(bounds.0, bounds.1));
+            }
+            ParametricField::Q => {
+                let value = band.q + f64::from(direction) * 0.1;
+                band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX));
+            }
+            ParametricField::Kind => {}
+        }
+    }
+
+    fn start_input(&mut self) {
+        let Some(band) = self.bands.get(self.selected_band) else {
+            return;
+        };
+        let field = self.selected_field();
+        let buffer = match field {
+            ParametricField::Freq => band.freq.to_string(),
+            ParametricField::Gain => format_number(band.gain),
+            ParametricField::Q => format_number(band.q),
+            ParametricField::Kind => return,
+        };
+        self.input = Some(NumericInput {
+            band: self.selected_band,
+            field,
+            buffer,
+            fresh: true,
+        });
+    }
+
+    fn edit_char(&mut self, character: char) {
+        let Some(input) = self.input.as_mut() else {
+            return;
+        };
+        if input.fresh {
+            input.buffer.clear();
+            input.fresh = false;
+        }
+        input.buffer.push(character);
+    }
+
+    fn backspace(&mut self) {
+        if let Some(input) = self.input.as_mut() {
+            input.buffer.pop();
+            input.fresh = false;
+        }
+    }
+
+    fn confirm_input(&mut self) -> Result<(), String> {
+        let Some(input) = self.input.as_ref() else {
+            return Ok(());
+        };
+        let parsed = input
+            .buffer
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite());
+        let Some(value) = parsed else {
+            return Err(format!("Invalid {} value", input.field.label()));
+        };
+        let field = input.field;
+        let band_index = input.band;
+        let bounds = self.gain_bounds();
+        self.input = None;
+        let Some(band) = self.bands.get_mut(band_index) else {
+            return Ok(());
+        };
+        match field {
+            ParametricField::Freq => {
+                let clamped = value
+                    .clamp(
+                        f64::from(PARAMETRIC_FREQ_MIN),
+                        f64::from(PARAMETRIC_FREQ_MAX),
+                    )
+                    .round();
+                band.freq = clamped as u16;
+            }
+            ParametricField::Gain => {
+                band.gain = normalize_f64(value.clamp(bounds.0, bounds.1));
+            }
+            ParametricField::Q => {
+                band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX));
+            }
+            ParametricField::Kind => {}
+        }
+        Ok(())
+    }
+
+    fn add_band(&mut self) -> Option<String> {
+        if self.bands.len() >= MAX_PARAMETRIC_BANDS {
+            return Some(format!(
+                "Parametric EQ supports at most {MAX_PARAMETRIC_BANDS} bands"
+            ));
+        }
+        self.bands.push(default_parametric_band(self.info.as_ref()));
+        self.selected_band = self.bands.len() - 1;
+        None
+    }
+
+    fn delete_selected(&mut self) -> Option<String> {
+        if self.bands.len() <= 1 {
+            return Some("Parametric EQ needs at least one band".to_string());
+        }
+        self.bands.remove(self.selected_band);
+        if self.selected_band >= self.bands.len() {
+            self.selected_band = self.bands.len() - 1;
+        }
+        None
+    }
+}
+
 /// State of the device controls modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeviceEditor {
     pub device_name: String,
     pub capabilities: Vec<String>,
@@ -205,6 +457,7 @@ pub struct DeviceEditor {
     pub volume: u8,
     /// Volume read reported by the device, when available.
     pub volume_reported: Option<u8>,
+    pub volume_limiter: bool,
     pub anc_mode: AncMode,
     pub equalizer_presets: Vec<String>,
     pub equalizer_presets_count: Option<u8>,
@@ -224,6 +477,11 @@ pub struct DeviceEditor {
     pub bt_call_volume: u8,
     pub anc_startup_mode: AncStartupMode,
     pub anc_button_modes: AncButtonModes,
+    pub equalizer_info: Option<EqualizerInfo>,
+    pub equalizer_preset_curves: Vec<Vec<f64>>,
+    pub equalizer_curve: Option<Vec<f64>>,
+    pub parametric_equalizer: Option<Vec<ParametricBand>>,
+    pub equalizer_mode: Option<EqualizerMode>,
     numeric_edit: Option<NumericEdit>,
     view: DeviceView,
     editing_light_color: bool,
@@ -255,6 +513,7 @@ impl DeviceEditor {
             voice_prompts: false,
             volume: DEFAULT_VOLUME,
             volume_reported: None,
+            volume_limiter: false,
             anc_mode: AncMode::default(),
             equalizer_presets: Vec::new(),
             equalizer_presets_count: None,
@@ -268,6 +527,11 @@ impl DeviceEditor {
             bt_call_volume: DEFAULT_BT_CALL_VOLUME,
             anc_startup_mode: AncStartupMode::default(),
             anc_button_modes: AncButtonModes::default(),
+            equalizer_info: None,
+            equalizer_preset_curves: Vec::new(),
+            equalizer_curve: None,
+            parametric_equalizer: None,
+            equalizer_mode: None,
             numeric_edit: None,
             view: DeviceView::List,
             editing_light_color: false,
@@ -289,6 +553,7 @@ impl DeviceEditor {
         );
         editor.volume = state.current_volume();
         editor.volume_reported = state.reported_volume;
+        editor.volume_limiter = state.device_state.volume_limiter.unwrap_or(false);
         editor.anc_mode = state.current_anc();
         editor.equalizer_presets = state.equalizer_presets.clone();
         editor.equalizer_presets_count = state.equalizer_presets_count;
@@ -313,7 +578,23 @@ impl DeviceEditor {
         editor.light_color = state.device_state.light_color;
         editor.notification_sound = state.device_state.notification_sound.unwrap_or(false);
         editor.voice_prompts = state.device_state.voice_prompts.unwrap_or(false);
+        editor.equalizer_info = state.equalizer_info;
+        editor.equalizer_preset_curves = state.equalizer_preset_curves.clone();
+        editor.equalizer_curve = state.device_state.equalizer_curve.clone();
+        editor.parametric_equalizer = state.device_state.parametric_equalizer.clone();
+        editor.equalizer_mode = state.device_state.equalizer_mode;
         editor
+    }
+
+    /// Currently active subview.
+    pub fn view(&self) -> &DeviceView {
+        &self.view
+    }
+
+    /// Mutable view access for tests.
+    #[cfg(test)]
+    pub fn view_mut(&mut self) -> &mut DeviceView {
+        &mut self.view
     }
 
     fn has_capability(&self, capability: &str) -> bool {
@@ -349,12 +630,24 @@ impl DeviceEditor {
             rows.push(DeviceRow::Volume);
         }
 
+        if self.has_capability("volume limiter") {
+            rows.push(DeviceRow::VolumeLimiter);
+        }
+
         if self.has_capability("anc") {
             rows.push(DeviceRow::Anc);
         }
 
         if self.has_capability("equalizer preset") {
             rows.push(DeviceRow::EqualizerPreset);
+        }
+
+        if self.has_capability("equalizer") {
+            rows.push(DeviceRow::EqualizerCurve);
+        }
+
+        if self.has_capability("parametric equalizer") {
+            rows.push(DeviceRow::ParametricEqualizer);
         }
 
         if self.has_capability("microphone volume") {
@@ -414,17 +707,12 @@ impl DeviceEditor {
         self.rows().get(self.selected).copied()
     }
 
-    /// Active modal view.
-    pub fn view(&self) -> &DeviceView {
-        &self.view
-    }
-
     /// Draft editor for the ANC button modes subview, when active.
     #[cfg(test)]
     pub fn button_modes_editor(&self) -> Option<&ButtonModesEditor> {
         match &self.view {
             DeviceView::AncButtonModes(editor) => Some(editor),
-            DeviceView::List => None,
+            _ => None,
         }
     }
 
@@ -565,6 +853,96 @@ impl DeviceEditor {
         )
     }
 
+    /// Value part of the `Equalizer:` row, describing the active EQ mode.
+    pub fn equalizer_curve_label(&self) -> String {
+        match self.equalizer_mode.unwrap_or(EqualizerMode::Preset) {
+            EqualizerMode::Custom => {
+                let bands = self
+                    .equalizer_curve
+                    .as_ref()
+                    .map(Vec::len)
+                    .or_else(|| self.equalizer_info.map(|info| usize::from(info.bands)))
+                    .unwrap_or(0);
+                format!("custom ({bands} bands)")
+            }
+            EqualizerMode::Preset => {
+                let index = self.equalizer_preset_index();
+                self.equalizer_presets
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| "flat".to_string())
+            }
+            EqualizerMode::Parametric => "parametric".to_string(),
+        }
+    }
+
+    /// Value part of the `Parametric EQ:` row.
+    pub fn parametric_equalizer_label(&self) -> String {
+        match &self.parametric_equalizer {
+            Some(bands) => format!("{} bands", bands.len()),
+            None => "not configured".to_string(),
+        }
+    }
+
+    fn initial_curve_source(&self) -> Vec<f64> {
+        if let Some(curve) = self
+            .equalizer_curve
+            .as_ref()
+            .filter(|curve| !curve.is_empty())
+        {
+            return curve.clone();
+        }
+        if let Some(curve) = self
+            .equalizer_preset_curves
+            .get(self.equalizer_preset_index())
+            .filter(|curve| !curve.is_empty())
+        {
+            return curve.clone();
+        }
+        Vec::new()
+    }
+
+    fn open_custom_equalizer(&mut self) {
+        let source = self.initial_curve_source();
+        let info = self.equalizer_info.unwrap_or_else(|| {
+            let bands = if source.is_empty() {
+                10
+            } else {
+                source.len().min(usize::from(u8::MAX)) as u8
+            };
+            EqualizerInfo::fallback(bands)
+        });
+        let count = usize::from(info.bands);
+        let baseline = info.clamp_gain(info.baseline);
+        let mut bands = Vec::with_capacity(count);
+        for index in 0..count {
+            let value = source.get(index).copied().unwrap_or(baseline);
+            bands.push(info.clamp_gain(value));
+        }
+        self.view = DeviceView::EqualizerCurve(CustomEqEditor {
+            info,
+            bands,
+            selected: 0,
+        });
+        self.message = None;
+    }
+
+    fn open_parametric_equalizer(&mut self) {
+        let bands = self
+            .parametric_equalizer
+            .clone()
+            .filter(|bands| !bands.is_empty())
+            .unwrap_or_else(|| vec![default_parametric_band(self.equalizer_info.as_ref())]);
+        self.view = DeviceView::Parametric(ParametricEditor {
+            info: self.equalizer_info,
+            bands,
+            selected_band: 0,
+            selected_field: 0,
+            input: None,
+        });
+        self.message = None;
+    }
+
     fn next(&mut self, total: usize) {
         if total == 0 {
             self.selected = 0;
@@ -589,16 +967,22 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
+        if matches!(self.view, DeviceView::AncButtonModes(_)) {
+            return self.handle_button_modes_key(key);
+        }
+        if matches!(self.view, DeviceView::EqualizerCurve(_)) {
+            return self.handle_custom_equalizer_key(key);
+        }
+        if matches!(self.view, DeviceView::Parametric(_)) {
+            return self.handle_parametric_key(key);
+        }
+
         if self.is_editing_numeric() {
             return self.handle_numeric_edit(key);
         }
 
         if self.editing_light_color {
             return self.handle_light_color_edit(key);
-        }
-
-        if matches!(self.view, DeviceView::AncButtonModes(_)) {
-            return self.handle_button_modes_key(key);
         }
 
         self.handle_list_key(key)
@@ -682,7 +1066,7 @@ impl DeviceEditor {
             KeyCode::F(2) => {
                 let modes = match &self.view {
                     DeviceView::AncButtonModes(editor) => editor.modes,
-                    DeviceView::List => return DeviceOutcome::Continue,
+                    _ => return DeviceOutcome::Continue,
                 };
 
                 if modes.count() == 0 {
@@ -723,6 +1107,7 @@ impl DeviceEditor {
                 self.begin_numeric_edit(DeviceRow::Volume);
                 DeviceOutcome::Continue
             }
+            Some(DeviceRow::VolumeLimiter) => DeviceOutcome::SetVolumeLimiter(!self.volume_limiter),
             Some(DeviceRow::Anc) => self.next_anc(),
             Some(DeviceRow::EqualizerPreset) => self.next_equalizer_preset(),
             Some(DeviceRow::MicVolume) => {
@@ -749,6 +1134,14 @@ impl DeviceEditor {
                 self.open_anc_button_modes();
                 DeviceOutcome::Continue
             }
+            Some(DeviceRow::EqualizerCurve) => {
+                self.open_custom_equalizer();
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::ParametricEqualizer) => {
+                self.open_parametric_equalizer();
+                DeviceOutcome::Continue
+            }
             Some(DeviceRow::Mic | DeviceRow::MicAttached) | None => DeviceOutcome::Continue,
         }
     }
@@ -759,8 +1152,11 @@ impl DeviceEditor {
                 DeviceRow::Lights
                 | DeviceRow::NotificationSound
                 | DeviceRow::VoicePrompts
+                | DeviceRow::VolumeLimiter
                 | DeviceRow::Anc
                 | DeviceRow::EqualizerPreset
+                | DeviceRow::EqualizerCurve
+                | DeviceRow::ParametricEqualizer
                 | DeviceRow::NoiseFilter
                 | DeviceRow::RotateToMute
                 | DeviceRow::MicMuteLedBrightness
@@ -858,6 +1254,183 @@ impl DeviceEditor {
         // Let the first typed hex digit replace the prefilled color.
         self.light_color_fresh = true;
         self.message = None;
+    }
+
+    fn handle_custom_equalizer_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+        let view = std::mem::replace(&mut self.view, DeviceView::List);
+        let DeviceView::EqualizerCurve(mut editor) = view else {
+            return DeviceOutcome::Continue;
+        };
+
+        match key.code {
+            KeyCode::Esc => {
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
+                Ok(bands) => {
+                    self.message = None;
+                    DeviceOutcome::SetEqualizerCurve(bands)
+                }
+                Err(error) => {
+                    self.message = Some(error);
+                    self.view = DeviceView::EqualizerCurve(editor);
+                    DeviceOutcome::Continue
+                }
+            },
+            KeyCode::Left => {
+                let total = editor.bands.len();
+                if total > 0 {
+                    editor.selected = (editor.selected + total - 1) % total;
+                }
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::Right => {
+                let total = editor.bands.len();
+                if total > 0 {
+                    editor.selected = (editor.selected + 1) % total;
+                }
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let direction = if key.code == KeyCode::Up { 1.0 } else { -1.0 };
+                if let Some(value) = editor.bands.get_mut(editor.selected) {
+                    *value = editor.info.snap_gain(*value + direction * editor.info.step);
+                }
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::Char('r') => {
+                let baseline = editor.info.clamp_gain(editor.info.baseline);
+                if let Some(value) = editor.bands.get_mut(editor.selected) {
+                    *value = baseline;
+                }
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::Char('R') => {
+                let baseline = editor.info.clamp_gain(editor.info.baseline);
+                editor.bands.fill(baseline);
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            _ => {
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+        }
+    }
+
+    fn handle_parametric_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+        let view = std::mem::replace(&mut self.view, DeviceView::List);
+        let DeviceView::Parametric(mut editor) = view else {
+            return DeviceOutcome::Continue;
+        };
+
+        let mut outcome = DeviceOutcome::Continue;
+        let mut keep_view = true;
+
+        if editor.input.is_some() {
+            match key.code {
+                KeyCode::Char(character)
+                    if character.is_ascii_digit() || character == '.' || character == '-' =>
+                {
+                    editor.edit_char(character);
+                    self.message = None;
+                }
+                KeyCode::Backspace => {
+                    editor.backspace();
+                    self.message = None;
+                }
+                KeyCode::Enter => match editor.confirm_input() {
+                    Ok(()) => self.message = None,
+                    Err(error) => self.message = Some(error),
+                },
+                KeyCode::Esc => {
+                    editor.input = None;
+                    self.message = None;
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Esc => {
+                    self.message = None;
+                    keep_view = false;
+                }
+                KeyCode::F(2) => {
+                    match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
+                        Ok(()) => {
+                            self.message = None;
+                            outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone());
+                            keep_view = false;
+                        }
+                        Err(error) => self.message = Some(error),
+                    }
+                }
+                KeyCode::Up => {
+                    editor.previous_band();
+                    self.message = None;
+                }
+                KeyCode::Down => {
+                    editor.next_band();
+                    self.message = None;
+                }
+                KeyCode::Left => {
+                    editor.selected_field = (editor.selected_field + 3) % 4;
+                    self.message = None;
+                }
+                KeyCode::Right => {
+                    editor.selected_field = (editor.selected_field + 1) % 4;
+                    self.message = None;
+                }
+                KeyCode::Char('+') | KeyCode::PageUp => {
+                    editor.adjust_selected(1);
+                    self.message = None;
+                }
+                KeyCode::Char('-') | KeyCode::PageDown => {
+                    editor.adjust_selected(-1);
+                    self.message = None;
+                }
+                KeyCode::Enter => {
+                    if editor.selected_field() == ParametricField::Kind {
+                        if let Some(band) = editor.bands.get_mut(editor.selected_band) {
+                            band.kind = band.kind.next();
+                        }
+                    } else {
+                        editor.start_input();
+                    }
+                    self.message = None;
+                }
+                KeyCode::Char(' ') => {
+                    if editor.selected_field() == ParametricField::Kind
+                        && let Some(band) = editor.bands.get_mut(editor.selected_band)
+                    {
+                        band.kind = band.kind.next();
+                    }
+                    self.message = None;
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.message = editor.add_band();
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    self.message = editor.delete_selected();
+                }
+                _ => {}
+            }
+        }
+
+        if keep_view {
+            self.view = DeviceView::Parametric(editor);
+        }
+        outcome
     }
 
     fn handle_light_color_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
@@ -996,6 +1569,28 @@ impl DeviceEditor {
             _ => DeviceOutcome::Continue,
         }
     }
+}
+
+fn default_parametric_band(info: Option<&EqualizerInfo>) -> ParametricBand {
+    ParametricBand {
+        freq: 1000,
+        gain: info.map_or(0.0, |info| info.clamp_gain(0.0)),
+        q: 1.0,
+        kind: ParametricKind::Peaking,
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn normalize_f64(value: f64) -> f64 {
+    let rounded = (value * 1e9).round() / 1e9;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 #[cfg(test)]
@@ -1216,8 +1811,20 @@ mod tests {
                 editor.volume = level;
                 editor.volume_reported = None;
             }
+            DeviceOutcome::SetVolumeLimiter(on) => editor.volume_limiter = on,
             DeviceOutcome::SetAnc(mode) => editor.anc_mode = mode,
-            DeviceOutcome::SetEqualizerPreset(index) => editor.equalizer_preset = index,
+            DeviceOutcome::SetEqualizerPreset(index) => {
+                editor.equalizer_preset = index;
+                editor.equalizer_mode = Some(EqualizerMode::Preset);
+            }
+            DeviceOutcome::SetEqualizerCurve(bands) => {
+                editor.equalizer_curve = Some(bands);
+                editor.equalizer_mode = Some(EqualizerMode::Custom);
+            }
+            DeviceOutcome::SetParametricEqualizer(bands) => {
+                editor.parametric_equalizer = Some(bands);
+                editor.equalizer_mode = Some(EqualizerMode::Parametric);
+            }
             DeviceOutcome::SetMicVolume(level) => editor.mic_volume = level,
             DeviceOutcome::SetNoiseFilter(filter) => editor.noise_filter = filter,
             DeviceOutcome::SetRotateToMute(on) => editor.rotate_to_mute = on,
@@ -1262,8 +1869,11 @@ mod tests {
                 "notification sound".to_string(),
                 "voice prompts".to_string(),
                 "headset volume".to_string(),
+                "volume limiter".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -1321,8 +1931,11 @@ mod tests {
                 DeviceRow::NotificationSound,
                 DeviceRow::VoicePrompts,
                 DeviceRow::Volume,
+                DeviceRow::VolumeLimiter,
                 DeviceRow::Anc,
                 DeviceRow::EqualizerPreset,
+                DeviceRow::EqualizerCurve,
+                DeviceRow::ParametricEqualizer,
                 DeviceRow::MicVolume,
                 DeviceRow::NoiseFilter,
                 DeviceRow::RotateToMute,
@@ -1484,7 +2097,9 @@ mod tests {
         let before = editor.volume;
 
         for (key, expected_row) in [
+            (KeyCode::Down, Some(DeviceRow::VolumeLimiter)),
             (KeyCode::Down, Some(DeviceRow::Anc)),
+            (KeyCode::Up, Some(DeviceRow::VolumeLimiter)),
             (KeyCode::Up, Some(DeviceRow::Volume)),
             (KeyCode::Up, Some(DeviceRow::VoicePrompts)),
             (KeyCode::Down, Some(DeviceRow::Volume)),
@@ -1694,8 +2309,11 @@ mod tests {
             vec![
                 "lights".to_string(),
                 "headset volume".to_string(),
+                "volume limiter".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -1713,8 +2331,11 @@ mod tests {
             vec![
                 DeviceRow::Lights,
                 DeviceRow::Volume,
+                DeviceRow::VolumeLimiter,
                 DeviceRow::Anc,
                 DeviceRow::EqualizerPreset,
+                DeviceRow::EqualizerCurve,
+                DeviceRow::ParametricEqualizer,
                 DeviceRow::MicVolume,
                 DeviceRow::NoiseFilter,
                 DeviceRow::RotateToMute,
@@ -2576,5 +3197,697 @@ mod tests {
         assert_eq!(defaults.anc_startup_mode, AncStartupMode::Off);
         assert_eq!(defaults.anc_button_modes, AncButtonModes::default());
         assert_eq!(defaults.anc_button_modes_label(), "Not configured");
+    }
+
+    // --- equalizer rows and labels -----------------------------------------
+
+    fn equalizer_info(bands: u8, step: f64) -> EqualizerInfo {
+        EqualizerInfo::new(bands, 0.0, step, -12.0, 12.0).unwrap()
+    }
+
+    fn band(freq: u16, gain: f64, q: f64, kind: ParametricKind) -> ParametricBand {
+        ParametricBand {
+            freq,
+            gain,
+            q,
+            kind,
+        }
+    }
+
+    fn eq_editor(capabilities: &[&str]) -> DeviceEditor {
+        let mut editor = DeviceEditor::new(
+            "EQ Device",
+            capabilities.iter().map(|cap| cap.to_string()).collect(),
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string(), "bass boost".to_string()];
+        editor.equalizer_presets_count = Some(2);
+        editor.equalizer_info = Some(equalizer_info(3, 0.5));
+        editor.equalizer_preset_curves = vec![vec![0.0, 0.0, 0.0], vec![6.0, 4.0, 2.0]];
+        editor
+    }
+
+    fn full_eq_capabilities() -> [&'static str; 9] {
+        [
+            "lights",
+            "headset volume",
+            "volume limiter",
+            "anc",
+            "equalizer preset",
+            "equalizer",
+            "parametric equalizer",
+            "microphone mute status",
+            "microphone attachment status",
+        ]
+    }
+
+    #[test]
+    fn new_rows_depend_on_capabilities_and_follow_fixed_order() {
+        for (capability, expected) in [
+            ("volume limiter", DeviceRow::VolumeLimiter),
+            ("equalizer", DeviceRow::EqualizerCurve),
+            ("parametric equalizer", DeviceRow::ParametricEqualizer),
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+            assert_eq!(editor.rows(), vec![expected], "{capability}");
+        }
+
+        let editor = eq_editor(&full_eq_capabilities());
+        assert_eq!(
+            editor.rows(),
+            vec![
+                DeviceRow::Lights,
+                DeviceRow::Volume,
+                DeviceRow::VolumeLimiter,
+                DeviceRow::Anc,
+                DeviceRow::EqualizerPreset,
+                DeviceRow::EqualizerCurve,
+                DeviceRow::ParametricEqualizer,
+                DeviceRow::Mic,
+                DeviceRow::MicAttached,
+            ]
+        );
+    }
+
+    #[test]
+    fn volume_limiter_toggles_and_defaults_to_off() {
+        let mut editor = eq_editor(&["volume limiter"]);
+
+        assert!(!editor.volume_limiter);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::VolumeLimiter));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetVolumeLimiter(true)
+        );
+        editor.volume_limiter = true;
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::SetVolumeLimiter(false)
+        );
+    }
+
+    #[test]
+    fn equalizer_row_labels_follow_the_active_mode() {
+        let mut editor = eq_editor(&["equalizer preset", "equalizer", "parametric equalizer"]);
+        assert_eq!(editor.equalizer_curve_label(), "flat");
+        assert_eq!(editor.parametric_equalizer_label(), "not configured");
+
+        editor.equalizer_curve = Some(vec![0.0; 3]);
+        editor.equalizer_mode = Some(EqualizerMode::Custom);
+        assert_eq!(editor.equalizer_curve_label(), "custom (3 bands)");
+
+        editor.equalizer_mode = Some(EqualizerMode::Parametric);
+        assert_eq!(editor.equalizer_curve_label(), "parametric");
+
+        editor.equalizer_preset = 1;
+        editor.equalizer_mode = None;
+        assert_eq!(editor.equalizer_curve_label(), "bass boost");
+        editor.equalizer_presets.clear();
+        editor.equalizer_presets_count = None;
+        editor.equalizer_preset = 0;
+        assert_eq!(editor.equalizer_curve_label(), "flat");
+
+        editor.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        assert_eq!(editor.parametric_equalizer_label(), "1 bands");
+    }
+
+    #[test]
+    fn custom_editor_starts_from_preset_curve_and_normalizes_band_count() {
+        let mut editor = eq_editor(&["equalizer"]);
+        editor.equalizer_preset = 1;
+        editor.selected = 0;
+        editor.handle_key(press(KeyCode::Enter));
+
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![6.0, 4.0, 2.0]);
+        assert_eq!(custom.info.bands, 3);
+
+        // A longer cached curve is truncated to the device band count.
+        editor.equalizer_curve = Some(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        editor.equalizer_mode = Some(EqualizerMode::Custom);
+        editor.view = DeviceView::List;
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 2.0, 3.0]);
+
+        // A shorter cached curve is padded with the baseline.
+        editor.equalizer_curve = Some(vec![1.0]);
+        editor.view = DeviceView::List;
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn custom_editor_handles_missing_info_with_fallback() {
+        let mut editor =
+            DeviceEditor::new("Device", vec!["equalizer".to_string()], None, None, false);
+        editor.equalizer_curve = Some(vec![0.0, 1.0, 2.0, 3.0]);
+        editor.handle_key(press(KeyCode::Enter));
+
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.info, EqualizerInfo::fallback(4));
+        assert_eq!(custom.bands, vec![0.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn custom_editor_navigation_wraps_and_adjusts_with_step_clamping() {
+        let mut editor = eq_editor(&["equalizer"]);
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(_) = editor.view() else {
+            panic!("expected custom editor");
+        };
+
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.selected(), 0);
+
+        editor.handle_key(press(KeyCode::Left));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.selected(), 2);
+        editor.handle_key(press(KeyCode::Right));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.selected(), 0);
+
+        editor.handle_key(press(KeyCode::Up));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands[0], 0.5);
+        editor.handle_key(press(KeyCode::Down));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands[0], 0.0);
+
+        for _ in 0..40 {
+            editor.handle_key(press(KeyCode::Up));
+        }
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands[0], 12.0);
+        for _ in 0..60 {
+            editor.handle_key(press(KeyCode::Down));
+        }
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands[0], -12.0);
+    }
+
+    #[test]
+    fn custom_editor_resets_selected_and_all_bands() {
+        let mut editor = eq_editor(&["equalizer"]);
+        editor.handle_key(press(KeyCode::Enter));
+        for _ in 0..4 {
+            editor.handle_key(press(KeyCode::Up));
+        }
+        editor.handle_key(press(KeyCode::Right));
+        for _ in 0..6 {
+            editor.handle_key(press(KeyCode::Up));
+        }
+
+        editor.handle_key(press(KeyCode::Char('r')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands, vec![2.0, 0.0, 0.0]);
+
+        editor.handle_key(press(KeyCode::Char('R')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn custom_editor_applies_and_cancels() {
+        let mut editor = eq_editor(&["equalizer"]);
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Up));
+        editor.handle_key(press(KeyCode::Up));
+
+        let outcome = editor.handle_key(press(KeyCode::F(2)));
+        assert_eq!(
+            outcome,
+            DeviceOutcome::SetEqualizerCurve(vec![1.0, 0.0, 0.0])
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::EqualizerCurve));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Custom));
+        assert_eq!(editor.equalizer_curve, Some(vec![1.0, 0.0, 0.0]));
+
+        // Reopening starts from the updated cached curve.
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
+
+        // Esc discards session edits and returns to the list.
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.equalizer_curve, Some(vec![1.0, 0.0, 0.0]));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::EqualizerCurve));
+        assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn custom_editor_rejects_invalid_curve_without_writing() {
+        let mut editor = eq_editor(&["equalizer"]);
+        editor.handle_key(press(KeyCode::Enter));
+        if let DeviceView::EqualizerCurve(custom) = &mut editor.view {
+            custom.bands[1] = f64::NAN;
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        assert!(editor.message.as_deref().unwrap().contains("finite"));
+    }
+
+    // --- parametric editor -------------------------------------------------
+
+    fn open_parametric(editor: &mut DeviceEditor) {
+        let row_index = editor
+            .rows()
+            .iter()
+            .position(|row| *row == DeviceRow::ParametricEqualizer)
+            .expect("parametric row");
+        editor.selected = row_index;
+        editor.handle_key(press(KeyCode::Enter));
+    }
+
+    #[test]
+    fn parametric_editor_starts_with_default_or_cached_draft() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(
+            param.bands,
+            vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]
+        );
+        assert_eq!(param.selected_band(), 0);
+        assert_eq!(param.selected_field(), ParametricField::Freq);
+
+        let cached = vec![band(100, 2.0, 0.5, ParametricKind::LowShelf)];
+        editor.parametric_equalizer = Some(cached.clone());
+        editor.view = DeviceView::List;
+        open_parametric(&mut editor);
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands, cached);
+        assert_eq!(editor.parametric_equalizer_label(), "1 bands");
+    }
+
+    #[test]
+    fn parametric_editor_navigates_bands_and_fields_with_wrap() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![
+            band(1000, 0.0, 1.0, ParametricKind::Peaking),
+            band(2000, 1.0, 2.0, ParametricKind::HighPass),
+        ]);
+        open_parametric(&mut editor);
+
+        editor.handle_key(press(KeyCode::Down));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.selected_band(), 1);
+        editor.handle_key(press(KeyCode::Down));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.selected_band(), 0);
+        editor.handle_key(press(KeyCode::Up));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.selected_band(), 1);
+
+        for expected in [
+            ParametricField::Gain,
+            ParametricField::Q,
+            ParametricField::Kind,
+            ParametricField::Freq,
+        ] {
+            editor.handle_key(press(KeyCode::Right));
+            let DeviceView::Parametric(param) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(param.selected_field(), expected);
+        }
+        editor.handle_key(press(KeyCode::Left));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.selected_field(), ParametricField::Kind);
+    }
+
+    #[test]
+    fn parametric_editor_adjusts_numeric_fields_with_steps_and_bounds() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+
+        // Frequency +/- 100 Hz, clamped at 20..=20000.
+        editor.handle_key(press(KeyCode::Char('-')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].freq, 900);
+        for _ in 0..30 {
+            editor.handle_key(press(KeyCode::PageDown));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].freq, PARAMETRIC_FREQ_MIN);
+        for _ in 0..300 {
+            editor.handle_key(press(KeyCode::PageUp));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].freq, PARAMETRIC_FREQ_MAX);
+
+        // Gain uses the device step (0.5) and is clamped to min..=max.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 1;
+            param.bands[0].gain = 11.5;
+        }
+        editor.handle_key(press(KeyCode::Char('+')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].gain, 12.0);
+        editor.handle_key(press(KeyCode::Char('-')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].gain, 11.5);
+        for _ in 0..100 {
+            editor.handle_key(press(KeyCode::PageDown));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].gain, -12.0);
+
+        // Q steps by 0.1 and stays within 0.1..=20.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 2;
+            param.bands[0].q = 1.0;
+        }
+        editor.handle_key(press(KeyCode::Char('+')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!((param.bands[0].q - 1.1).abs() < 1e-9);
+        for _ in 0..300 {
+            editor.handle_key(press(KeyCode::PageUp));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].q, PARAMETRIC_Q_MAX);
+        for _ in 0..300 {
+            editor.handle_key(press(KeyCode::PageDown));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].q, PARAMETRIC_Q_MIN);
+    }
+
+    #[test]
+    fn parametric_editor_cycles_kind_with_enter_and_space() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 3;
+        }
+        let mut kind = ParametricKind::Peaking;
+        for cycle in 0..6 {
+            editor.handle_key(press(if cycle % 2 == 0 {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(' ')
+            }));
+            kind = kind.next();
+            let DeviceView::Parametric(param) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(param.bands[0].kind, kind);
+        }
+        assert_eq!(kind, ParametricKind::Peaking);
+    }
+
+    #[test]
+    fn parametric_editor_precise_numeric_input_supports_decimals_and_negatives() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 0;
+        }
+
+        // Frequency typed with decimals is rounded and clamped.
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.is_editing());
+        assert_eq!(param.edit_buffer(), Some("1000"));
+        for character in ['4', '3', '2'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].freq, 432);
+        assert!(!param.is_editing());
+
+        // Gain accepts a negative decimal and clamps to device bounds.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 1;
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        for character in ['-', '3', '.', '2', '5'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].gain, -3.25);
+
+        // Q typed above bounds is clamped.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 2;
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        for character in ['5', '0'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands[0].q, PARAMETRIC_Q_MAX);
+
+        // Invalid input shows a message and stays in input mode.
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('-')));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.is_editing());
+        assert!(editor.message.is_some());
+
+        // Esc cancels only the input and stays in the subview.
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(!param.is_editing());
+        assert_eq!(param.bands[0].q, PARAMETRIC_Q_MAX);
+    }
+
+    #[test]
+    fn parametric_editor_adds_and_deletes_bands_but_keeps_the_last() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+
+        editor.handle_key(press(KeyCode::Char('a')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), 2);
+        assert_eq!(param.selected_band(), 1);
+        assert_eq!(
+            param.bands[1],
+            band(1000, 0.0, 1.0, ParametricKind::Peaking)
+        );
+
+        editor.handle_key(press(KeyCode::Char('A')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), 3);
+
+        editor.handle_key(press(KeyCode::Char('d')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), 2);
+        assert_eq!(param.selected_band(), 1);
+
+        editor.handle_key(press(KeyCode::Delete));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), 1);
+        assert_eq!(param.selected_band(), 0);
+
+        editor.handle_key(press(KeyCode::Delete));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), 1);
+        assert!(editor.message.as_deref().unwrap().contains("at least one"));
+
+        for _ in 0..15 {
+            editor.handle_key(press(KeyCode::Char('a')));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), MAX_PARAMETRIC_BANDS);
+        editor.handle_key(press(KeyCode::Char('a')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.bands.len(), MAX_PARAMETRIC_BANDS);
+        assert!(editor.message.as_deref().unwrap().contains("16"));
+    }
+
+    #[test]
+    fn parametric_editor_validates_on_apply_and_cancels_with_escape() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::Right));
+
+        editor.handle_key(press(KeyCode::Char('+')));
+        let outcome = editor.handle_key(press(KeyCode::F(2)));
+        assert_eq!(
+            outcome,
+            DeviceOutcome::SetParametricEqualizer(vec![band(
+                1000,
+                0.5,
+                1.0,
+                ParametricKind::Peaking
+            )])
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::ParametricEqualizer));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Parametric));
+        assert_eq!(editor.parametric_equalizer_label(), "1 bands");
+
+        // Reopening keeps the applied draft.
+        open_parametric(&mut editor);
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+
+        // Validation error stays in the subview with a message.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.selected_field = 0;
+            param.bands[0].freq = 0;
+        }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        assert!(editor.message.as_deref().unwrap().contains("frequency"));
+
+        // Esc discards session edits and returns to the list.
+        if let DeviceView::Parametric(param) = &mut editor.view {
+            param.bands[0].freq = 500;
+        }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.message, None);
+        open_parametric(&mut editor);
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+    }
+
+    #[test]
+    fn from_state_copies_equalizer_fields() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.equalizer_info = Some(equalizer_info(5, 0.5));
+        state.equalizer_preset_curves = vec![vec![0.0; 5]];
+        state.device_state.volume_limiter = Some(true);
+        state.device_state.equalizer_curve = Some(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        state.device_state.parametric_equalizer =
+            Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        state.device_state.equalizer_mode = Some(EqualizerMode::Custom);
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert!(editor.volume_limiter);
+        assert_eq!(editor.equalizer_info, Some(equalizer_info(5, 0.5)));
+        assert_eq!(editor.equalizer_preset_curves, vec![vec![0.0; 5]]);
+        assert_eq!(editor.equalizer_curve, Some(vec![1.0, 2.0, 3.0, 4.0, 5.0]));
+        assert_eq!(
+            editor.parametric_equalizer,
+            Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)])
+        );
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Custom));
     }
 }

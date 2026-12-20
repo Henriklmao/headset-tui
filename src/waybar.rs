@@ -127,6 +127,8 @@ mod tests {
             volume: None,
             equalizer_presets: Vec::new(),
             equalizer_presets_count: None,
+            equalizer_info: None,
+            equalizer_preset_curves: Vec::new(),
         }
     }
 

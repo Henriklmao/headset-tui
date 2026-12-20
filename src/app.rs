@@ -2,6 +2,7 @@
 
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
+use crate::equalizer::{EqualizerInfo, EqualizerMode, ParametricBand};
 use crate::headset::{
     AncButtonModes, AncMode, AncStartupMode, BatteryState, DeviceId, Headset, HeadsetError,
     HeadsetStatus, NoiseFilter, Rgb, SIDETONE_MAX,
@@ -36,7 +37,7 @@ pub const MIC_MUTE_LED_MAX: u8 = 3;
 pub const DEFAULT_MIC_MUTE_LED_BRIGHTNESS: u8 = 1;
 
 /// Locally remembered device values that cannot always be read back.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceState {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +107,14 @@ pub struct DeviceState {
         deserialize_with = "deserialize_anc_button_modes"
     )]
     pub anc_button_modes: Option<AncButtonModes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_limiter: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equalizer_curve: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parametric_equalizer: Option<Vec<ParametricBand>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equalizer_mode: Option<EqualizerMode>,
 }
 
 /// Deserialize a value tolerantly; invalid values or types become `None`.
@@ -350,7 +359,7 @@ pub fn device_key(device: Option<DeviceId>) -> String {
 }
 
 /// Per-device cache persisted as `[devices."vid:pid"]` tables.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceStates {
     pub devices: BTreeMap<String, DeviceState>,
@@ -449,7 +458,7 @@ pub fn write_due(first_pending: Instant, last_change: Instant, now: Instant) -> 
 }
 
 /// State rendered by the TUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub sidetone: u8,
     /// Battery percentage, or `None` when it cannot be read.
@@ -485,7 +494,11 @@ pub struct UiState {
     pub equalizer_presets: Vec<String>,
     /// Number of built-in equalizer presets, when reported separately.
     pub equalizer_presets_count: Option<u8>,
-    /// Locally remembered volume, ANC and equalizer preset values.
+    /// Equalizer metadata reported by the device.
+    pub equalizer_info: Option<EqualizerInfo>,
+    /// Preset curves in the same order as `equalizer_presets`.
+    pub equalizer_preset_curves: Vec<Vec<f64>>,
+    /// Locally remembered volume, ANC and equalizer values.
     pub device_state: DeviceState,
     /// Locally remembered lights state (there is no status read for lights).
     pub lights_on: bool,
@@ -516,6 +529,8 @@ impl UiState {
             reported_volume: None,
             equalizer_presets: Vec::new(),
             equalizer_presets_count: None,
+            equalizer_info: None,
+            equalizer_preset_curves: Vec::new(),
             device_state: DeviceState::default(),
             lights_on: false,
             last_error: None,
@@ -596,6 +611,8 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.reported_volume = status.volume;
             state.equalizer_presets = status.equalizer_presets;
             state.equalizer_presets_count = status.equalizer_presets_count;
+            state.equalizer_info = status.equalizer_info;
+            state.equalizer_preset_curves = status.equalizer_preset_curves;
 
             // Only devices that can report the level update the gauge; on all
             // others the level last set through this app stays visible.
@@ -620,6 +637,8 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.reported_volume = None;
             state.equalizer_presets.clear();
             state.equalizer_presets_count = None;
+            state.equalizer_info = None;
+            state.equalizer_preset_curves.clear();
         }
     }
 }
@@ -892,7 +911,7 @@ pub fn write_lights(
 ) -> Result<(), String> {
     headset.set_lights(on).map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).lights_on = Some(on);
     commit_device_states(path, states, device, previous)
 }
@@ -912,6 +931,15 @@ fn sanitize_device_state(state: &mut DeviceState) {
     }
     if let Some(bt_call_volume) = state.bt_call_volume {
         state.bt_call_volume = Some(bt_call_volume.min(BT_CALL_VOLUME_MAX));
+    }
+    if state.equalizer_mode.is_none() {
+        state.equalizer_mode = Some(if state.equalizer_curve.is_some() {
+            EqualizerMode::Custom
+        } else if state.parametric_equalizer.is_some() {
+            EqualizerMode::Parametric
+        } else {
+            EqualizerMode::Preset
+        });
     }
 }
 
@@ -946,12 +974,13 @@ pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> Devic
     let Ok(mut state) = toml::from_str::<DeviceState>(&text) else {
         return DeviceStates::default();
     };
+    if state == DeviceState::default() {
+        return DeviceStates::default();
+    }
     sanitize_device_state(&mut state);
 
     let mut states = DeviceStates::default();
-    if state != DeviceState::default() {
-        states.devices.insert(device_key(active_device), state);
-    }
+    states.devices.insert(device_key(active_device), state);
     states
 }
 
@@ -999,7 +1028,7 @@ pub fn write_volume(
     let level = level.min(SIDETONE_MAX);
     headset.set_volume(level).map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).volume = Some(level);
     commit_device_states(path, states, device, previous)
 }
@@ -1018,7 +1047,7 @@ pub fn write_mic_volume(
         .set_mic_volume(level)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).mic_volume = Some(level);
     commit_device_states(path, states, device, previous)
 }
@@ -1036,7 +1065,7 @@ pub fn write_noise_filter(
         .set_noise_filter(filter)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).noise_filter = Some(filter);
     commit_device_states(path, states, device, previous)
 }
@@ -1054,7 +1083,7 @@ pub fn write_rotate_to_mute(
         .set_rotate_to_mute(on)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).rotate_to_mute = Some(on);
     commit_device_states(path, states, device, previous)
 }
@@ -1073,7 +1102,7 @@ pub fn write_mic_mute_led_brightness(
         .set_mic_mute_led_brightness(brightness)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).mic_mute_led_brightness = Some(brightness);
     commit_device_states(path, states, device, previous)
 }
@@ -1088,7 +1117,7 @@ pub fn write_anc(
 ) -> Result<(), String> {
     headset.set_anc(mode).map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).anc = Some(mode);
     commit_device_states(path, states, device, previous)
 }
@@ -1106,8 +1135,69 @@ pub fn write_equalizer_preset(
         .set_equalizer_preset(preset)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
-    states.entry(device).equalizer_preset = Some(preset);
+    let previous = states.get(device).cloned();
+    let entry = states.entry(device);
+    entry.equalizer_preset = Some(preset);
+    entry.equalizer_mode = Some(EqualizerMode::Preset);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the volume limiter state from the device modal and persist it on
+/// success.
+pub fn write_volume_limiter(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_volume_limiter(on)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).cloned();
+    states.entry(device).volume_limiter = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write a custom equalizer curve from the device modal and persist it on
+/// success. The stored draft is replaced and the active mode becomes custom.
+pub fn write_equalizer_curve(
+    headset: &dyn Headset,
+    bands: &[f64],
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_equalizer(bands)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).cloned();
+    let entry = states.entry(device);
+    entry.equalizer_curve = Some(bands.to_vec());
+    entry.equalizer_mode = Some(EqualizerMode::Custom);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write a parametric equalizer configuration from the device modal and
+/// persist it on success. The stored draft is replaced and the active mode
+/// becomes parametric.
+pub fn write_parametric_equalizer(
+    headset: &dyn Headset,
+    bands: &[ParametricBand],
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_parametric_equalizer(bands)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).cloned();
+    let entry = states.entry(device);
+    entry.parametric_equalizer = Some(bands.to_vec());
+    entry.equalizer_mode = Some(EqualizerMode::Parametric);
     commit_device_states(path, states, device, previous)
 }
 
@@ -1126,7 +1216,7 @@ pub fn write_light_color(
         .set_light_color(color)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     let entry = states.entry(device);
     entry.light_color = Some(color);
     entry.lights_on = Some(true);
@@ -1146,7 +1236,7 @@ pub fn write_notification_sound(
         .set_notification_sound(on)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).notification_sound = Some(on);
     commit_device_states(path, states, device, previous)
 }
@@ -1164,7 +1254,7 @@ pub fn write_voice_prompts(
         .set_voice_prompts(on)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).voice_prompts = Some(on);
     commit_device_states(path, states, device, previous)
 }
@@ -1183,7 +1273,7 @@ pub fn write_inactive_time(
         .set_inactive_time(minutes)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).inactive_time = Some(minutes);
     commit_device_states(path, states, device, previous)
 }
@@ -1201,7 +1291,7 @@ pub fn write_bt_when_powered_on(
         .set_bt_when_powered_on(on)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).bt_when_powered_on = Some(on);
     commit_device_states(path, states, device, previous)
 }
@@ -1220,7 +1310,7 @@ pub fn write_bt_call_volume(
         .set_bt_call_volume(level)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).bt_call_volume = Some(level);
     commit_device_states(path, states, device, previous)
 }
@@ -1237,7 +1327,7 @@ pub fn write_anc_startup_mode(
         .set_anc_startup_mode(mode)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).anc_startup_mode = Some(mode);
     commit_device_states(path, states, device, previous)
 }
@@ -1255,7 +1345,7 @@ pub fn write_anc_button_modes(
         .set_anc_button_modes(modes)
         .map_err(|err| err.to_string())?;
 
-    let previous = states.get(device).copied();
+    let previous = states.get(device).cloned();
     states.entry(device).anc_button_modes = Some(modes);
     commit_device_states(path, states, device, previous)
 }
@@ -1292,6 +1382,8 @@ mod tests {
             volume: None,
             equalizer_presets: Vec::new(),
             equalizer_presets_count: None,
+            equalizer_info: None,
+            equalizer_preset_curves: Vec::new(),
         }
     }
 
@@ -1348,6 +1440,8 @@ mod tests {
         assert_eq!(state.reported_volume, None);
         assert!(state.equalizer_presets.is_empty());
         assert_eq!(state.equalizer_presets_count, None);
+        assert_eq!(state.equalizer_info, None);
+        assert!(state.equalizer_preset_curves.is_empty());
         assert_eq!(state.device_state, DeviceState::default());
         assert!(!state.lights_on);
         assert_eq!(state.last_error, None);
@@ -1662,13 +1756,43 @@ mod tests {
     }
 
     #[test]
+    fn apply_status_copies_and_clears_equalizer_metadata_and_curves() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.equalizer_info = Some(crate::equalizer::EqualizerInfo {
+            bands: 3,
+            baseline: 0.0,
+            step: 0.5,
+            min: -12.0,
+            max: 12.0,
+        });
+        status.equalizer_preset_curves = vec![vec![0.0, 2.0, -2.0]];
+
+        apply_status(&mut state, Ok(status));
+        assert_eq!(
+            state.equalizer_info,
+            Some(crate::equalizer::EqualizerInfo {
+                bands: 3,
+                baseline: 0.0,
+                step: 0.5,
+                min: -12.0,
+                max: 12.0,
+            })
+        );
+        assert_eq!(state.equalizer_preset_curves, vec![vec![0.0, 2.0, -2.0]]);
+
+        apply_status(&mut state, Err(HeadsetError::NoDevice));
+        assert_eq!(state.equalizer_info, None);
+        assert!(state.equalizer_preset_curves.is_empty());
+    }
+
+    #[test]
     fn apply_status_error_clears_readings_but_keeps_local_device_state() {
         let mut state = ui_state(10);
         state.device_state = DeviceState {
             volume: Some(40),
             anc: Some(AncMode::Ambient),
             equalizer_preset: Some(2),
-            lights_on: None,
             ..DeviceState::default()
         };
         let mut status = status(true);
@@ -1930,12 +2054,22 @@ mod tests {
                     anc: false,
                     ambient: true,
                 }),
+                volume_limiter: Some(true),
+                equalizer_curve: Some(vec![0.0, 2.0, -2.0]),
+                parametric_equalizer: Some(vec![ParametricBand {
+                    freq: 1000,
+                    gain: 1.5,
+                    q: 1.0,
+                    kind: crate::equalizer::ParametricKind::Peaking,
+                }]),
+                equalizer_mode: Some(EqualizerMode::Custom),
             },
         );
         states.devices.insert(
             device_key(Some(second)),
             DeviceState {
                 volume: Some(30),
+                equalizer_mode: Some(EqualizerMode::Preset),
                 ..DeviceState::default()
             },
         );
@@ -2009,7 +2143,7 @@ mod tests {
                 volume: Some(80),
                 anc: Some(AncMode::NoiseCancelling),
                 equalizer_preset: Some(2),
-                lights_on: None,
+                equalizer_mode: Some(EqualizerMode::Preset),
                 ..DeviceState::default()
             })
         );
@@ -2027,6 +2161,7 @@ mod tests {
             states.get(None),
             Some(&DeviceState {
                 equalizer_preset: Some(3),
+                equalizer_mode: Some(EqualizerMode::Preset),
                 ..DeviceState::default()
             })
         );
@@ -2059,6 +2194,7 @@ mod tests {
             states.get(Some(DeviceId::new(0xf00b, 0xa00c))),
             Some(&DeviceState {
                 equalizer_preset: Some(3),
+                equalizer_mode: Some(EqualizerMode::Preset),
                 ..DeviceState::default()
             })
         );
@@ -2631,6 +2767,7 @@ mod tests {
                 bt_call_volume: Some(70),
                 anc_startup_mode: Some(AncStartupMode::ModeAtPowerOff),
                 anc_button_modes: Some(modes),
+                equalizer_mode: Some(EqualizerMode::Preset),
                 ..DeviceState::default()
             },
         );
@@ -2706,6 +2843,7 @@ mod tests {
                 states.get(active),
                 Some(&DeviceState {
                     volume: Some(80),
+                    equalizer_mode: Some(EqualizerMode::Preset),
                     ..DeviceState::default()
                 }),
                 "{invalid}"
@@ -4306,5 +4444,227 @@ mod tests {
 
         save_toggle_state(&path, true).unwrap();
         assert_eq!(read(&path), "on");
+    }
+
+    #[test]
+    fn load_device_states_infers_equalizer_mode_from_old_files() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nequalizer_curve = [0.0, 2.0, -2.0]\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        assert_eq!(
+            states.get(active).unwrap().equalizer_mode,
+            Some(EqualizerMode::Custom)
+        );
+        assert_eq!(
+            states.get(active).unwrap().equalizer_curve,
+            Some(vec![0.0, 2.0, -2.0])
+        );
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nparametric_equalizer = [{ freq = 1000, gain = 2.0, q = 1.0, kind = \"peaking\" }]\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        assert_eq!(
+            states.get(active).unwrap().equalizer_mode,
+            Some(EqualizerMode::Parametric)
+        );
+
+        // Both drafts present: curve wins as the more specific old marker.
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nequalizer_curve = [0.0]\nparametric_equalizer = [{ freq = 1000, gain = 2.0, q = 1.0, kind = \"peaking\" }]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_device_states(&path, active)
+                .get(active)
+                .unwrap()
+                .equalizer_mode,
+            Some(EqualizerMode::Custom)
+        );
+
+        std::fs::write(&path, "[devices.\"f00b:a00c\"]\nequalizer_preset = 2\n").unwrap();
+        assert_eq!(
+            load_device_states(&path, active)
+                .get(active)
+                .unwrap()
+                .equalizer_mode,
+            Some(EqualizerMode::Preset)
+        );
+
+        std::fs::write(&path, "equalizer_curve = [1.0, 1.0]\n").unwrap();
+        assert_eq!(
+            load_device_states(&path, active)
+                .get(active)
+                .unwrap()
+                .equalizer_mode,
+            Some(EqualizerMode::Custom)
+        );
+    }
+
+    #[test]
+    fn load_device_states_keeps_explicit_equalizer_mode_and_drafts() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nequalizer_mode = \"preset\"\nequalizer_curve = [0.0, 0.5]\nparametric_equalizer = [{ freq = 1000, gain = 2.0, q = 1.0, kind = \"peaking\" }]\nvolume_limiter = true\n",
+        )
+        .unwrap();
+
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.equalizer_mode, Some(EqualizerMode::Preset));
+        assert_eq!(state.equalizer_curve, Some(vec![0.0, 0.5]));
+        assert_eq!(state.parametric_equalizer.as_ref().unwrap().len(), 1);
+        assert_eq!(state.volume_limiter, Some(true));
+    }
+
+    #[test]
+    fn write_equalizer_helpers_update_mode_and_preserve_drafts() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        let bands = [0.0, 2.0, 4.0, 2.0, 0.0, -2.0];
+        let parametric = vec![ParametricBand {
+            freq: 1000,
+            gain: 2.0,
+            q: 1.0,
+            kind: crate::equalizer::ParametricKind::Peaking,
+        }];
+
+        write_equalizer_curve(&headset, &bands, &mut states, device, &path).unwrap();
+        assert_eq!(*headset.equalizer_calls.borrow(), vec![bands.to_vec()]);
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.equalizer_curve, Some(bands.to_vec()));
+        assert_eq!(cached.equalizer_mode, Some(EqualizerMode::Custom));
+
+        write_parametric_equalizer(&headset, &parametric, &mut states, device, &path).unwrap();
+        assert_eq!(
+            *headset.parametric_equalizer_calls.borrow(),
+            vec![parametric.clone()]
+        );
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.parametric_equalizer, Some(parametric.clone()));
+        assert_eq!(cached.equalizer_mode, Some(EqualizerMode::Parametric));
+        // Drafts survive mode switches.
+        assert_eq!(cached.equalizer_curve, Some(bands.to_vec()));
+
+        write_equalizer_preset(&headset, 1, &mut states, device, &path).unwrap();
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1]);
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.equalizer_mode, Some(EqualizerMode::Preset));
+        assert_eq!(cached.equalizer_curve, Some(bands.to_vec()));
+        assert_eq!(cached.parametric_equalizer, Some(parametric.clone()));
+
+        let reloaded = load_device_states(&path, device);
+        assert_eq!(reloaded.get(device), Some(cached));
+    }
+
+    #[test]
+    fn write_volume_limiter_persists_and_rolls_back_on_failure() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        let headset = MockHeadset::available();
+
+        write_volume_limiter(&headset, true, &mut states, device, &path).unwrap();
+        assert_eq!(*headset.volume_limiter_calls.borrow(), vec![true]);
+        assert_eq!(states.get(device).unwrap().volume_limiter, Some(true));
+        assert_eq!(
+            load_device_states(&path, device)
+                .get(device)
+                .unwrap()
+                .volume_limiter,
+            Some(true)
+        );
+
+        let mut failing = MockHeadset::available();
+        failing.fail_set = true;
+        let before = read(&path);
+        assert!(write_volume_limiter(&failing, false, &mut states, device, &path).is_err());
+        assert_eq!(states.get(device).unwrap().volume_limiter, Some(true));
+        assert_eq!(read(&path), before);
+    }
+
+    #[test]
+    fn equalizer_write_failures_and_save_failures_roll_back() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.devices.insert(
+            device_key(device),
+            DeviceState {
+                equalizer_curve: Some(vec![1.0, 1.0]),
+                equalizer_mode: Some(EqualizerMode::Preset),
+                ..DeviceState::default()
+            },
+        );
+        let snapshot = states.clone();
+
+        let mut failing = MockHeadset::available();
+        failing.fail_set = true;
+        assert!(write_equalizer_curve(&failing, &[2.0, 2.0], &mut states, device, &path).is_err());
+        assert!(
+            write_parametric_equalizer(
+                &failing,
+                &[ParametricBand {
+                    freq: 1000,
+                    gain: 0.0,
+                    q: 1.0,
+                    kind: crate::equalizer::ParametricKind::Peaking,
+                }],
+                &mut states,
+                device,
+                &path
+            )
+            .is_err()
+        );
+        assert_eq!(states, snapshot);
+        assert!(!path.exists());
+
+        let failing_path = dir.path().join("directory-in-the-way");
+        std::fs::create_dir(&failing_path).unwrap();
+        let headset = MockHeadset::available();
+        let error =
+            write_equalizer_curve(&headset, &[2.0, 2.0], &mut states, device, &failing_path)
+                .unwrap_err();
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states, snapshot);
+
+        let error = write_parametric_equalizer(
+            &headset,
+            &[ParametricBand {
+                freq: 1000,
+                gain: 0.0,
+                q: 1.0,
+                kind: crate::equalizer::ParametricKind::Peaking,
+            }],
+            &mut states,
+            device,
+            &failing_path,
+        )
+        .unwrap_err();
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states, snapshot);
+
+        let error =
+            write_equalizer_preset(&headset, 1, &mut states, device, &failing_path).unwrap_err();
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states, snapshot);
     }
 }
