@@ -937,10 +937,7 @@ fn run_app(
                 PickerOutcome::Select(id) => {
                     let config_path = config::config_path(state.mode);
                     let (new_config, config_error) =
-                        match config::persist_device_selection(&config_path, id) {
-                            Ok(config) => (config, None),
-                            Err(err) => (config::Config::default(), Some(err)),
-                        };
+                        config::persist_device_selection(&config_path, id);
 
                     *headset = HeadsetControl::with_device(state.mode, Some(id));
 

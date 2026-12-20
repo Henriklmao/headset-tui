@@ -537,25 +537,44 @@ pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
 
 /// Update the selected device in `path`, preserving every other setting.
 ///
-/// An existing config that cannot be read or parsed is left untouched and an
-/// error is returned, so a malformed file is never overwritten with defaults.
-/// A missing file is created with defaults plus the selected device.
-pub fn persist_device_selection(path: &Path, device: DeviceId) -> Result<Config, String> {
+/// Returns the config to use for the current session and an optional error
+/// message when persistence failed. An existing config that cannot be read or
+/// parsed is left untouched, so a malformed file is never overwritten with
+/// defaults; the session falls back to defaults in that case. A missing file
+/// is created with defaults plus the selected device. When only saving fails,
+/// the session keeps the already loaded settings (such as `default_sidetone`)
+/// instead of dropping them.
+pub fn persist_device_selection(path: &Path, device: DeviceId) -> (Config, Option<String>) {
     let mut config = if path.exists() {
-        read(path).ok_or_else(|| {
-            format!(
-                "Could not read configuration {}: file is unreadable or invalid; left untouched",
-                path.display()
-            )
-        })?
+        match read(path) {
+            Some(config) => config,
+            None => {
+                let message = format!(
+                    "Could not read configuration {}: file is unreadable or invalid; left untouched",
+                    path.display()
+                );
+                let fallback = Config {
+                    device: Some(device),
+                    ..Config::default()
+                };
+                return (fallback, Some(message));
+            }
+        }
     } else {
         Config::default()
     };
 
     config.device = Some(device);
-    save_to_path(path, &config)
-        .map_err(|err| format!("Could not save configuration {}: {err}", path.display()))?;
-    Ok(config)
+    match save_to_path(path, &config) {
+        Ok(()) => (config, None),
+        Err(err) => (
+            config,
+            Some(format!(
+                "Could not save configuration {}: {err}",
+                path.display()
+            )),
+        ),
+    }
 }
 
 /// Interactively edit the configuration for `mode`.
@@ -1770,7 +1789,8 @@ quit = \"r\"
         save_to_path(&path, &stored).unwrap();
         let device = DeviceId::new(0xf00b, 0xa00c);
 
-        let saved = persist_device_selection(&path, device).expect("selection should save");
+        let (saved, error) = persist_device_selection(&path, device);
+        assert_eq!(error, None);
 
         let expected = Config {
             device: Some(device),
@@ -1786,7 +1806,8 @@ quit = \"r\"
         let path = dir.path().join("nested/config.toml");
         let device = DeviceId::new(0x1038, 0x12ad);
 
-        let saved = persist_device_selection(&path, device).expect("selection should save");
+        let (saved, error) = persist_device_selection(&path, device);
+        assert_eq!(error, None);
 
         assert_eq!(
             saved,
@@ -1810,7 +1831,15 @@ quit = \"r\"
         ] {
             fs::write(&path, &broken).unwrap();
 
-            assert!(persist_device_selection(&path, device).is_err());
+            let (fallback, error) = persist_device_selection(&path, device);
+            assert!(error.is_some());
+            assert_eq!(
+                fallback,
+                Config {
+                    device: Some(device),
+                    ..Config::default()
+                }
+            );
             assert_eq!(fs::read(&path).unwrap(), broken);
             assert_eq!(read(&path), None);
         }
@@ -1823,15 +1852,79 @@ quit = \"r\"
 
         let directory_path = dir.path().join("config-dir");
         fs::create_dir(&directory_path).unwrap();
-        assert!(persist_device_selection(&directory_path, device).is_err());
+        let (fallback, error) = persist_device_selection(&directory_path, device);
+        assert!(error.is_some());
+        assert_eq!(
+            fallback,
+            Config {
+                device: Some(device),
+                ..Config::default()
+            }
+        );
         assert!(directory_path.is_dir());
 
         let blocker = dir.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let blocked_path = blocker.join("config.toml");
-        assert!(persist_device_selection(&blocked_path, device).is_err());
+        let (fallback, error) = persist_device_selection(&blocked_path, device);
+        assert!(error.is_some());
+        assert_eq!(
+            fallback,
+            Config {
+                device: Some(device),
+                ..Config::default()
+            }
+        );
         assert!(!blocked_path.exists());
         assert_eq!(fs::read_to_string(&blocker).unwrap(), "not a directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_device_selection_keeps_loaded_config_when_save_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let stored = Config {
+            keys: custom_keys(),
+            default_sidetone: 77,
+            presets: [1, 2, 3, 4, 5],
+            device: None,
+        };
+        save_to_path(&path, &stored).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let read_only_dir = tempdir().unwrap();
+        let locked_dir = read_only_dir.path().join("locked");
+        fs::create_dir(&locked_dir).unwrap();
+        let locked_path = locked_dir.join("config.toml");
+        fs::copy(&path, &locked_path).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = persist_device_selection(&locked_path, DeviceId::new(0xf00b, 0xa00c));
+
+        // Root ignores directory permissions; only assert when the write was
+        // actually denied.
+        if result.1.is_some() {
+            let device = DeviceId::new(0xf00b, 0xa00c);
+            assert_eq!(
+                result.0,
+                Config {
+                    device: Some(device),
+                    ..stored.clone()
+                }
+            );
+            assert_eq!(fs::read_to_string(&locked_path).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                before,
+                "original config must remain untouched"
+            );
+        }
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read(&path), Some(stored));
     }
 
     // -------------------------------------------------------------- dialogs
