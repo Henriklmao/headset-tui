@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=headset-tui
+GenericName=Headset Control
+Comment=HeadsetControl integration for Waybar
+Exec=headset-tui
+Icon=headset-tui
+Terminal=true
+Categories=Utility;
+Keywords=headset;headsetcontrol;waybar;battery;sidetone;anc;
+StartupNotify=false

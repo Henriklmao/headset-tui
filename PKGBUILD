@@ -28,4 +28,7 @@ package() {
     cd "$srcdir/headset-tui" || return
     install -Dm 755 "target/release/headset-tui" "$pkgdir/usr/bin/headset-tui"
     install -Dm 755 "install-waybar-config.sh" "$pkgdir/usr/share/headset-tui/install-waybar-config.sh"
+    install -Dm 644 "headset-tui.desktop" "$pkgdir/usr/share/applications/headset-tui.desktop"
+    install -Dm 644 "assets/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/headset-tui.png"
+    install -Dm 644 "assets/icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/headset-tui.svg"
 }

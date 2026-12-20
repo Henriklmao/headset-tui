@@ -62,9 +62,20 @@ jobs:
           appimage="$(find target/appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
           mv "$appimage" "target/appimage/headset-tui-${RELEASE_TAG}.AppImage"
 
+      - name: Stage desktop entry and icons
+        run: |
+          mkdir -p dist
+          cp headset-tui.desktop dist/headset-tui.desktop
+          cp assets/icon.png dist/headset-tui.png
+          cp assets/icon.svg dist/headset-tui.svg
+
       - name: Create Release and Upload AppImage
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          files: "target/appimage/headset-tui-*.AppImage"
+          files: |
+            target/appimage/headset-tui-*.AppImage
+            dist/headset-tui.desktop
+            dist/headset-tui.png
+            dist/headset-tui.svg
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

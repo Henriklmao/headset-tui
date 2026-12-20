@@ -79,6 +79,8 @@ headset-tui --install-waybar-config
 
 Then restart Waybar to apply the change. A backup of the edited config is saved next to it.
 
+The AUR packages also install a desktop launcher (`headset-tui.desktop`) and the application icons under `/usr/share`.
+
 ### Manual Build
 
 1. Clone the repository:
