@@ -293,6 +293,72 @@ impl<'de> serde::Deserialize<'de> for NoiseFilter {
     }
 }
 
+/// An 8-bit RGB color as passed to `headsetcontrol --light-color`.
+///
+/// [`Display`](fmt::Display) and [`to_hex`](Self::to_hex) produce the CLI
+/// form `rrggbb` without a leading `#`; the UI may display it with `#`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by the modal/cache integration.
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[allow(dead_code)] // Consumed by the modal/cache integration.
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Parse `RRGGBB` or `#RRGGBB`, case-insensitively.
+    ///
+    /// Anything other than exactly six hex digits, optionally preceded by a
+    /// single `#`, is rejected.
+    pub fn parse(input: &str) -> Option<Self> {
+        let digits = input.strip_prefix('#').unwrap_or(input);
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+
+    /// Lowercase `rrggbb` without `#`, suitable for the CLI argument.
+    pub fn to_hex(self) -> String {
+        format!("{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl fmt::Display for Rgb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl serde::Serialize for Rgb {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Rgb {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid RGB color '{text}'")))
+    }
+}
+
 /// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
@@ -367,6 +433,12 @@ pub trait Headset {
     fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError>;
     fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError>;
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError>;
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError>;
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -468,6 +540,21 @@ impl HeadsetControl {
 
     fn mic_mute_led_brightness_command(&self, brightness: u8) -> Command {
         self.write_command(&["--microphone-mute-led-brightness", &brightness.to_string()])
+    }
+
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn light_color_command(&self, color: Rgb) -> Command {
+        self.write_command(&["--light-color", &color.to_hex()])
+    }
+
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn notification_sound_command(&self, on: bool) -> Command {
+        self.write_command(&["-n", if on { "1" } else { "0" }])
+    }
+
+    #[allow(dead_code)] // Consumed by the modal/cache integration.
+    fn voice_prompts_command(&self, on: bool) -> Command {
+        self.write_command(&["-v", if on { "1" } else { "0" }])
     }
 
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
@@ -580,6 +667,18 @@ impl Headset for HeadsetControl {
 
     fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.mic_mute_led_brightness_command(brightness))
+    }
+
+    fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.light_color_command(color))
+    }
+
+    fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.notification_sound_command(on))
+    }
+
+    fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.voice_prompts_command(on))
     }
 }
 
@@ -977,6 +1076,9 @@ pub mod mock {
         pub noise_filter_calls: RefCell<Vec<NoiseFilter>>,
         pub rotate_to_mute_calls: RefCell<Vec<bool>>,
         pub mic_mute_led_calls: RefCell<Vec<u8>>,
+        pub light_color_calls: RefCell<Vec<Rgb>>,
+        pub notification_sound_calls: RefCell<Vec<bool>>,
+        pub voice_prompts_calls: RefCell<Vec<bool>>,
         /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
@@ -995,6 +1097,9 @@ pub mod mock {
                 noise_filter_calls: RefCell::new(Vec::new()),
                 rotate_to_mute_calls: RefCell::new(Vec::new()),
                 mic_mute_led_calls: RefCell::new(Vec::new()),
+                light_color_calls: RefCell::new(Vec::new()),
+                notification_sound_calls: RefCell::new(Vec::new()),
+                voice_prompts_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -1146,6 +1251,16 @@ pub mod mock {
             }
         }
 
+        fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError> {
+            self.light_color_calls.borrow_mut().push(color);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
         fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError> {
             self.noise_filter_calls.borrow_mut().push(filter);
 
@@ -1156,8 +1271,28 @@ pub mod mock {
             }
         }
 
+        fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError> {
+            self.notification_sound_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
         fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError> {
             self.rotate_to_mute_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError> {
+            self.voice_prompts_calls.borrow_mut().push(on);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -1287,6 +1422,78 @@ mod tests {
         let parsed: Wrapper = toml::from_str("device = \"0x1038:0x12AD\"").unwrap();
         assert_eq!(parsed.device, device);
         assert!(toml::from_str::<Wrapper>("device = \"bogus\"").is_err());
+    }
+
+    // --- Rgb ---------------------------------------------------------------
+
+    #[test]
+    fn rgb_parse_accepts_six_hex_digits_with_optional_hash() {
+        for (input, expected) in [
+            ("ffffff", Rgb::new(0xff, 0xff, 0xff)),
+            ("#ffffff", Rgb::new(0xff, 0xff, 0xff)),
+            ("000000", Rgb::new(0, 0, 0)),
+            ("#000000", Rgb::new(0, 0, 0)),
+            ("1a2B3c", Rgb::new(0x1a, 0x2b, 0x3c)),
+            ("#A1b2C3", Rgb::new(0xa1, 0xb2, 0xc3)),
+            ("FF00aa", Rgb::new(0xff, 0x00, 0xaa)),
+        ] {
+            assert_eq!(Rgb::parse(input), Some(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn rgb_parse_rejects_malformed_input() {
+        for input in [
+            "", "#", "fff", "fffff", "fffffff", "##ffffff", "#fffffff", "12 345", " ffffff",
+            "ffffff ", "#ffffff ", "gggggg", "#gggggg", "0xffffff", "ffffff#", "#fffff", "ff-fff",
+            "ff_ffff",
+        ] {
+            assert_eq!(Rgb::parse(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn rgb_display_and_to_hex_are_lowercase_without_hash() {
+        for (rgb, expected) in [
+            (Rgb::new(0xff, 0x00, 0xab), "ff00ab"),
+            (Rgb::new(0, 0, 0), "000000"),
+            (Rgb::new(0x0a, 0xb0, 0xc0), "0ab0c0"),
+        ] {
+            assert_eq!(rgb.to_string(), expected);
+            assert_eq!(rgb.to_hex(), expected);
+        }
+    }
+
+    #[test]
+    fn rgb_serde_roundtrips_as_lowercase_hex_and_rejects_invalid_values() {
+        let color = Rgb::new(0x1a, 0x2b, 0x3c);
+
+        let json = serde_json::to_string(&color).unwrap();
+        assert_eq!(json, "\"1a2b3c\"");
+        assert_eq!(serde_json::from_str::<Rgb>(&json).unwrap(), color);
+
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct Wrapper {
+            color: Rgb,
+        }
+
+        let parsed: Wrapper = toml::from_str("color = \"#1A2B3C\"").unwrap();
+        assert_eq!(parsed.color, color);
+
+        for input in [
+            "\"\"",
+            "\"fff\"",
+            "\"gggggg\"",
+            "\"##ffffff\"",
+            "\" ffffff\"",
+            "123",
+        ] {
+            assert!(
+                serde_json::from_str::<Rgb>(input).is_err(),
+                "{input} should be rejected"
+            );
+        }
+        assert!(toml::from_str::<Wrapper>("color = \"bogus\"").is_err());
     }
 
     // --- BatteryState::from_headsetcontrol ---------------------------------
@@ -2587,6 +2794,57 @@ mod tests {
     }
 
     #[test]
+    fn lights_sound_write_commands_use_the_expected_flags() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(
+            args_of(&headset.light_color_command(Rgb::new(0x1a, 0x2b, 0x3c))),
+            vec!["--light-color", "1a2b3c"]
+        );
+        assert_eq!(
+            args_of(&headset.notification_sound_command(true)),
+            vec!["-n", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.notification_sound_command(false)),
+            vec!["-n", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.voice_prompts_command(true)),
+            vec!["-v", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.voice_prompts_command(false)),
+            vec!["-v", "0"]
+        );
+    }
+
+    #[test]
+    fn lights_sound_write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.light_color_command(Rgb::new(0xff, 0x00, 0xaa))),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--light-color",
+                "ff00aa"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.notification_sound_command(true)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-n", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.voice_prompts_command(false)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-v", "0"]
+        );
+    }
+
+    #[test]
     fn anc_mode_args_and_labels_are_stable() {
         for (mode, arg, label) in [
             (AncMode::Off, "0", "Off"),
@@ -2889,6 +3147,50 @@ mod tests {
         assert_eq!(*headset.volume_calls.borrow(), vec![64]);
         assert_eq!(*headset.anc_calls.borrow(), vec![AncMode::NoiseCancelling]);
         assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn mock_records_lights_and_sound_writes() {
+        let headset = mock::MockHeadset::available();
+
+        headset.set_light_color(Rgb::new(0x12, 0x34, 0x56)).unwrap();
+        headset.set_notification_sound(true).unwrap();
+        headset.set_notification_sound(false).unwrap();
+        headset.set_voice_prompts(false).unwrap();
+
+        assert_eq!(
+            *headset.light_color_calls.borrow(),
+            vec![Rgb::new(0x12, 0x34, 0x56)]
+        );
+        assert_eq!(
+            *headset.notification_sound_calls.borrow(),
+            vec![true, false]
+        );
+        assert_eq!(*headset.voice_prompts_calls.borrow(), vec![false]);
+    }
+
+    #[test]
+    fn mock_can_fail_lights_and_sound_writes_and_still_records_them() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+
+        let color = Rgb::new(0xab, 0xcd, 0xef);
+        assert_eq!(
+            headset.set_light_color(color),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_notification_sound(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_voice_prompts(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+
+        assert_eq!(*headset.light_color_calls.borrow(), vec![color]);
+        assert_eq!(*headset.notification_sound_calls.borrow(), vec![true]);
+        assert_eq!(*headset.voice_prompts_calls.borrow(), vec![true]);
     }
 
     #[test]
