@@ -1260,7 +1260,6 @@ pub fn write_anc_button_modes(
     commit_device_states(path, states, device, previous)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2897,7 +2896,6 @@ mod tests {
             })
         );
     }
-
 
     // -- apply_action: level changes ---------------------------------------
 

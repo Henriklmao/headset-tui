@@ -613,7 +613,6 @@ pub trait Headset {
     /// HeadsetControl (`--anc-button-modes ""`) so it rejects the command;
     /// the application blocks empty selections before calling.
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError>;
-
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -749,7 +748,6 @@ impl HeadsetControl {
         let arg = modes.to_arg().unwrap_or_default();
         self.write_command(&["--anc-button-modes", &arg])
     }
-
 
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
         let status = command
@@ -893,7 +891,6 @@ impl Headset for HeadsetControl {
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
         Self::run_write_command(self.anc_button_modes_command(modes))
     }
-
 }
 
 /// Raw `headsetcontrol -o json` document (only the fields we consume).
@@ -3933,7 +3930,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn mock_records_power_and_bluetooth_writes() {
         let headset = mock::MockHeadset::available();
@@ -4007,6 +4003,4 @@ mod tests {
         assert_eq!(*headset.anc_startup_mode_calls.borrow(), vec![startup_mode]);
         assert_eq!(*headset.anc_button_modes_calls.borrow(), vec![button_modes]);
     }
-
-
 }
