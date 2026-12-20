@@ -295,7 +295,7 @@ In a subview, `Esc` returns to the control list (discarding that subview's sessi
 
 Opened from the `Equalizer` row. Initial values come from the cached custom curve, otherwise from the curve of the currently cached preset, otherwise from the device baseline for every band. Missing bands are padded and extra bands are truncated to the device's band count.
 
-Header shows `N bands · step X dB · range min..max`. On wide terminals each band renders as an index, a horizontal bar around the baseline (positive and negative offsets visible) and a signed gain such as `+2.0 dB`; on narrow terminals the editor switches to a compact scrollable list (`1: +2.0 dB`). The selected band is highlighted.
+Header shows `N bands · step X dB · range min..max` (reordered as `N bands · min..max dB · step X` on narrow terminals) and a colored selected-band line such as `Band 3/10  +2.0 dB`. All bands are drawn side by side as a vertical bar chart around the baseline, each in its own color: positive and negative gains extend from the baseline, the selected band is bold and its label is inverted in the band color, and wide terminals add a gain axis (`max`, baseline, `min`) plus per-band gain labels below the chart. On narrow terminals only the band index row is shown; on very short terminals a compact side-by-side colored index row replaces the chart while the selected band's gain stays in the header line. Every band stays visible at once without a scrolling list.
 
 | Key | Action |
 |---|---|
@@ -310,7 +310,7 @@ Header shows `N bands · step X dB · range min..max`. On wide terminals each ba
 
 #### Parametric Equalizer Editor
 
-Structured band editor (no raw `FREQ,GAIN,Q,TYPE` typing). Starts from the cached parametric draft, or a single default band (`1000 Hz`, `0.0 dB`, `Q 1.0`, `peaking`) when nothing is cached. Each row shows `index  frequency  gain  Q  type` (for example `1  100 Hz  +2.0 dB  Q 1.50  lowshelf`); the selected band and the selected field are highlighted, and the list scrolls on small terminals.
+Structured band editor (no raw `FREQ,GAIN,Q,TYPE` typing). Starts from the cached parametric draft, or a single default band (`1000 Hz`, `0.0 dB`, `Q 1.0`, `peaking`) when nothing is cached. All bands are shown side by side as a colored vertical gain chart (same per-band palette as the custom editor, with a gain axis and gain labels on wide terminals and an index row on compact terminals), followed by a selected-band heading such as `Band 2/3 · peaking` and a two-row field grid for `Freq`, `Gain`, `Q` and `Type`. Each field has its own color; the selected field is highlighted with its color as background, and long values/buffers are truncated to the cell width. On very short terminals the chart and heading are omitted while the field grid stays visible.
 
 | Key | Action |
 |---|---|
