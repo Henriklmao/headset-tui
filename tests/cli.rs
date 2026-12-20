@@ -65,6 +65,7 @@ fn help_lists_every_command_flag() {
         "--decrease",
         "--set-sidetone",
         "--config",
+        "--install-waybar-config",
         "-h, --help",
     ] {
         assert!(text.contains(flag), "help output does not mention {flag}");

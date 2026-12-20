@@ -39,6 +39,7 @@ pub enum Command {
     Decrease(u8),
     SetSidetone(u8),
     Config,
+    InstallWaybarConfig,
     Help,
 }
 
@@ -53,6 +54,7 @@ impl Command {
             Command::Decrease(_) => Some("--decrease"),
             Command::SetSidetone(_) => Some("--set-sidetone"),
             Command::Config => Some("--config"),
+            Command::InstallWaybarConfig => Some("--install-waybar-config"),
             Command::Help => Some("--help"),
         }
     }
@@ -227,6 +229,7 @@ impl Cli {
                     }
                     "--help" | "-h" => Command::Help,
                     "--config" => Command::Config,
+                    "--install-waybar-config" => Command::InstallWaybarConfig,
                     "--toggle-sidetone" => Command::ToggleSidetone,
                     "--waybar-status" => Command::WaybarStatus,
                     "--increase" => {
@@ -303,6 +306,8 @@ COMMANDS:
     --decrease [N]      Decrease sidetone by N (default 1, range 1-128)
     --set-sidetone <N>  Set sidetone to N (range 0-128)
     --config            Edit keybindings, presets and default sidetone
+    --install-waybar-config
+                        Add the Waybar module to the user's config safely
     -h, --help          Show this help
 
 OPTIONS:
@@ -330,13 +335,14 @@ mod tests {
     use super::*;
 
     /// Every flag that selects a command, in the order the help text lists them.
-    const COMMAND_FLAGS: [&str; 7] = [
+    const COMMAND_FLAGS: [&str; 8] = [
         "--waybar-status",
         "--toggle-sidetone",
         "--increase",
         "--decrease",
         "--set-sidetone",
         "--config",
+        "--install-waybar-config",
         "--help",
     ];
 
@@ -350,7 +356,11 @@ mod tests {
             "--increase" => vec!["--increase"],
             "--decrease" => vec!["--decrease"],
             "--set-sidetone" => vec!["--set-sidetone", "64"],
-            "--waybar-status" | "--toggle-sidetone" | "--config" | "--help" => vec![flag],
+            "--waybar-status"
+            | "--toggle-sidetone"
+            | "--config"
+            | "--install-waybar-config"
+            | "--help" => vec![flag],
             other => panic!("unknown command flag {other}"),
         }
     }

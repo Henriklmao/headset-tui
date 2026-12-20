@@ -8,6 +8,7 @@ mod input;
 mod keybinding;
 mod ui;
 mod waybar;
+mod waybar_config;
 
 use crossterm::{
     execute,
@@ -64,6 +65,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             config::interactive_config(mode, &mut input, &mut output)?;
             Ok(())
         }
+        Command::InstallWaybarConfig => install_waybar_config(),
         Command::WaybarStatus => {
             print_waybar_status(mode, device);
             Ok(())
@@ -74,6 +76,51 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::SetSidetone(level) => change_sidetone(mode, device, SidetoneChange::Set(level)),
         Command::Tui => run_tui(mode, device),
     }
+}
+
+fn install_waybar_config() -> Result<(), Box<dyn std::error::Error>> {
+    let Some((outcome, path)) = waybar_config::install_default()? else {
+        println!(
+            "No Waybar config found under ~/.config/waybar (checked config.jsonc, config.json, config)."
+        );
+        println!("Nothing was changed; add the custom/headsetcontrol module manually.");
+        return Ok(());
+    };
+
+    match outcome {
+        waybar_config::Outcome::AlreadyConfigured => {
+            println!("headset-tui is already configured in {}", path.display());
+        }
+        waybar_config::Outcome::Updated {
+            added_definition,
+            added_to_modules_right,
+            has_modules_right,
+        } => {
+            if added_definition && added_to_modules_right {
+                println!(
+                    "Added custom/headsetcontrol to modules-right in {}",
+                    path.display()
+                );
+            } else if added_definition {
+                println!(
+                    "Added the custom/headsetcontrol definition to {}",
+                    path.display()
+                );
+                if !has_modules_right {
+                    println!(
+                        "No modules-right array was found; add \"custom/headsetcontrol\" to a modules array manually."
+                    );
+                }
+            } else if added_to_modules_right {
+                println!(
+                    "Added custom/headsetcontrol to modules-right in {}",
+                    path.display()
+                );
+            }
+            println!("A backup was saved next to the config. Restart Waybar to apply the change.");
+        }
+    }
+    Ok(())
 }
 
 /// One `--waybar-status` run: always prints a JSON object Waybar can consume.
