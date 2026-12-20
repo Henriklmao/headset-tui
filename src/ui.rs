@@ -690,6 +690,25 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
                 DeviceRow::EqualizerPreset => {
                     format!("EQ preset: {}", editor.equalizer_preset_label())
                 }
+                DeviceRow::MicVolume => {
+                    if editor.is_editing_mic_volume() {
+                        format!("Mic volume: [{}_]/128", editor.mic_volume_buffer())
+                    } else {
+                        format!("Mic volume: {}/128", editor.mic_volume)
+                    }
+                }
+                DeviceRow::NoiseFilter => {
+                    format!("Mic noise filter: {}", editor.noise_filter.label())
+                }
+                DeviceRow::RotateToMute => {
+                    format!(
+                        "Rotate to mute: {}",
+                        if editor.rotate_to_mute { "On" } else { "Off" }
+                    )
+                }
+                DeviceRow::MicMuteLedBrightness => {
+                    format!("Mic mute LED: {}/3", editor.mic_mute_led_brightness)
+                }
                 DeviceRow::Mic => format!(
                     "Mic: {}",
                     match editor.mic_muted {
@@ -725,16 +744,19 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
         )));
     }
 
-    let (help_line, footer_line) = if editor.is_editing_volume() {
-        (
+    let (help_line, footer_line) = match editor.numeric_edit_row() {
+        Some(DeviceRow::Volume) => (
             "Volume edit • digits 0-128",
             "Enter confirm • Esc cancel edit",
-        )
-    } else {
-        (
+        ),
+        Some(DeviceRow::MicVolume) => (
+            "Mic volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        ),
+        _ => (
             "↑/↓/Tab select • Home/End jump • Enter/Space activate",
-            "Esc close • Volume: Enter edit",
-        )
+            "Esc close • Enter edit/toggle",
+        ),
     };
     lines.push(Line::from(Span::styled(
         help_line,
@@ -1984,6 +2006,162 @@ mod tests {
         assert!(rendered.contains("Mic attached: yes"));
         assert!(!rendered.contains("Chatmix:"));
         assert!(rendered.contains("more up"));
+        assert!(!rendered.contains("Lights: Off"));
+    }
+
+    #[test]
+    fn device_modal_renders_mic_control_rows_with_defaults() {
+        let editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Mic volume: 64/128",
+            "Mic noise filter: Off",
+            "Rotate to mute: Off",
+            "Mic mute LED: 1/3",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_renders_mic_control_states() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        editor.mic_volume = 100;
+        editor.noise_filter = crate::headset::NoiseFilter::High;
+        editor.rotate_to_mute = true;
+        editor.mic_mute_led_brightness = 0;
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Mic volume: 100/128",
+            "Mic noise filter: High",
+            "Rotate to mute: On",
+            "Mic mute LED: 0/3",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_shows_mic_volume_edit_buffer_and_footer() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["microphone volume".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char('7')));
+        editor.handle_key(key(KeyCode::Char('2')));
+
+        let rendered = render_with_device(&state(), &editor, WIDE_WIDTH, HEIGHT);
+
+        for expected in [
+            "Mic volume: [72_]/128",
+            "Mic volume edit",
+            "digits 0-128",
+            "Enter confirm",
+            "Esc cancel edit",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_shows_mic_mute_led_cycle_state() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["microphone mute led brightness".to_string()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            crate::device_editor::DeviceOutcome::SetMicMuteLedBrightness(2)
+        );
+        editor.mic_mute_led_brightness = 2;
+
+        let rendered = render_with_device(&state(), &editor, WIDE_WIDTH, HEIGHT);
+
+        for expected in ["Mic mute LED: 2/3", "Enter/Space activate", "Esc close"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_scrolls_the_expanded_row_list_in_a_small_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string()];
+        editor.message = Some("write failed".to_string());
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+
+        for expected in [
+            "Mic attached: yes",
+            "Mic mute LED: 1/3",
+            "Mic noise filter: Off",
+            "more up",
+            "write failed",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(!rendered.contains("Lights: Off"));
     }
 

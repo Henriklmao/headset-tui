@@ -1,11 +1,15 @@
 //! In-TUI device controls modal.
 //!
 //! The modal shows only the controls and readings the connected device
-//! supports. Lights, volume, ANC and equalizer presets are writable;
-//! microphone status is read-only. Chatmix is read-only and not shown here.
+//! supports. Lights, volume, ANC, equalizer presets and microphone controls
+//! are writable; microphone status is read-only. Chatmix is read-only and not
+//! shown here.
 
-use crate::app::{DEFAULT_VOLUME, UiState};
-use crate::headset::{AncMode, SIDETONE_MAX};
+use crate::app::{
+    DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME, MIC_MUTE_LED_MAX,
+    MIC_VOLUME_MAX, UiState,
+};
+use crate::headset::{AncMode, NoiseFilter, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 /// One available row in the device controls modal.
@@ -15,8 +19,30 @@ pub enum DeviceRow {
     Volume,
     Anc,
     EqualizerPreset,
+    MicVolume,
+    NoiseFilter,
+    RotateToMute,
+    MicMuteLedBrightness,
     Mic,
     MicAttached,
+}
+
+impl DeviceRow {
+    fn numeric_label(self) -> Option<&'static str> {
+        match self {
+            DeviceRow::Volume => Some("Volume"),
+            DeviceRow::MicVolume => Some("Mic volume"),
+            _ => None,
+        }
+    }
+
+    fn numeric_max(self) -> Option<u8> {
+        match self {
+            DeviceRow::Volume => Some(SIDETONE_MAX),
+            DeviceRow::MicVolume => Some(MIC_VOLUME_MAX),
+            _ => None,
+        }
+    }
 }
 
 /// What the event loop should do after the device modal handled a key.
@@ -32,6 +58,39 @@ pub enum DeviceOutcome {
     SetAnc(AncMode),
     /// The user asked to write this equalizer preset index to the device.
     SetEqualizerPreset(u8),
+    /// The user asked to write this microphone volume level to the device.
+    SetMicVolume(u8),
+    /// The user asked to write this microphone noise filter to the device.
+    SetNoiseFilter(NoiseFilter),
+    /// The user asked to write this rotate-to-mute setting to the device.
+    SetRotateToMute(bool),
+    /// The user asked to write this microphone mute LED brightness to the
+    /// device.
+    SetMicMuteLedBrightness(u8),
+}
+
+/// Inline decimal editor shared by the numeric device rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NumericEdit {
+    row: DeviceRow,
+    buffer: String,
+    /// True when the buffer was prefilled with Enter and the next digit should
+    /// replace it instead of appending.
+    fresh: bool,
+}
+
+impl NumericEdit {
+    fn label(&self) -> &'static str {
+        self.row.numeric_label().unwrap_or("Value")
+    }
+
+    fn max(&self) -> u8 {
+        self.row.numeric_max().unwrap_or(0)
+    }
+
+    fn validation_message(&self) -> String {
+        format!("{} must be between 0 and {}", self.label(), self.max())
+    }
 }
 
 /// State of the device controls modal.
@@ -51,11 +110,15 @@ pub struct DeviceEditor {
     pub equalizer_presets_count: Option<u8>,
     /// Selected equalizer preset index (0-based, matching `-p`).
     pub equalizer_preset: u8,
-    editing_volume: bool,
-    volume_buffer: String,
-    /// True when the buffer was prefilled with Enter and the next digit should
-    /// replace it instead of appending.
-    volume_fresh: bool,
+    /// Microphone gain level displayed in the modal.
+    pub mic_volume: u8,
+    /// Microphone noise filter displayed in the modal.
+    pub noise_filter: NoiseFilter,
+    /// Whether raising the boom arm mutes the microphone.
+    pub rotate_to_mute: bool,
+    /// Microphone mute LED brightness displayed in the modal.
+    pub mic_mute_led_brightness: u8,
+    numeric_edit: Option<NumericEdit>,
     selected: usize,
     pub message: Option<String>,
 }
@@ -81,9 +144,11 @@ impl DeviceEditor {
             equalizer_presets: Vec::new(),
             equalizer_presets_count: None,
             equalizer_preset: 0,
-            editing_volume: false,
-            volume_buffer: String::new(),
-            volume_fresh: false,
+            mic_volume: DEFAULT_MIC_VOLUME,
+            noise_filter: NoiseFilter::default(),
+            rotate_to_mute: false,
+            mic_mute_led_brightness: DEFAULT_MIC_MUTE_LED_BRIGHTNESS,
+            numeric_edit: None,
             selected: 0,
             message: None,
         }
@@ -104,6 +169,10 @@ impl DeviceEditor {
         editor.equalizer_presets = state.equalizer_presets.clone();
         editor.equalizer_presets_count = state.equalizer_presets_count;
         editor.equalizer_preset = state.device_state.equalizer_preset.unwrap_or(0);
+        editor.mic_volume = state.current_mic_volume();
+        editor.noise_filter = state.current_noise_filter();
+        editor.rotate_to_mute = state.current_rotate_to_mute();
+        editor.mic_mute_led_brightness = state.current_mic_mute_led_brightness();
         editor
     }
 
@@ -136,6 +205,22 @@ impl DeviceEditor {
             rows.push(DeviceRow::EqualizerPreset);
         }
 
+        if self.has_capability("microphone volume") {
+            rows.push(DeviceRow::MicVolume);
+        }
+
+        if self.has_capability("microphone noise filter") {
+            rows.push(DeviceRow::NoiseFilter);
+        }
+
+        if self.has_capability("rotate to mute") {
+            rows.push(DeviceRow::RotateToMute);
+        }
+
+        if self.has_capability("microphone mute led brightness") {
+            rows.push(DeviceRow::MicMuteLedBrightness);
+        }
+
         if self.mic_muted.is_some() || self.has_capability("microphone mute status") {
             rows.push(DeviceRow::Mic);
         }
@@ -157,14 +242,37 @@ impl DeviceEditor {
         self.rows().get(self.selected).copied()
     }
 
+    /// Row whose numeric value is currently being typed, if any.
+    pub fn numeric_edit_row(&self) -> Option<DeviceRow> {
+        self.numeric_edit.as_ref().map(|edit| edit.row)
+    }
+
+    fn edit_buffer(&self, row: DeviceRow) -> &str {
+        self.numeric_edit
+            .as_ref()
+            .filter(|edit| edit.row == row)
+            .map(|edit| edit.buffer.as_str())
+            .unwrap_or("")
+    }
+
     /// Whether the volume value is currently being typed.
     pub fn is_editing_volume(&self) -> bool {
-        self.editing_volume
+        self.numeric_edit_row() == Some(DeviceRow::Volume)
     }
 
     /// Current volume edit buffer.
     pub fn volume_buffer(&self) -> &str {
-        &self.volume_buffer
+        self.edit_buffer(DeviceRow::Volume)
+    }
+
+    /// Whether the microphone volume value is currently being typed.
+    pub fn is_editing_mic_volume(&self) -> bool {
+        self.numeric_edit_row() == Some(DeviceRow::MicVolume)
+    }
+
+    /// Current microphone volume edit buffer.
+    pub fn mic_volume_buffer(&self) -> &str {
+        self.edit_buffer(DeviceRow::MicVolume)
     }
 
     /// Number of selectable equalizer presets.
@@ -224,8 +332,8 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
-        if self.editing_volume {
-            return self.handle_volume_edit(key);
+        if self.numeric_edit.is_some() {
+            return self.handle_numeric_edit(key);
         }
 
         let total = self.rows().len();
@@ -267,23 +375,39 @@ impl DeviceEditor {
         match self.selected_row() {
             Some(DeviceRow::Lights) => DeviceOutcome::SetLights(!self.lights_on),
             Some(DeviceRow::Volume) => {
-                self.begin_volume_edit();
+                self.begin_numeric_edit(DeviceRow::Volume);
                 DeviceOutcome::Continue
             }
             Some(DeviceRow::Anc) => self.next_anc(),
             Some(DeviceRow::EqualizerPreset) => self.next_equalizer_preset(),
+            Some(DeviceRow::MicVolume) => {
+                self.begin_numeric_edit(DeviceRow::MicVolume);
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::NoiseFilter) => self.next_noise_filter(),
+            Some(DeviceRow::RotateToMute) => {
+                self.message = None;
+                DeviceOutcome::SetRotateToMute(!self.rotate_to_mute)
+            }
+            Some(DeviceRow::MicMuteLedBrightness) => self.next_mic_mute_led_brightness(),
             Some(DeviceRow::Mic | DeviceRow::MicAttached) | None => DeviceOutcome::Continue,
         }
     }
 
     fn activate_space(&mut self) -> DeviceOutcome {
         match self.selected_row() {
-            Some(DeviceRow::Lights | DeviceRow::Anc | DeviceRow::EqualizerPreset) => {
-                self.activate()
-            }
-            Some(DeviceRow::Volume | DeviceRow::Mic | DeviceRow::MicAttached) | None => {
-                DeviceOutcome::Continue
-            }
+            Some(
+                DeviceRow::Lights
+                | DeviceRow::Anc
+                | DeviceRow::EqualizerPreset
+                | DeviceRow::NoiseFilter
+                | DeviceRow::RotateToMute
+                | DeviceRow::MicMuteLedBrightness,
+            ) => self.activate(),
+            Some(
+                DeviceRow::Volume | DeviceRow::MicVolume | DeviceRow::Mic | DeviceRow::MicAttached,
+            )
+            | None => DeviceOutcome::Continue,
         }
     }
 
@@ -306,65 +430,112 @@ impl DeviceEditor {
         }
     }
 
-    fn begin_volume_edit(&mut self) {
-        self.editing_volume = true;
-        self.volume_buffer = self.volume.to_string();
-        // Let the first typed digit replace the prefilled value.
-        self.volume_fresh = true;
+    fn next_noise_filter(&mut self) -> DeviceOutcome {
+        let next = self.noise_filter.next();
+        self.message = None;
+        DeviceOutcome::SetNoiseFilter(next)
+    }
+
+    fn next_mic_mute_led_brightness(&mut self) -> DeviceOutcome {
+        let current = self.mic_mute_led_brightness.min(MIC_MUTE_LED_MAX);
+        let next = (current + 1) % (MIC_MUTE_LED_MAX + 1);
+        self.message = None;
+        DeviceOutcome::SetMicMuteLedBrightness(next)
+    }
+
+    fn numeric_value(&self, row: DeviceRow) -> Option<u8> {
+        match row {
+            DeviceRow::Volume => Some(self.volume),
+            DeviceRow::MicVolume => Some(self.mic_volume),
+            _ => None,
+        }
+    }
+
+    fn numeric_outcome(row: DeviceRow, value: u8) -> DeviceOutcome {
+        match row {
+            DeviceRow::Volume => DeviceOutcome::SetVolume(value),
+            DeviceRow::MicVolume => DeviceOutcome::SetMicVolume(value),
+            _ => DeviceOutcome::Continue,
+        }
+    }
+
+    fn begin_numeric_edit(&mut self, row: DeviceRow) {
+        let Some(value) = self.numeric_value(row) else {
+            return;
+        };
+        self.numeric_edit = Some(NumericEdit {
+            row,
+            buffer: value.to_string(),
+            // Let the first typed digit replace the prefilled value.
+            fresh: true,
+        });
         self.message = None;
     }
 
-    fn handle_volume_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
+    fn handle_numeric_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
+        let Some(edit) = self.numeric_edit.clone() else {
+            return DeviceOutcome::Continue;
+        };
+
         match key.code {
             KeyCode::Char(character) if character.is_ascii_digit() => {
-                let buffer = if self.volume_fresh {
-                    self.volume_fresh = false;
+                let buffer = if edit.fresh {
                     String::new()
                 } else {
-                    self.volume_buffer.clone()
+                    edit.buffer.clone()
                 };
 
                 let candidate = format!("{buffer}{character}");
                 match candidate.parse::<u16>() {
-                    Ok(value) if value <= u16::from(SIDETONE_MAX) => {
-                        self.volume_buffer = candidate;
+                    Ok(value) if value <= u16::from(edit.max()) => {
+                        self.numeric_edit = Some(NumericEdit {
+                            row: edit.row,
+                            buffer: candidate,
+                            fresh: false,
+                        });
                         self.message = None;
                     }
                     _ => {
-                        self.message = Some(format!("Volume must be between 0 and {SIDETONE_MAX}"));
+                        self.numeric_edit = Some(NumericEdit {
+                            row: edit.row,
+                            buffer: edit.buffer.clone(),
+                            fresh: false,
+                        });
+                        self.message = Some(edit.validation_message());
                     }
                 }
                 DeviceOutcome::Continue
             }
             KeyCode::Backspace => {
-                self.volume_buffer.pop();
-                self.volume_fresh = false;
+                let mut buffer = edit.buffer;
+                buffer.pop();
+                self.numeric_edit = Some(NumericEdit {
+                    row: edit.row,
+                    buffer,
+                    fresh: false,
+                });
                 self.message = None;
                 DeviceOutcome::Continue
             }
-            KeyCode::Enter => match self.volume_buffer.parse::<u16>() {
-                Ok(value) if value <= u16::from(SIDETONE_MAX) => {
+            KeyCode::Enter => match edit.buffer.parse::<u16>() {
+                Ok(value) if value <= u16::from(edit.max()) => {
                     let level = value as u8;
-                    self.editing_volume = false;
-                    self.volume_fresh = false;
-                    self.volume_buffer.clear();
+                    self.numeric_edit = None;
                     self.message = None;
 
-                    if level == self.volume {
+                    if level == self.numeric_value(edit.row).unwrap_or(0) {
                         DeviceOutcome::Continue
                     } else {
-                        DeviceOutcome::SetVolume(level)
+                        Self::numeric_outcome(edit.row, level)
                     }
                 }
                 _ => {
-                    self.message = Some(format!("Volume must be between 0 and {SIDETONE_MAX}"));
+                    self.message = Some(edit.validation_message());
                     DeviceOutcome::Continue
                 }
             },
             KeyCode::Esc => {
-                self.editing_volume = false;
-                self.volume_fresh = false;
-                self.volume_buffer.clear();
+                self.numeric_edit = None;
                 self.message = None;
                 DeviceOutcome::Continue
             }
@@ -593,6 +764,12 @@ mod tests {
             }
             DeviceOutcome::SetAnc(mode) => editor.anc_mode = mode,
             DeviceOutcome::SetEqualizerPreset(index) => editor.equalizer_preset = index,
+            DeviceOutcome::SetMicVolume(level) => editor.mic_volume = level,
+            DeviceOutcome::SetNoiseFilter(filter) => editor.noise_filter = filter,
+            DeviceOutcome::SetRotateToMute(on) => editor.rotate_to_mute = on,
+            DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
+                editor.mic_mute_led_brightness = brightness;
+            }
             DeviceOutcome::Continue | DeviceOutcome::Close => {}
         }
     }
@@ -900,6 +1077,7 @@ mod tests {
             anc: Some(AncMode::Ambient),
             equalizer_preset: Some(2),
             lights_on: None,
+            ..crate::app::DeviceState::default()
         };
         state.equalizer_presets =
             vec!["flat".to_string(), "bass".to_string(), "treble".to_string()];
@@ -923,5 +1101,330 @@ mod tests {
 
         assert_eq!(editor.volume, 30);
         assert_eq!(editor.volume_reported, None);
+    }
+
+    fn mic_controls_editor() -> DeviceEditor {
+        DeviceEditor::new(
+            "Test Device",
+            vec![
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
+            ],
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn mic_control_rows_use_exact_capabilities() {
+        for (capability, expected) in [
+            ("microphone volume", DeviceRow::MicVolume),
+            ("microphone noise filter", DeviceRow::NoiseFilter),
+            ("rotate to mute", DeviceRow::RotateToMute),
+            (
+                "microphone mute led brightness",
+                DeviceRow::MicMuteLedBrightness,
+            ),
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+            assert_eq!(editor.rows(), vec![expected], "{capability}");
+        }
+
+        for capability in [
+            "microphone",
+            "noise filter",
+            "rotate to mute enabled",
+            "microphone mute led",
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+            assert!(editor.rows().is_empty(), "{capability}");
+        }
+
+        let read_only = DeviceEditor::new("Device", Vec::new(), Some(false), Some(true), false);
+        assert_eq!(
+            read_only.rows(),
+            vec![DeviceRow::Mic, DeviceRow::MicAttached]
+        );
+
+        let editor = mic_controls_editor();
+        assert_eq!(
+            editor.rows(),
+            vec![
+                DeviceRow::MicVolume,
+                DeviceRow::NoiseFilter,
+                DeviceRow::RotateToMute,
+                DeviceRow::MicMuteLedBrightness,
+            ]
+        );
+    }
+
+    #[test]
+    fn all_controls_including_mic_rows_are_listed_in_display_order() {
+        let editor = DeviceEditor::new(
+            "Device",
+            vec![
+                "lights".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            false,
+        );
+
+        assert_eq!(
+            editor.rows(),
+            vec![
+                DeviceRow::Lights,
+                DeviceRow::Volume,
+                DeviceRow::Anc,
+                DeviceRow::EqualizerPreset,
+                DeviceRow::MicVolume,
+                DeviceRow::NoiseFilter,
+                DeviceRow::RotateToMute,
+                DeviceRow::MicMuteLedBrightness,
+                DeviceRow::Mic,
+                DeviceRow::MicAttached,
+            ]
+        );
+    }
+
+    #[test]
+    fn mic_control_rows_start_with_display_defaults() {
+        let editor = mic_controls_editor();
+
+        assert_eq!(editor.mic_volume, 64);
+        assert_eq!(editor.noise_filter, NoiseFilter::Off);
+        assert!(!editor.rotate_to_mute);
+        assert_eq!(editor.mic_mute_led_brightness, 1);
+    }
+
+    #[test]
+    fn enter_and_space_cycle_the_noise_filter() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::NoiseFilter));
+        assert_eq!(editor.noise_filter, NoiseFilter::Off);
+
+        for (key, expected) in [
+            (KeyCode::Enter, NoiseFilter::Low),
+            (KeyCode::Char(' '), NoiseFilter::High),
+            (KeyCode::Enter, NoiseFilter::Off),
+        ] {
+            let outcome = editor.handle_key(press(key));
+            assert_eq!(outcome, DeviceOutcome::SetNoiseFilter(expected));
+            apply_outcome(&mut editor, outcome);
+            assert_eq!(editor.noise_filter, expected);
+        }
+    }
+
+    #[test]
+    fn enter_and_space_toggle_rotate_to_mute() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::RotateToMute));
+        assert!(!editor.rotate_to_mute);
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetRotateToMute(true));
+        apply_outcome(&mut editor, outcome);
+        assert!(editor.rotate_to_mute);
+
+        let outcome = editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(outcome, DeviceOutcome::SetRotateToMute(false));
+        apply_outcome(&mut editor, outcome);
+        assert!(!editor.rotate_to_mute);
+    }
+
+    #[test]
+    fn enter_and_space_cycle_the_mic_mute_led_brightness() {
+        let mut editor = mic_controls_editor();
+        for _ in 0..3 {
+            editor.handle_key(press(KeyCode::Down));
+        }
+        assert_eq!(editor.selected_row(), Some(DeviceRow::MicMuteLedBrightness));
+        assert_eq!(editor.mic_mute_led_brightness, 1);
+
+        for (key, expected) in [
+            (KeyCode::Enter, 2),
+            (KeyCode::Char(' '), 3),
+            (KeyCode::Enter, 0),
+            (KeyCode::Char(' '), 1),
+        ] {
+            let outcome = editor.handle_key(press(key));
+            assert_eq!(outcome, DeviceOutcome::SetMicMuteLedBrightness(expected));
+            assert_eq!(editor.numeric_edit_row(), None);
+            apply_outcome(&mut editor, outcome);
+            assert_eq!(editor.mic_mute_led_brightness, expected);
+        }
+    }
+
+    #[test]
+    fn enter_starts_mic_volume_edit_and_commits_a_new_level() {
+        let mut editor = mic_controls_editor();
+        assert_eq!(editor.selected_row(), Some(DeviceRow::MicVolume));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_mic_volume());
+        assert!(!editor.is_editing_volume());
+        assert_eq!(editor.mic_volume_buffer(), "64");
+
+        editor.handle_key(press(KeyCode::Char('7')));
+        editor.handle_key(press(KeyCode::Char('2')));
+        assert_eq!(editor.mic_volume_buffer(), "72");
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetMicVolume(72)
+        );
+        assert!(!editor.is_editing_mic_volume());
+    }
+
+    #[test]
+    fn committing_the_same_mic_volume_is_a_noop() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Enter));
+
+        for digit in ['6', '4'] {
+            editor.handle_key(press(KeyCode::Char(digit)));
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_mic_volume());
+        assert_eq!(editor.mic_volume, 64);
+    }
+
+    #[test]
+    fn mic_volume_digits_above_max_are_rejected_with_a_message() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Enter));
+
+        for digit in ['1', '2'] {
+            editor.handle_key(press(KeyCode::Char(digit)));
+        }
+        editor.handle_key(press(KeyCode::Char('9')));
+
+        assert_eq!(editor.mic_volume_buffer(), "12");
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Mic volume must be between 0 and 128")
+        );
+    }
+
+    #[test]
+    fn mic_volume_edit_rejects_an_empty_buffer_and_supports_backspace() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_mic_volume());
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Mic volume must be between 0 and 128")
+        );
+
+        editor.handle_key(press(KeyCode::Char('5')));
+        assert_eq!(editor.mic_volume_buffer(), "5");
+        editor.handle_key(press(KeyCode::Backspace));
+        assert_eq!(editor.mic_volume_buffer(), "");
+    }
+
+    #[test]
+    fn escape_cancels_mic_volume_editing_without_closing_the_modal() {
+        let mut editor = mic_controls_editor();
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('9')));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_mic_volume());
+        assert_eq!(editor.mic_volume, 64);
+        assert_eq!(editor.message, None);
+
+        assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn space_does_not_start_mic_volume_editing() {
+        let mut editor = mic_controls_editor();
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_mic_volume());
+    }
+
+    #[test]
+    fn from_state_copies_mic_control_values() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.device_name = "Test Device".to_string();
+        state.capabilities = vec![
+            "microphone volume".to_string(),
+            "microphone noise filter".to_string(),
+            "rotate to mute".to_string(),
+            "microphone mute led brightness".to_string(),
+        ];
+        state.device_state = crate::app::DeviceState {
+            mic_volume: Some(100),
+            noise_filter: Some(NoiseFilter::High),
+            rotate_to_mute: Some(true),
+            mic_mute_led_brightness: Some(2),
+            ..crate::app::DeviceState::default()
+        };
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert_eq!(editor.mic_volume, 100);
+        assert_eq!(editor.noise_filter, NoiseFilter::High);
+        assert!(editor.rotate_to_mute);
+        assert_eq!(editor.mic_mute_led_brightness, 2);
+        assert_eq!(
+            editor.rows(),
+            vec![
+                DeviceRow::MicVolume,
+                DeviceRow::NoiseFilter,
+                DeviceRow::RotateToMute,
+                DeviceRow::MicMuteLedBrightness,
+            ]
+        );
+    }
+
+    #[test]
+    fn from_state_uses_mic_display_defaults_when_cache_is_empty() {
+        let state = UiState::new(10, crate::cli::Mode::Normal);
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert_eq!(editor.mic_volume, 64);
+        assert_eq!(editor.noise_filter, NoiseFilter::Off);
+        assert!(!editor.rotate_to_mute);
+        assert_eq!(editor.mic_mute_led_brightness, 1);
     }
 }

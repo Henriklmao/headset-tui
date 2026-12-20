@@ -216,6 +216,83 @@ impl<'de> serde::Deserialize<'de> for AncMode {
     }
 }
 
+/// Microphone noise filter passed to `headsetcontrol --noise-filter`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoiseFilter {
+    #[default]
+    Off,
+    Low,
+    High,
+}
+
+impl NoiseFilter {
+    /// Numeric filter index, also used in the device state cache.
+    pub const fn index(self) -> u8 {
+        match self {
+            NoiseFilter::Off => 0,
+            NoiseFilter::Low => 1,
+            NoiseFilter::High => 2,
+        }
+    }
+
+    /// Parse a numeric filter index; invalid values yield `None`.
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(NoiseFilter::Off),
+            1 => Some(NoiseFilter::Low),
+            2 => Some(NoiseFilter::High),
+            _ => None,
+        }
+    }
+
+    /// The next filter in the `Off -> Low -> High` cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            NoiseFilter::Off => NoiseFilter::Low,
+            NoiseFilter::Low => NoiseFilter::High,
+            NoiseFilter::High => NoiseFilter::Off,
+        }
+    }
+
+    /// Numeric argument accepted by `headsetcontrol --noise-filter`.
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            NoiseFilter::Off => "0",
+            NoiseFilter::Low => "1",
+            NoiseFilter::High => "2",
+        }
+    }
+
+    /// Short human readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            NoiseFilter::Off => "Off",
+            NoiseFilter::Low => "Low",
+            NoiseFilter::High => "High",
+        }
+    }
+}
+
+impl serde::Serialize for NoiseFilter {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(self.index())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NoiseFilter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let index = u8::deserialize(deserializer)?;
+        Self::from_index(index)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid noise filter {index}")))
+    }
+}
+
 /// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
@@ -286,6 +363,10 @@ pub trait Headset {
     fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
     fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError>;
     fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError>;
+    fn set_mic_volume(&self, level: u8) -> Result<(), HeadsetError>;
+    fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError>;
+    fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError>;
+    fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -371,6 +452,22 @@ impl HeadsetControl {
 
     fn equalizer_preset_command(&self, preset: u8) -> Command {
         self.write_command(&["-p", &preset.to_string()])
+    }
+
+    fn mic_volume_command(&self, level: u8) -> Command {
+        self.write_command(&["--microphone-volume", &level.to_string()])
+    }
+
+    fn noise_filter_command(&self, filter: NoiseFilter) -> Command {
+        self.write_command(&["--noise-filter", filter.as_arg()])
+    }
+
+    fn rotate_to_mute_command(&self, on: bool) -> Command {
+        self.write_command(&["-r", if on { "1" } else { "0" }])
+    }
+
+    fn mic_mute_led_brightness_command(&self, brightness: u8) -> Command {
+        self.write_command(&["--microphone-mute-led-brightness", &brightness.to_string()])
     }
 
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
@@ -467,6 +564,22 @@ impl Headset for HeadsetControl {
 
     fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.equalizer_preset_command(preset))
+    }
+
+    fn set_mic_volume(&self, level: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.mic_volume_command(level))
+    }
+
+    fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.noise_filter_command(filter))
+    }
+
+    fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.rotate_to_mute_command(on))
+    }
+
+    fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.mic_mute_led_brightness_command(brightness))
     }
 }
 
@@ -860,6 +973,10 @@ pub mod mock {
         pub volume_calls: RefCell<Vec<u8>>,
         pub anc_calls: RefCell<Vec<AncMode>>,
         pub equalizer_preset_calls: RefCell<Vec<u8>>,
+        pub mic_volume_calls: RefCell<Vec<u8>>,
+        pub noise_filter_calls: RefCell<Vec<NoiseFilter>>,
+        pub rotate_to_mute_calls: RefCell<Vec<bool>>,
+        pub mic_mute_led_calls: RefCell<Vec<u8>>,
         /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
@@ -874,6 +991,10 @@ pub mod mock {
                 volume_calls: RefCell::new(Vec::new()),
                 anc_calls: RefCell::new(Vec::new()),
                 equalizer_preset_calls: RefCell::new(Vec::new()),
+                mic_volume_calls: RefCell::new(Vec::new()),
+                noise_filter_calls: RefCell::new(Vec::new()),
+                rotate_to_mute_calls: RefCell::new(Vec::new()),
+                mic_mute_led_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -1007,6 +1128,46 @@ pub mod mock {
 
         fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
             self.equalizer_preset_calls.borrow_mut().push(preset);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_mic_volume(&self, level: u8) -> Result<(), HeadsetError> {
+            self.mic_volume_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError> {
+            self.noise_filter_calls.borrow_mut().push(filter);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError> {
+            self.rotate_to_mute_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError> {
+            self.mic_mute_led_calls.borrow_mut().push(brightness);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -2437,6 +2598,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mic_control_write_commands_use_the_expected_flags() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(
+            args_of(&headset.mic_volume_command(64)),
+            vec!["--microphone-volume", "64"]
+        );
+        assert_eq!(
+            args_of(&headset.mic_volume_command(0)),
+            vec!["--microphone-volume", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.mic_volume_command(128)),
+            vec!["--microphone-volume", "128"]
+        );
+        assert_eq!(
+            args_of(&headset.noise_filter_command(NoiseFilter::Off)),
+            vec!["--noise-filter", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.noise_filter_command(NoiseFilter::Low)),
+            vec!["--noise-filter", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.noise_filter_command(NoiseFilter::High)),
+            vec!["--noise-filter", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.rotate_to_mute_command(true)),
+            vec!["-r", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.rotate_to_mute_command(false)),
+            vec!["-r", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.mic_mute_led_brightness_command(0)),
+            vec!["--microphone-mute-led-brightness", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.mic_mute_led_brightness_command(3)),
+            vec!["--microphone-mute-led-brightness", "3"]
+        );
+    }
+
+    #[test]
+    fn mic_control_write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.mic_volume_command(96)),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--microphone-volume",
+                "96"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.noise_filter_command(NoiseFilter::High)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--noise-filter", "2"]
+        );
+        assert_eq!(
+            args_of(&headset.rotate_to_mute_command(true)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-r", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.mic_mute_led_brightness_command(2)),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--microphone-mute-led-brightness",
+                "2"
+            ]
+        );
+    }
+
     // --- device resolution -------------------------------------------------
 
     #[test]
@@ -2668,6 +2910,101 @@ mod tests {
         assert_eq!(AncMode::NoiseCancelling.next(), AncMode::Ambient);
         assert_eq!(AncMode::Ambient.next(), AncMode::Off);
         assert_eq!(AncMode::from_index(3), None);
+    }
+
+    #[test]
+    fn mock_records_mic_control_writes() {
+        let headset = mock::MockHeadset::available();
+
+        headset.set_mic_volume(64).unwrap();
+        headset.set_mic_volume(128).unwrap();
+        headset.set_noise_filter(NoiseFilter::Low).unwrap();
+        headset.set_noise_filter(NoiseFilter::High).unwrap();
+        headset.set_rotate_to_mute(true).unwrap();
+        headset.set_rotate_to_mute(false).unwrap();
+        headset.set_mic_mute_led_brightness(3).unwrap();
+
+        assert_eq!(*headset.mic_volume_calls.borrow(), vec![64, 128]);
+        assert_eq!(
+            *headset.noise_filter_calls.borrow(),
+            vec![NoiseFilter::Low, NoiseFilter::High]
+        );
+        assert_eq!(*headset.rotate_to_mute_calls.borrow(), vec![true, false]);
+        assert_eq!(*headset.mic_mute_led_calls.borrow(), vec![3]);
+    }
+
+    #[test]
+    fn mock_can_fail_mic_control_writes() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+
+        assert_eq!(
+            headset.set_mic_volume(40),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_noise_filter(NoiseFilter::Low),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_rotate_to_mute(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_mic_mute_led_brightness(2),
+            Err(HeadsetError::CommandFailed(1))
+        );
+
+        assert_eq!(*headset.mic_volume_calls.borrow(), vec![40]);
+        assert_eq!(*headset.noise_filter_calls.borrow(), vec![NoiseFilter::Low]);
+        assert_eq!(*headset.rotate_to_mute_calls.borrow(), vec![true]);
+        assert_eq!(*headset.mic_mute_led_calls.borrow(), vec![2]);
+    }
+
+    #[test]
+    fn noise_filters_cycle_through_indices_and_labels() {
+        let filters = [
+            (NoiseFilter::Off, 0, "Off"),
+            (NoiseFilter::Low, 1, "Low"),
+            (NoiseFilter::High, 2, "High"),
+        ];
+
+        for (filter, index, label) in filters {
+            assert_eq!(filter.index(), index);
+            assert_eq!(NoiseFilter::from_index(index), Some(filter));
+            assert_eq!(filter.as_arg(), index.to_string());
+            assert_eq!(filter.label(), label);
+        }
+
+        assert_eq!(NoiseFilter::Off.next(), NoiseFilter::Low);
+        assert_eq!(NoiseFilter::Low.next(), NoiseFilter::High);
+        assert_eq!(NoiseFilter::High.next(), NoiseFilter::Off);
+        assert_eq!(NoiseFilter::from_index(3), None);
+        assert_eq!(NoiseFilter::from_index(u8::MAX), None);
+        assert_eq!(NoiseFilter::default(), NoiseFilter::Off);
+    }
+
+    #[test]
+    fn noise_filter_serde_roundtrips_as_index() {
+        for (filter, index) in [
+            (NoiseFilter::Off, 0),
+            (NoiseFilter::Low, 1),
+            (NoiseFilter::High, 2),
+        ] {
+            let json = serde_json::to_string(&filter).unwrap();
+            assert_eq!(json, index.to_string());
+            assert_eq!(serde_json::from_str::<NoiseFilter>(&json).unwrap(), filter);
+        }
+    }
+
+    #[test]
+    fn noise_filter_serde_rejects_invalid_indices() {
+        for json in ["3", "4", "255", "-1", "\"low\"", "null"] {
+            assert!(
+                serde_json::from_str::<NoiseFilter>(json).is_err(),
+                "{json} should be rejected"
+            );
+        }
     }
 
     #[test]
