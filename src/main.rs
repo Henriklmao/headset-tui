@@ -4,6 +4,7 @@ mod config;
 mod config_editor;
 mod device_editor;
 mod device_picker;
+mod equalizer;
 mod headset;
 mod input;
 mod keybinding;
