@@ -12,6 +12,98 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Gauge, Paragraph},
 };
 
+/// Wrap the verbose capabilities summary to `width` terminal columns.
+///
+/// An empty capability list yields no lines. Every returned line fits within
+/// `width`, splitting individual capability names if they are too long.
+fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
+    if capabilities.is_empty() {
+        return Vec::new();
+    }
+
+    let width = width.max(1);
+    let indent = "    ";
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = format!("  Capabilities ({}):", capabilities.len());
+    let mut first_line = true;
+    let mut has_item = false;
+
+    for (index, capability) in capabilities.iter().enumerate() {
+        let mut item = capability.trim().to_string();
+        if index + 1 < capabilities.len() {
+            item.push(',');
+        }
+        let item_chars: Vec<char> = item.chars().collect();
+
+        let separator = if has_item || first_line { " " } else { "" };
+        let available = width.saturating_sub(current.chars().count() + separator.chars().count());
+        if item_chars.len() <= available {
+            current.push_str(separator);
+            current.push_str(&item);
+            has_item = true;
+            continue;
+        }
+
+        if has_item || first_line {
+            lines.push(std::mem::take(&mut current));
+            current = indent.to_string();
+            first_line = false;
+        }
+
+        let available = width.saturating_sub(current.chars().count());
+        if item_chars.len() <= available {
+            current.push_str(&item);
+            has_item = true;
+            continue;
+        }
+
+        let mut position = 0;
+        while position < item_chars.len() {
+            if current.chars().count() >= width {
+                lines.push(std::mem::take(&mut current));
+                current = indent.to_string();
+                if current.chars().count() >= width {
+                    current.clear();
+                }
+            }
+            let available = width.saturating_sub(current.chars().count());
+            if available == 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            let end = (position + available).min(item_chars.len());
+            let chunk: String = item_chars[position..end].iter().collect();
+            current.push_str(&chunk);
+            position = end;
+            if position < item_chars.len() {
+                lines.push(std::mem::take(&mut current));
+                current = indent.to_string();
+                if current.chars().count() >= width {
+                    current.clear();
+                }
+            }
+        }
+        has_item = true;
+    }
+
+    if has_item || !current.trim().is_empty() {
+        lines.push(current.trim_end().to_string());
+    }
+
+    let mut clamped = Vec::new();
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= width {
+            clamped.push(line);
+        } else {
+            for chunk in chars.chunks(width) {
+                clamped.push(chunk.iter().collect());
+            }
+        }
+    }
+    clamped
+}
+
 pub fn draw_with_modal(
     f: &mut Frame,
     state: &UiState,
@@ -63,24 +155,8 @@ fn draw_with_overlays(
     device: Option<&DeviceEditor>,
     picker: Option<&DevicePicker>,
 ) {
-    let status_height = if state.verbose_mode {
-        9 + u16::from(state.chatmix.is_some())
-    } else {
-        5
-    };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints(
-            [
-                Constraint::Length(3),
-                Constraint::Length(status_height),
-                Constraint::Min(3),
-                Constraint::Length(3),
-            ]
-            .as_ref(),
-        )
-        .split(f.area());
+    let area = f.area();
+    let status_inner_width = area.width.saturating_sub(4) as usize;
 
     // Title
     let title_text = if state.mode.is_test() {
@@ -95,7 +171,6 @@ fn draw_with_overlays(
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    f.render_widget(title, chunks[0]);
 
     // Battery status
     let battery_color = if state.battery_state == BatteryState::Charging {
@@ -138,6 +213,12 @@ fn draw_with_overlays(
             ),
             detail,
         )));
+        if let Some(voltage) = state.battery_voltage_mv {
+            battery_text.push(Line::from(Span::styled(
+                format!("  Voltage: {voltage} mV"),
+                detail,
+            )));
+        }
         battery_text.push(Line::from(Span::styled(
             format!(
                 "  Sidetone: {}   Level: {}/{}",
@@ -192,6 +273,9 @@ fn draw_with_overlays(
                 detail,
             )));
         }
+        for line in wrap_capabilities(&state.capabilities, status_inner_width) {
+            battery_text.push(Line::from(Span::styled(line, detail)));
+        }
     }
 
     if let Some(error) = &state.last_error {
@@ -200,6 +284,29 @@ fn draw_with_overlays(
             Style::default().fg(Color::Red),
         )]));
     }
+
+    let status_height = if state.verbose_mode {
+        ((battery_text.len() as u16) + 2)
+            .min(area.height.saturating_sub(11).max(3))
+            .min(area.height)
+    } else {
+        5
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints(
+            [
+                Constraint::Length(3),
+                Constraint::Length(status_height),
+                Constraint::Min(3),
+                Constraint::Length(3),
+            ]
+            .as_ref(),
+        )
+        .split(area);
+
+    f.render_widget(title, chunks[0]);
 
     let status_title = if state.verbose_mode {
         "Status — verbose"
@@ -1278,6 +1385,138 @@ mod tests {
 
         assert!(rendered.contains("Status — verbose"));
         assert_eq!(buffer.area().width, 40);
+    }
+
+    #[test]
+    fn verbose_mode_shows_battery_voltage_only_when_present_and_verbose() {
+        let mut state = state();
+        state.battery_voltage_mv = Some(3650);
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Voltage:"));
+
+        state.verbose_mode = true;
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Voltage: 3650 mV"));
+
+        state.battery_voltage_mv = None;
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Voltage:"));
+    }
+
+    #[test]
+    fn verbose_mode_shows_capabilities_and_omits_an_empty_list() {
+        let mut state = state();
+        state.verbose_mode = true;
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Capabilities"));
+
+        state.capabilities = vec![
+            "sidetone".to_string(),
+            "battery".to_string(),
+            "chatmix".to_string(),
+        ];
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Capabilities (3): sidetone, battery, chatmix"));
+    }
+
+    #[test]
+    fn verbose_mode_wraps_a_long_capability_list() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.battery_voltage_mv = Some(3650);
+        state.capabilities = [
+            "sidetone",
+            "battery",
+            "notification sound",
+            "lights",
+            "inactive time",
+            "chatmix",
+            "voice prompts",
+            "rotate to mute",
+            "equalizer preset",
+            "equalizer",
+            "parametric equalizer",
+            "microphone mute led brightness",
+            "microphone volume",
+            "volume limiter",
+            "bluetooth when powered on",
+            "bluetooth call volume",
+            "microphone noise filter",
+            "sidetone status",
+            "anc",
+            "anc startup mode",
+            "anc button modes",
+            "microphone attachment status",
+            "microphone mute status",
+            "headset volume",
+            "light color",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(rendered.contains("Capabilities (25):"));
+        assert!(rendered.contains("light color"));
+        assert!(rendered.contains("Voltage: 3650 mV"));
+        assert!(rendered.contains("Status — verbose"));
+    }
+
+    #[test]
+    fn wrap_capabilities_keeps_every_line_within_width() {
+        assert!(wrap_capabilities(&[], 40).is_empty());
+
+        let capabilities: Vec<String> = [
+            "sidetone",
+            "microphone mute led brightness",
+            "light color",
+            &"x".repeat(100),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        for width in [40, 20, 5, 1] {
+            let lines = wrap_capabilities(&capabilities, width);
+            assert!(!lines.is_empty(), "width {width}");
+            for line in &lines {
+                assert!(
+                    line.chars().count() <= width,
+                    "width {width}, line {line:?}"
+                );
+            }
+            let joined: String = lines
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>()
+                .join("")
+                .replace(' ', "");
+            assert!(joined.contains("sidetone"), "width {width}");
+            assert!(joined.contains("lightcolor"), "width {width}");
+            assert_eq!(joined.matches('x').count(), 100, "width {width}");
+        }
+    }
+
+    #[test]
+    fn verbose_mode_with_voltage_and_long_capabilities_is_stable_at_40x16() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.battery_voltage_mv = Some(3650);
+        state.chatmix = Some(64);
+        state.capabilities = (0..40)
+            .map(|index| format!("capability number {index} with a long name"))
+            .collect();
+
+        let buffer = render_buffer(&state, &KeyConfig::default(), 40, 16);
+        let rendered = buffer_to_string(&buffer);
+
+        assert_eq!(buffer.area().width, 40);
+        assert!(rendered.contains("Status — verbose"));
+        assert!(rendered.contains("Sidetone Level"));
+        assert!(rendered.contains("Dec-1"));
     }
 
     // -- configuration modal ----------------------------------------------
