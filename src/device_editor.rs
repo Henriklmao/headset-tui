@@ -15,9 +15,7 @@ use crate::equalizer::{
     EqualizerInfo, EqualizerMode, ParametricBand, ParametricKind, validate_equalizer_curve,
     validate_parametric_bands,
 };
-use crate::headset::{
-    AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX,
-};
+use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 /// Default shown for Bluetooth call volume when the cache has no value.
@@ -1871,8 +1869,11 @@ mod tests {
                 "notification sound".to_string(),
                 "voice prompts".to_string(),
                 "headset volume".to_string(),
+                "volume limiter".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -1930,8 +1931,11 @@ mod tests {
                 DeviceRow::NotificationSound,
                 DeviceRow::VoicePrompts,
                 DeviceRow::Volume,
+                DeviceRow::VolumeLimiter,
                 DeviceRow::Anc,
                 DeviceRow::EqualizerPreset,
+                DeviceRow::EqualizerCurve,
+                DeviceRow::ParametricEqualizer,
                 DeviceRow::MicVolume,
                 DeviceRow::NoiseFilter,
                 DeviceRow::RotateToMute,
@@ -2093,7 +2097,9 @@ mod tests {
         let before = editor.volume;
 
         for (key, expected_row) in [
+            (KeyCode::Down, Some(DeviceRow::VolumeLimiter)),
             (KeyCode::Down, Some(DeviceRow::Anc)),
+            (KeyCode::Up, Some(DeviceRow::VolumeLimiter)),
             (KeyCode::Up, Some(DeviceRow::Volume)),
             (KeyCode::Up, Some(DeviceRow::VoicePrompts)),
             (KeyCode::Down, Some(DeviceRow::Volume)),
@@ -2303,8 +2309,11 @@ mod tests {
             vec![
                 "lights".to_string(),
                 "headset volume".to_string(),
+                "volume limiter".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -2322,8 +2331,11 @@ mod tests {
             vec![
                 DeviceRow::Lights,
                 DeviceRow::Volume,
+                DeviceRow::VolumeLimiter,
                 DeviceRow::Anc,
                 DeviceRow::EqualizerPreset,
+                DeviceRow::EqualizerCurve,
+                DeviceRow::ParametricEqualizer,
                 DeviceRow::MicVolume,
                 DeviceRow::NoiseFilter,
                 DeviceRow::RotateToMute,

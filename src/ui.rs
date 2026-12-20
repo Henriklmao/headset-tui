@@ -2504,6 +2504,8 @@ mod tests {
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -2581,6 +2583,8 @@ mod tests {
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -2766,6 +2770,8 @@ mod tests {
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
                 "microphone volume".to_string(),
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
@@ -2803,6 +2809,81 @@ mod tests {
             );
         }
         assert!(!rendered.contains("Lights: Off"));
+    }
+
+    #[test]
+    fn device_modal_combined_rows_stay_stable_at_40x16_and_40x9() {
+        let capabilities = vec![
+            "lights".to_string(),
+            "light color".to_string(),
+            "notification sound".to_string(),
+            "voice prompts".to_string(),
+            "headset volume".to_string(),
+            "volume limiter".to_string(),
+            "anc".to_string(),
+            "equalizer preset".to_string(),
+            "equalizer".to_string(),
+            "parametric equalizer".to_string(),
+            "microphone volume".to_string(),
+            "microphone noise filter".to_string(),
+            "rotate to mute".to_string(),
+            "microphone mute led brightness".to_string(),
+            "inactive time".to_string(),
+            "bluetooth when powered on".to_string(),
+            "bluetooth call volume".to_string(),
+            "anc startup mode".to_string(),
+            "anc button modes".to_string(),
+            "microphone mute status".to_string(),
+            "microphone attachment status".to_string(),
+        ];
+        let mut editor =
+            DeviceEditor::new("Test Device", capabilities, Some(false), Some(true), false);
+        editor.equalizer_presets = vec!["flat".to_string()];
+        editor.equalizer_info = Some(crate::equalizer::EqualizerInfo::fallback(3));
+        editor.equalizer_preset_curves = vec![vec![0.0, 0.0, 0.0]];
+
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in [
+            "Lights: Off",
+            "Volume: 77/128",
+            "Volume limiter: Off",
+            "EQ preset: flat (1/1)",
+            "more down",
+            "Esc close",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        for _ in 0..9 {
+            editor.handle_key(key(KeyCode::Down));
+        }
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in ["Equalizer: flat", "Parametric EQ: not configured"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in ["Mic attached: yes", "more up", "Esc close"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        for height in [9, 16] {
+            let rendered = render_with_device(&state(), &editor, 40, height);
+            assert_eq!(rendered.lines().count(), usize::from(height));
+        }
+        let rendered = render_with_device(&state(), &editor, 40, 9);
+        assert!(rendered.contains("Mic attached"), "{rendered}");
+        assert!(rendered.contains("more up"), "{rendered}");
     }
 
     fn power_rows_editor() -> DeviceEditor {
