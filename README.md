@@ -1,373 +1,399 @@
+<div align="center">
+
+<img src="assets/icon.svg" alt="headset-tui logo" width="84" height="84" />
+
 # headset-tui
 
-[HeadsetControl](https://github.com/Sapd/HeadsetControl) integration for [Waybar](https://github.com/Alexays/Waybar).
+**Wireless headset battery indicator & interactive Linux headset TUI powered by HeadsetControl, with optional Waybar support**
 
-A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetControl features into Waybar. Shows wireless headphone battery status with colored icons and provides an interactive TUI for sidetone control.
+[![Release](https://img.shields.io/github/v/release/Henriklmao/headset-tui?style=flat-square&color=0891b2)](https://github.com/Henriklmao/headset-tui/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Henriklmao/headset-tui/rust.yml?style=flat-square&label=CI)](https://github.com/Henriklmao/headset-tui/actions/workflows/rust.yml)
+[![AUR](https://img.shields.io/aur/version/headset-tui?style=flat-square&color=1793d1)](https://aur.archlinux.org/packages/headset-tui)
+[![AUR git](https://img.shields.io/aur/version/headset-tui-git?style=flat-square&label=AUR%20git&color=1793d1)](https://aur.archlinux.org/packages/headset-tui-git)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
-![Screenshot of TUI interface](docs/TUI.png "Interactive TUI for sidetone control")
+Monitor wireless gaming headset battery status and control **sidetone, volume, ANC, equalizer presets, and RGB lights** from a fast **Rust + ratatui** terminal UI — standalone in any Linux terminal or optionally integrated into **Waybar** (Hyprland, Sway, River, and other Wayland compositors).
 
-> Only works with headphones supported by HeadsetControl. See: [the official repo](https://github.com/Sapd/HeadsetControl/tree/master?tab=readme-ov-file#supported-devices)
+[Features](#features) • [Screenshots](#screenshots) • [Installation](#installation) • [Waybar Setup](#waybar-setup) • [TUI & Controls](#interactive-tui--controls) • [CLI Reference](#cli-reference) • [Configuration](#configuration) • [Development](#development)
+
+<br />
+
+<img src="docs/TUI.png" alt="headset-tui interactive terminal UI showing wireless headset battery status, remaining time, and sidetone gauge" width="860" />
+
+</div>
+
+---
+
+## Overview
+
+**headset-tui** provides a fast, keyboard-driven frontend for [HeadsetControl](https://github.com/Sapd/HeadsetControl) in your Linux terminal — with optional **Waybar** integration. Instead of running one-off CLI commands to check battery percentage or adjust sidetone, you get:
+
+1. **An interactive terminal UI (TUI)** built with Rust and [ratatui](https://ratatui.rs/) for real-time battery monitoring, sidetone control, configurable presets, capability-aware device controls (lights, volume, ANC, equalizer presets, mic status), and in-app keybinding configuration.
+2. **Optional Waybar module support** with color-coded Nerd Font battery icons, rich multiline hover tooltips (device name, remaining battery time, time to full charge, and microphone mute state), scroll-wheel sidetone adjustment, and right-click sidetone toggling.
+
+> **Hardware support:** Works with all USB and wireless headsets supported by [HeadsetControl](https://github.com/Sapd/HeadsetControl#supported-devices) (including Corsair, SteelSeries, Logitech, HyperX, Razer, Roccat, and more). You can also try every feature without hardware using `--test`.
+
+---
 
 ## Features
 
-- **Battery Display** - Shows battery percentage with color-coded icons (green >50%, yellow 15-50%, red <15%) and optional remaining/full-charge time when reported by HeadsetControl
-- **Battery Time Details** - The TUI battery line appends the compact remaining time (`2h 24m left`) and the verbose panel lists `Remaining:`/`Full in:`; the Waybar tooltip is multiline with battery status, device name and available times
-- **Sidetone Control** - Interactive TUI to adjust sidetone levels (0-128); held
-  keys update the gauge immediately and send only the final level to the device
-- **Sidetone Presets** - Keys `1`-`5` jump to five configurable presets
-  (default `0, 32, 64, 96, 128`), editable in the config modal or `--config`
-- **CLI & Waybar Scroll** - `--increase`, `--decrease` and `--set-sidetone`
-  adjust the sidetone from scripts or Waybar scroll handlers
-- **Device Selection** - `--device VID:PID` or the `device` field in
-  `config.toml` selects a headset when several are connected; `--device`
-  overrides the config
-- **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
-- **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
-- **Device Controls** - Press `m` to open a capability-aware modal for lights,
-  volume, ANC and equalizer presets, plus read-only microphone status when the
-  headset reports it
-- **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
-  `Esc`, `?` or `Enter` close it
-- **Verbose Mode** - Press `v` to show the battery state, remaining/full time, sidetone source, mode, read-only chatmix (when reported) and key status
-- **Test Mode** - `--test` runs the whole tool against HeadsetControl's simulated device, no headset required
-- Automatically hidden from your waybar when no headphones are connected. Tui can still be launched from your terminal.
+- **Optional Waybar Battery Status & Tooltip** — Color-coded Nerd Font icon in Waybar (blue while charging, green >50%, yellow 15–50%, red <15%) with a multiline tooltip showing battery percentage, device name, remaining/full-charge time, and mic mute state. Automatically hides from Waybar when no headset is available.
+- **Interactive Sidetone Gauge (`0–128`)** — Smooth real-time adjustment with debounced device writes: held keys update the TUI immediately and send only the final level to your headset.
+- **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
+- **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set **volume** (`0–128`), cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
+- **Verbose Diagnostics (`v`)** — View battery state, active mode, sidetone support and source, remaining/full time, key status, and read-only **Chatmix** dial position when reported.
+- **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic key-help overlay.
+- **Waybar Scroll & Script CLI** — `--increase`, `--decrease`, `--set-sidetone`, and `--toggle-sidetone` for Waybar scroll handlers, keybindings, and automation scripts.
+- **Multi-Device Selection (`--device`)** — Target a specific headset by USB `VID:PID` via CLI flag or `config.toml` when multiple headsets are connected.
+- **Sidetone & State Persistence** — Remembers sidetone, lights, volume, ANC, and EQ preset locally across restarts for headsets that do not support hardware read-back (such as many Corsair models).
+- **Safe Waybar Installer** — `headset-tui --install-waybar-config` atomically updates `~/.config/waybar/config.jsonc` as your normal user and saves a `.bak` backup.
+- **Zero-Hardware Test Mode (`--test`)** — Run the TUI, CLI, and Waybar output against HeadsetControl's simulated device (`--test-device`) using isolated `.test` config and cache files.
 
-## Sidetone persistence
+---
 
-Many headsets (including several Corsair models) can only *write* the sidetone
-level: HeadsetControl reports `This headset doesn't support sidetone-status`
-when the level is read. The app therefore never depends on reading the level
-back:
+## Screenshots
 
-- If the headset can report its sidetone (HeadsetControl exposes a `sidetone`
-  object in `-o json`), that level is used and kept in sync.
-- Otherwise the app remembers the last level it set in
-  `~/.cache/headset-tui-sidetone-level` and applies it again when the TUI
-  starts, so the sidetone survives restarts and headset power cycles.
-- When neither is available, `default_sidetone` from the config is used.
+### Waybar Module & Hover Tooltip
 
-The Waybar toggle (`--toggle-sidetone`) uses `default_sidetone` when it is
-non-zero and falls back to the remembered level otherwise. The
-`--increase`, `--decrease` and `--set-sidetone` commands use the same
-precedence (reported level, then remembered level, then `default_sidetone`),
-persist successful writes and update the toggle state.
+<img src="docs/waybar-tooltip.png" alt="Waybar headset battery indicator module with multiline hover tooltip showing percentage, device name, remaining time, and microphone state" width="760" />
 
-Changing sidetone outside the app on a headset that cannot report it cannot be
-detected; setting it once through the app (or the Waybar toggle) makes that
-level the remembered one.
+### Interactive TUI Views
 
-If HeadsetControl does not report sidetone support at all, the TUI shows the
-sidetone controls as unavailable and never sends a sidetone write.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Device Controls Modal (<code>m</code>)</strong><br />
+      <sub>Lights, Volume, ANC, EQ presets, and Mic status</sub><br /><br />
+      <img src="docs/tui-device-controls.png" alt="headset-tui device controls modal showing Lights, Volume, ANC, Equalizer Preset, and Microphone status" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Verbose Status Mode (<code>v</code>)</strong><br />
+      <sub>Battery state, sidetone source, remaining time, and Chatmix</sub><br /><br />
+      <img src="docs/tui-verbose.png" alt="headset-tui verbose status panel showing battery state, sidetone source, remaining time, and Chatmix" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Configuration Editor (<code>c</code>)</strong><br />
+      <sub>Live key capture, duplicate swapping, and sidetone presets</sub><br /><br />
+      <img src="docs/tui-config.png" alt="headset-tui in-app configuration modal for editing default sidetone, presets, and keybindings" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Key Help Overlay (<code>?</code>)</strong><br />
+      <sub>Fixed shortcuts and current configured bindings</sub><br /><br />
+      <img src="docs/tui-help.png" alt="headset-tui dynamic key help overlay listing fixed shortcuts and configured keybindings" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## Requirements
+
+- **[HeadsetControl](https://github.com/Sapd/HeadsetControl)** installed and available in `PATH` (`headsetcontrol`) with udev permissions for your headset.
+- **A [Nerd Font](https://www.nerdfonts.com/)** configured in your terminal emulator (and Waybar, if used) to display the headset and battery icons (`󰋎`, `󰂄`, `󱊣`, `󱊢`, `󱊡`).
+- **Waybar** *(optional — only needed for status-bar integration; the TUI and CLI work standalone in any Linux terminal or desktop environment)*.
+
+---
 
 ## Installation
 
-Make sure that you have a [Nerdfont](https://www.nerdfonts.com/) installed and configured in Waybar to see the icons.
+### Arch Linux (AUR)
 
-### [AUR](https://aur.archlinux.org/packages/headset-tui-git)
+Install the stable release, pre-built binary, or latest `-git` package using your AUR helper:
 
 ```bash
+# Stable release (built from source)
+yay -S headset-tui
+
+# Pre-built binary
+yay -S headset-tui-bin
+
+# Latest development snapshot
 yay -S headset-tui-git
-# or
-paru -S headset-tui-git
 ```
 
-The package hook never modifies Waybar and never runs anything as root. After installation, add the module as your normal user:
+*(Works identically with `paru`.)*
+
+The AUR packages also install the desktop launcher (`headset-tui.desktop`) and application icons under `/usr/share`, and never touch your Waybar config as root. After installing, you can run `headset-tui` directly — or, if you use Waybar, optionally add the bar module as your normal user:
 
 ```bash
 headset-tui --install-waybar-config
 ```
 
-Then restart Waybar to apply the change. A backup of the edited config is saved next to it.
+Then restart or reload Waybar to apply the changes.
 
-The AUR packages also install a desktop launcher (`headset-tui.desktop`) and the application icons under `/usr/share`.
+### AppImage (Any Linux Distribution)
 
-### Manual Build
+Download the latest `headset-tui-v*.AppImage` from [GitHub Releases](https://github.com/Henriklmao/headset-tui/releases):
+
+```bash
+chmod +x headset-tui-v*.AppImage
+./headset-tui-v*.AppImage --help
+```
+
+Desktop entry (`headset-tui.desktop`) and icon assets (`headset-tui.png`, `headset-tui.svg`) are attached alongside each release.
+
+### Build from Source (Cargo)
+
+Requires a Rust toolchain (`cargo` / `rustc`).
 
 1. Clone the repository:
 
+   ```bash
+   git clone https://github.com/Henriklmao/headset-tui.git
+   cd headset-tui
+   ```
+
+2. Build the release binary:
+
+   ```bash
+   cargo build --release
+   ```
+
+3. Install system-wide:
+
+   ```bash
+   sudo install -Dm 755 target/release/headset-tui /usr/bin/headset-tui
+   # Optional: add Waybar module
+   headset-tui --install-waybar-config
+   ```
+
+   Alternatively, run `./install.sh` to build and install to `~/.local/bin/headset-tui` instead of `/usr/bin`.
+
+---
+
+## Waybar Setup
+
+> Waybar integration is **optional**. If you only want the interactive TUI or CLI controls, you can skip this section and launch `headset-tui` directly.
+
+### Automatic Setup (Recommended)
+
+Run the built-in config installer as your **normal user** (never with `sudo`):
+
 ```bash
-git clone https://github.com/Henriklmao/headset-tui.git
-cd headset-tui
+headset-tui --install-waybar-config
 ```
 
-2. Build with Cargo:
+- Searches `~/.config/waybar/` for `config.jsonc`, `config.json`, or `config`.
+- Adds `"custom/headsetcontrol"` and appends it to `"modules-right"` if missing.
+- Auto-detects `alacritty`, `kitty`, or `$TERMINAL` for `on-click`.
+- Writes atomically and keeps a `.bak` backup next to the edited file without restarting Waybar.
 
-```bash
-cargo build --release
-```
+*(In a source checkout, `./install-waybar-config.sh` wraps the same command.)*
 
-3. Install the binary:
+### Manual Configuration
 
-```bash
-sudo install -Dm 755 target/release/headset-tui /usr/bin/headset-tui
-```
-
-## Configuration
-
-### Waybar
-
-You can modify the position in your waybar manually here `~/.config/waybar/config.jsonc`:
-
-> The following can be added to your Waybar config by running `headset-tui --install-waybar-config` as your normal user (never with sudo). It edits the config atomically, keeps a `.bak` backup and does not restart Waybar. In a source checkout, `./install-waybar-config.sh` is a wrapper for the same command.
+Add `"custom/headsetcontrol"` to your `~/.config/waybar/config.jsonc`:
 
 ```jsonc
 {
-  "modules-right": ["custom/headsetcontrol"], # You can use modules-left or modules-center instead if you prefer.
+  // Place in modules-left, modules-center, or modules-right
+  "modules-right": ["custom/headsetcontrol"],
 
   "custom/headsetcontrol": {
-      "exec": "/home/$USER/.local/bin/headset-tui/headset-tui --waybar-status", #
-      "return-type": "json",
-      "interval": 10,
-      "format": "{text}",
-      "tooltip": true,
-      "on-click": "kitty /home/$USER/.local/bin/headset-tui/headset-tui", # You can set any terminal of your choice, however only kitty and alacritty are tested.
-      "on-right-click": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --toggle-sidetone &'",
-      "on-scroll-up": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --increase 1 &'",
-      "on-scroll-down": "bash -c '/home/$USER/.local/bin/headset-tui/headset-tui --decrease 1 &'"
-    },
+    "exec": "/usr/bin/headset-tui --waybar-status",
+    "return-type": "json",
+    "interval": 10,
+    "format": "{text}",
+    "tooltip": true,
+    "on-click": "kitty /usr/bin/headset-tui",
+    "on-right-click": "bash -c '/usr/bin/headset-tui --toggle-sidetone &'",
+    "on-scroll-up": "bash -c '/usr/bin/headset-tui --increase 1 &'",
+    "on-scroll-down": "bash -c '/usr/bin/headset-tui --decrease 1 &'"
+  }
 }
 ```
 
-The Waybar tooltip shows the existing glyph and battery status on its first
-line. When HeadsetControl provides them, extra lines list the device name, the
-estimated remaining time (`Remaining: 2h 24m left`) or time to full
-(`Full in: 45m`), and the microphone state (`Mic: muted` or `Mic: unmuted`);
-missing values are omitted.
+### Waybar CSS Classes & Battery Thresholds
 
-### Keybindings & Settings
+`headset-tui --waybar-status` returns JSON with semantic CSS classes so you can style `#custom-headsetcontrol` in `~/.config/waybar/style.css`:
 
-Configuration is automatically created at `~/.config/headset-tui/config.toml`.
+| Battery State / Condition | CSS Class | Icon Color | Tooltip Content |
+|---|---|---|---|
+| Charging | `headset-charging` | `#0066ff` | `󰂄 Charging` + device, time to full, mic state |
+| Good (`> 50%`) | `headset-good` | `#90ee90` | `󱊣 <level>%` + device, remaining time, mic state |
+| Medium (`15%–50%`) | `headset-medium` | `#ffff00` | `󱊢 <level>%` + device, remaining time, mic state |
+| Low (`< 15%`) | `headset-low` | `#ff0000` | `󱊡 <level>%` + device, remaining time, mic state |
+| Unavailable | `headset-unavailable` | *(hidden)* | Empty `text` (hidden from bar) |
+| Headset / mock not found | `headset-error` | `#ff0000` | `Headset not found` / `Test device not available` |
 
-To configure interactively, either:
+---
 
-- Run: `headset-tui --config`, which accepts the default sidetone, five
-  comma-separated presets (0-128 each) and canonical binding strings such as
-  `a`, `space`, `ctrl+n`, `enter`, `f5` or `?`.
-- Or press `c` inside the TUI. This opens a configuration modal without leaving
-  the interface:
-  - `↑`/`↓` or `Tab`/`Shift+Tab` select a row.
-  - Type a key while a binding row is selected to rebind it immediately, or
-    press `Enter` on a binding row to capture the next key; special keys,
-    function keys and `Ctrl+<key>` combinations are supported. `Esc` cancels
-    capture, and Alt/Super combinations are rejected.
-  - Binding a key that another action already uses swaps the two bindings.
-  - Type digits while the default sidetone row is selected, then `Enter` to
-    confirm.
-  - Select `Sidetone presets (1-5)` and type a digit (or press `Enter` to edit
-    the current list as comma-separated text such as `0,32,64,96,128`). Exactly
-    five values between 0 and 128 are required; `Enter` commits and `Esc`
-    cancels the edit.
-  - `F2` saves and closes; `Esc` cancels.
+## Interactive TUI & Controls
 
-Default keybindings:
-
-- **a/s** - Decrease sidetone by 1/10
-- **d/w** - Increase sidetone by 1/10
-- **f** - Set sidetone to full (128)
-- **e** - Set sidetone to none (0)
-- **c** - Open the configuration modal
-- **m** - Open the device controls modal
-- **?** - Show key help; the overlay closes with `Esc`, `?` or `Enter`
-- **v** - Toggle verbose mode (battery state, sidetone source, mode, read-only chatmix when reported, and whether the keys are customized)
-- **q/ESC** - Quit
-
-Fixed sidetone shortcuts, always available:
-
-- **← / h / -** - Decrease sidetone by 1
-- **→ / l / +** - Increase sidetone by 1
-- **↓ / j** - Decrease sidetone by 10
-- **↑ / k** - Increase sidetone by 10
-- **1–5** - Set sidetone to preset 1–5 (default `0, 32, 64, 96, 128`)
-
-`h`, `j`, `k`, `l`, `+`, `-`, and `1`–`5` are reserved for these shortcuts and
-cannot be assigned to another action. Keybindings must also be unique; both the
-configuration modal and the `--config` dialog reject a key that is already in
-use.
-
-Presets are stored in `config.toml` as `presets = [0, 32, 64, 96, 128]`.
-Hand-edited values above 128 are clamped to 128 when the preset is applied.
-The device controls shortcut is stored as `keys.device` (default `m`); older
-config files without it keep working and default to `m`.
-
-### Device Controls Modal
-
-Press `m` to open the device controls modal. It shows the device name and only
-the rows the connected headset supports:
-
-- `Lights: On` / `Lights: Off` when the `lights` capability is reported;
-  `Enter` or `Space` toggles the lights and writes the new state.
-- `Volume: <value>/128` when the `headset volume` capability is reported or a
-  volume reading is present. `Enter` starts a digit edit (0-128, `Enter`
-  confirms, `Esc` cancels the edit).
-  Values above 128 are rejected with a message. A device volume reading takes
-  precedence over the locally remembered value in the display.
-- `ANC: Off` / `ANC: Noise cancelling` / `ANC: Ambient` when the `anc`
-  capability is reported; `Enter` or `Space` cycles `0 -> 1 -> 2 -> 0` and
-  writes the selected mode.
-- `EQ preset: <Name> (i/N)` when the `equalizer preset` capability is
-  reported; `Enter` or `Space` cycles through the presets and writes the
-  selected index. Preset names come from `equalizer_presets` in `-p` index
-  order, falling back to `Preset 1..N` when the device reports no names.
-- `Mic: muted` / `Mic: unmuted` when microphone mute status is reported or the
-  `microphone mute status` capability is present (read-only).
-- `Mic attached: yes` / `Mic attached: no` when attachment status is reported
-  or the `microphone attachment status` capability is present (read-only).
-
-Chatmix is read-only in HeadsetControl (it reports the physical dial position);
-when reported it is shown in the verbose status panel instead of the modal.
-
-Use `↑`/`↓`, `Tab`/`Shift+Tab` to move between rows, `Home`/`End` to jump, and
-`Esc` to close the modal. Arrow keys always move the selection, so the list
-stays scrollable on every row. Values that did not change are
-not written to the device. Devices without any available controls show
-`No device controls available`. Write errors are shown in the modal and on the
-main screen, the remembered value stays unchanged, and status refreshes pause
-while the modal owns the keyboard.
-
-Lights, volume, ANC and equalizer presets have no reliable read-back from
-HeadsetControl, so the app caches the values it set. Lights use
-`~/.cache/headset-tui-lights-state` (`.test` suffix in test mode; a missing
-file means off). Volume, ANC and equalizer preset are stored together in
-`~/.cache/headset-tui-device-state` as TOML with optional `volume`, `anc` and
-`equalizer_preset` fields; a missing or corrupt file falls back to defaults.
-Both cache files are updated only after a successful write, and failed writes
-leave the remembered values unchanged. Many headsets, including the Corsair
-HS70 and several other Corsair models, only support lights and microphone
-status; unsupported controls are simply not shown.
-
-To preselect a headset, add its USB vendor and product ID to `config.toml`:
-
-```toml
-device = "1038:12ad"
-```
-
-Each ID is hex with 1-4 digits and an optional `0x` prefix (`"0x1038:0x12ad"`
-also works). The `--device` command line option overrides this setting for a
-single run without changing the file.
-
-The help overlay is built from the current configuration plus the fixed
-shortcuts above and the current preset values, so rebound keys are shown with
-their new bindings. In the TUI footer, the compact shortcut line still fits a
-100-column terminal.
-
-## Usage
-
-Launch the interactive TUI:
-
-> Same as left click on the waybar symbol, but you can also run it directly in the terminal.
+Launch the TUI directly from any terminal (or by left-clicking the Waybar icon):
 
 ```bash
 headset-tui
 ```
 
-Get battery status for Waybar:
+### Default Keybindings
 
-> This prints the exact output thats routed into your waybar
+| Key | Action | Config Key |
+|---|---|---|
+| `a` / `s` | Decrease sidetone by `1` / `10` | `keys.dec1` / `keys.dec10` |
+| `d` / `w` | Increase sidetone by `1` / `10` | `keys.inc1` / `keys.inc10` |
+| `f` / `e` | Set sidetone to full (`128`) / none (`0`) | `keys.full` / `keys.none` |
+| `m` | Open Device Controls modal | `keys.device` |
+| `v` | Toggle Verbose mode (state, times, Chatmix) | `keys.verbose` |
+| `c` | Open Configuration modal | `keys.config` |
+| `?` | Show dynamic Key Help overlay | `keys.help` |
+| `q` / `Esc` | Quit | `keys.quit` (`Esc` always quits main view) |
+
+### Fixed Sidetone Shortcuts (Always Active)
+
+| Key | Action |
+|---|---|
+| `←` / `h` / `-` | Decrease sidetone by `1` |
+| `→` / `l` / `+` | Increase sidetone by `1` |
+| `↓` / `j` | Decrease sidetone by `10` |
+| `↑` / `k` | Increase sidetone by `10` |
+| `1` – `5` | Jump to sidetone presets 1–5 (default `0, 32, 64, 96, 128`) |
+
+> Keys `h`, `j`, `k`, `l`, `+`, `-`, and `1`–`5` are reserved for fixed shortcuts and cannot be assigned to other actions.
+
+### Device Controls Modal (`m`)
+
+Shows the connected headset name and only the controls and sensors supported by that device:
+
+- **Lights (`On` / `Off`)**: Press `Enter` or `Space` to toggle LEDs.
+- **Volume (`0–128`)**: Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels). Prefers a live reading from the device when reported.
+- **ANC (`Off` / `Noise cancelling` / `Ambient`)**: Press `Enter` or `Space` to cycle modes.
+- **Equalizer Preset (`<Name> (i/N)`)**: Press `Enter` or `Space` to cycle reported preset names (falls back to `Preset 1..N`).
+- **Microphone Status (read-only)**: Displays `Mic: muted` / `Mic: unmuted` and `Mic attached: yes` / `no` when reported.
+- **Chatmix (read-only)**: Displayed in Verbose mode (`v`) when reported.
+
+Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal is open.
+
+---
+
+## CLI Reference
+
+| Command / Flag | Description |
+|---|---|
+| `headset-tui` | Launch the interactive TUI |
+| `--waybar-status` | Print single-line Waybar JSON (`text`, `class`, `tooltip`) |
+| `--toggle-sidetone` | Toggle sidetone between `0` and `default_sidetone` / remembered level |
+| `--increase [N]` | Increase sidetone by `N` (`1–128`, default `1`; `--increase=N` supported) |
+| `--decrease [N]` | Decrease sidetone by `N` (`1–128`, default `1`; `--decrease=N` supported) |
+| `--set-sidetone <N>` | Set absolute sidetone level (`0–128`; `--set-sidetone=N` supported) |
+| `--device <VID:PID>` | Target a specific headset by hex USB ID (e.g. `1038:12ad` or `0x1038:0x12ad`) |
+| `--config` | Run interactive terminal configuration wizard |
+| `--install-waybar-config` | Safely add `"custom/headsetcontrol"` to your Waybar config |
+| `--test` | Run against HeadsetControl's simulated device (`--test-device`) |
+| `-h`, `--help` | Show CLI usage and exit |
+
+Unknown arguments, conflicting commands, invalid ranges, and conflicting `--device` values exit with code **2** instead of silently opening the TUI, making typos in Waybar `exec` lines immediately visible.
+
+### CLI Examples
 
 ```bash
+# Waybar status JSON
 headset-tui --waybar-status
-```
 
-Adjust sidetone from the command line (for Waybar scroll handlers, media keys
-or scripts):
+# Adjust sidetone from scripts or media keys
+headset-tui --increase 5
+headset-tui --decrease=10
+headset-tui --set-sidetone 64
 
-```bash
-headset-tui --increase        # Increase by 1 (same as --increase 1)
-headset-tui --increase 5      # Increase by 5 (valid range 1-128)
-headset-tui --decrease 10     # Decrease by 10 (valid range 1-128)
-headset-tui --set-sidetone 64 # Set an absolute level (valid range 0-128)
-```
-
-The `=` form works as well (`--increase=5`, `--set-sidetone=64`). Values are
-clamped to 0-128, an unchanged level exits successfully without writing the
-device, and devices without sidetone support are never written to. Invalid or
-missing values exit with code 2.
-
-Select a specific headset when several are connected:
-
-```bash
+# Target one specific headset when multiple are connected
 headset-tui --device 1038:12ad --waybar-status
 headset-tui --device 0x1038:0x12ad --set-sidetone 64
 ```
 
-`--device` works with every command, also accepts the `--device=VID:PID` form,
-and overrides the `device` field in `config.toml`. The vendor and product IDs
-are hex values with 1-4 digits each; repeating the same device is harmless,
-while different values are rejected with exit code 2.
+---
 
-Show all options:
+## Configuration
 
-```bash
-headset-tui --help
+Configuration is stored at `~/.config/headset-tui/config.toml` and created automatically on first run.
+
+Edit it in three ways:
+1. **Inside the TUI** — Press `c` to open the Configuration modal (`↑`/`↓` or `Tab`/`Shift+Tab` to navigate, type a key or press `Enter` to capture `Space`/`Enter`/`F5`/`Ctrl+<key>`, `F2` to save, `Esc` to cancel; assigning a key already used by another action swaps both bindings).
+2. **CLI wizard** — Run `headset-tui --config`.
+3. **Manually** — Edit `~/.config/headset-tui/config.toml`:
+
+```toml
+default_sidetone = 64
+presets = [0, 32, 64, 96, 128]
+device = "1038:12ad" # Optional USB VID:PID (1-4 hex digits each, optional 0x prefix)
+
+[keys]
+dec1 = "a"
+dec10 = "s"
+inc1 = "d"
+inc10 = "w"
+full = "f"
+none = "e"
+config = "c"
+device = "m"
+verbose = "v"
+help = "?"
+quit = "q"
 ```
 
-## Testing without a headset
+---
 
-`--test` runs the whole tool simulated, so any feature can be tried without
-hardware and without touching your real setup. It works with every command and
-in any position:
+## Sidetone Persistence & Caching
+
+Many headsets (including several Corsair models) support *writing* sidetone, lights, volume, ANC, or EQ presets, but do not expose readable status back through HeadsetControl. `headset-tui` handles this transparently:
+
+1. **Readable hardware state**: When HeadsetControl reports a `sidetone` or `headset_volume` object in `-o json`, the live device value is used and synced.
+2. **Local state fallback**: Otherwise, `headset-tui` remembers the last successful value it wrote and restores sidetone on TUI startup:
+   - `~/.cache/headset-tui-sidetone-level` — last set sidetone level
+   - `~/.cache/headset-tui-sidetone-state` — Waybar `--toggle-sidetone` state
+   - `~/.cache/headset-tui-lights-state` — last lights state (missing = off)
+   - `~/.cache/headset-tui-device-state` — TOML cache for `volume`, `anc`, and `equalizer_preset`
+3. **Safety guard**: Devices without sidetone support are never written to, and failed writes leave cached state unchanged.
+
+---
+
+## Testing Without a Headset
+
+Pass `--test` anywhere on the command line to run against HeadsetControl's simulated device (`--test-device`) without touching your real config or cache:
 
 ```bash
-headset-tui --test                    # TUI with the simulated device
-headset-tui --test --waybar-status    # Waybar JSON from the simulated device
-headset-tui --toggle-sidetone --test  # Toggle sidetone on the simulated device
-headset-tui --increase 5 --test       # Adjust sidetone on the simulated device
-headset-tui --config --test           # Edit the test configuration
+headset-tui --test                    # Launch TUI with simulated device
+headset-tui --test --waybar-status    # Print Waybar JSON for simulated device
+headset-tui --toggle-sidetone --test  # Toggle sidetone on simulated device
+headset-tui --increase 5 --test       # Adjust sidetone on simulated device
+headset-tui --config --test           # Edit isolated test config
 ```
 
-What `--test` changes:
-
-| | Normal | `--test` |
+| File / Target | Normal Mode | `--test` Mode |
 |---|---|---|
-| Headset | real device | HeadsetControl mock (`--test-device`) |
+| Headset | Real hardware | HeadsetControl mock (`--test-device`) |
 | Config | `~/.config/headset-tui/config.toml` | `~/.config/headset-tui/config.test.toml` |
-| Sidetone toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
-| Last set sidetone | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
+| Toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
+| Sidetone level | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
 | Lights state | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
-| Device state (volume, ANC, EQ preset) | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
+| Device state | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
 
-The mock device reports a battery level of 42%, advertises sidetone support
-(including a readable sidetone level of 85), reports volume 77 plus four named
-equalizer presets, and does not keep modifications between invocations, so the
-TUI starts from the values reported by the mock.
+- Requires a `headsetcontrol` build supporting `--test-device` (listed under `ADVANCED` in `headsetcontrol --help-all`).
+- If real headsets are connected alongside the mock device, `headset-tui --test` automatically picks the mock device ID (e.g. `f00b:a00c`) unless `--device` or `device` in `config.test.toml` overrides it.
 
-Notes:
-
-- `--test` requires a HeadsetControl build that ships `--test-device`
-  (`headsetcontrol --help-all` lists it under `ADVANCED`).
-- `--test-device` can list the mock device together with real headsets, in
-  which case HeadsetControl rejects writes without `-d` ("Multiple devices").
-  Without an explicit `--device` (or `device` in `config.test.toml`), the app
-  reads the mock ID from the first status device (for example `f00b:a00c`) and
-  passes `-d f00b:a00c` to subsequent commands. Use `--device` to pick another
-  device explicitly in test mode as well.
-- The interactive config dialog (`--config --test` and the `c` key inside the
-  TUI) edits the test config, so experiments never leak into your real
-  keybindings or default sidetone.
-- Unknown arguments and conflicting commands are rejected with exit code 2
-  instead of silently starting the TUI, which keeps typos in a Waybar `exec`
-  visible.
+---
 
 ## Development
 
-The code is split into small modules so everything can be exercised without a
-headset:
+Hardware communication sits behind the `Headset` trait, allowing the entire UI and CLI to be tested deterministically with `headset::mock::MockHeadset`.
 
 | Module | Responsibility |
 |---|---|
-| `src/cli.rs` | argument parsing, `Mode` (normal/test), help text |
-| `src/headset.rs` | HeadsetControl protocol, `Headset` trait and the real backend |
-| `src/waybar.rs` | Waybar JSON output |
-| `src/app.rs` | UI state, key actions, sidetone toggle persistence |
-| `src/config.rs` | config/state paths, reading/writing TOML, config dialog |
-| `src/keybinding.rs` | canonical key binding strings (`a`, `space`, `ctrl+n`, `f5`) |
-| `src/input.rs` | key events to actions |
-| `src/config_editor.rs` | configuration modal state and key handling |
-| `src/device_editor.rs` | device controls modal state and key handling |
-| `src/ui.rs` | ratatui rendering |
-| `src/main.rs` | wiring and the terminal event loop |
+| `src/cli.rs` | Argument parsing, `Mode` (`Normal`/`Test`), help output |
+| `src/headset.rs` | HeadsetControl JSON protocol, `Headset` trait, real & mock backends |
+| `src/waybar.rs` | Waybar JSON formatting, battery thresholds, multiline tooltips |
+| `src/waybar_config.rs` | Safe, atomic JSONC Waybar config installer |
+| `src/app.rs` | UI state, debounced sidetone writes, toggle & state persistence |
+| `src/config.rs` | Config/cache paths, TOML serialization, `--config` wizard |
+| `src/keybinding.rs` | Canonical keybinding parsing (`a`, `space`, `ctrl+n`, `f5`, `?`) |
+| `src/input.rs` | Terminal key events to application actions |
+| `src/config_editor.rs` | In-TUI configuration modal state & key capture |
+| `src/device_editor.rs` | Capability-aware device controls modal state |
+| `src/ui.rs` | `ratatui` layout, gauges, overlays, and modals |
+| `src/main.rs` | Entry point, CLI dispatch, and terminal event loop |
 
-Run the test suite and lints:
+Run tests, clippy, and formatting checks:
 
 ```bash
 cargo test
@@ -375,5 +401,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Device access sits behind the `Headset` trait, so tests use
-`headset::mock::MockHeadset` instead of invoking `headsetcontrol`.
+---
+
+## License
+
+Licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
