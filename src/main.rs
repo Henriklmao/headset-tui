@@ -577,6 +577,7 @@ fn run_app(
                                     .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
+                                active.finish_write();
                             }
                             Err(message) => {
                                 active.message = Some(message.clone());
@@ -603,6 +604,7 @@ fn run_app(
                                     .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
+                                active.finish_write();
                             }
                             Err(message) => {
                                 active.message = Some(message.clone());
