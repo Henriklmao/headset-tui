@@ -899,6 +899,7 @@ mod tests {
             volume: Some(30),
             anc: Some(AncMode::Ambient),
             equalizer_preset: Some(2),
+            lights_on: None,
         };
         state.equalizer_presets =
             vec!["flat".to_string(), "bass".to_string(), "treble".to_string()];

@@ -2,9 +2,12 @@
 
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
-use crate::headset::{AncMode, BatteryState, Headset, HeadsetError, HeadsetStatus, SIDETONE_MAX};
+use crate::headset::{
+    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, SIDETONE_MAX,
+};
 use crate::input::Action;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,6 +25,38 @@ pub struct DeviceState {
     pub anc: Option<AncMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub equalizer_preset: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lights_on: Option<bool>,
+}
+
+/// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
+pub fn device_key(device: Option<DeviceId>) -> String {
+    device
+        .map(|device| device.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Per-device cache persisted as `[devices."vid:pid"]` tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceStates {
+    pub devices: BTreeMap<String, DeviceState>,
+}
+
+impl DeviceStates {
+    /// Cached state for `device`, if any.
+    pub fn get(&self, device: Option<DeviceId>) -> Option<&DeviceState> {
+        self.devices.get(&device_key(device))
+    }
+
+    /// Mutable cached state for `device`, creating an empty entry when missing.
+    pub fn entry(&mut self, device: Option<DeviceId>) -> &mut DeviceState {
+        self.devices.entry(device_key(device)).or_default()
+    }
+
+    fn remove(&mut self, device: Option<DeviceId>) {
+        self.devices.remove(&device_key(device));
+    }
 }
 
 /// Quiet period after the last sidetone change before it is written.
@@ -111,7 +146,11 @@ pub struct UiState {
     pub time_to_empty_min: Option<u32>,
     /// Estimated minutes until the battery is full, when reported.
     pub time_to_full_min: Option<u32>,
+    /// Battery voltage in millivolts, when reported.
+    pub battery_voltage_mv: Option<u32>,
     pub device_name: String,
+    /// USB vendor/product ID reported by HeadsetControl, when present.
+    pub device_id: Option<DeviceId>,
     pub has_sidetone: bool,
     /// Whether the level shown was read from the device instead of remembered.
     pub sidetone_reported: bool,
@@ -149,7 +188,9 @@ impl UiState {
             battery_state: BatteryState::Unavailable,
             time_to_empty_min: None,
             time_to_full_min: None,
+            battery_voltage_mv: None,
             device_name: String::new(),
+            device_id: None,
             has_sidetone: true,
             sidetone_reported: false,
             verbose_mode: false,
@@ -200,10 +241,12 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
     match result {
         Ok(status) => {
             state.device_name = status.device_name;
+            state.device_id = status.device_id;
             state.battery = Some(status.battery_level);
             state.battery_state = status.battery_state;
             state.time_to_empty_min = status.time_to_empty_min;
             state.time_to_full_min = status.time_to_full_min;
+            state.battery_voltage_mv = status.battery_voltage_mv;
             state.has_sidetone = status.has_sidetone;
             state.sidetone_reported = status.sidetone_level.is_some();
             state.capabilities = status.capabilities;
@@ -221,10 +264,12 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             }
         }
         Err(_) => {
+            state.device_id = None;
             state.battery = None;
             state.battery_state = BatteryState::Unavailable;
             state.time_to_empty_min = None;
             state.time_to_full_min = None;
+            state.battery_voltage_mv = None;
             state.device_name = "Unknown Device".to_string();
             state.has_sidetone = false;
             state.sidetone_reported = false;
@@ -466,65 +511,124 @@ pub fn save_toggle_state(path: &Path, on: bool) -> io::Result<()> {
     std::fs::write(path, if on { "on" } else { "off" })
 }
 
-/// Read the locally remembered lights state; a missing or invalid file is off.
+/// Read the legacy locally remembered lights state; a missing or invalid file is off.
+///
+/// The legacy `headset-tui-lights-state` file is only read as a fallback for
+/// existing caches and is no longer written.
 pub fn lights_state(path: &Path) -> bool {
     toggle_state(path)
 }
 
-/// Persist the locally remembered lights state.
-pub fn save_lights_state(path: &Path, on: bool) -> io::Result<()> {
-    save_toggle_state(path, on)
+/// Merge the legacy lights state into the active device's cache entry.
+///
+/// When the active device has no `lights_on` value yet but the legacy file
+/// exists, its value is copied into `states` so the next successful cache save
+/// persists it in the per-device format. Returns the effective lights state.
+pub fn apply_legacy_lights(
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    legacy_path: &Path,
+) -> bool {
+    let state = states.entry(device);
+
+    if state.lights_on.is_none() && legacy_path.exists() {
+        state.lights_on = Some(lights_state(legacy_path));
+    }
+
+    state.lights_on.unwrap_or(false)
 }
 
 /// Write the lights state from the device modal and persist it on success.
 ///
 /// On a backend failure the cache file is left untouched. The returned error
 /// text is suitable for the modal message and `last_error`.
-pub fn write_lights(headset: &dyn Headset, on: bool, lights_path: &Path) -> Result<(), String> {
+pub fn write_lights(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
     headset.set_lights(on).map_err(|err| err.to_string())?;
-    save_lights_state(lights_path, on).map_err(|err| format!("could not save lights state: {err}"))
+
+    let previous = states.get(device).copied();
+    states.entry(device).lights_on = Some(on);
+    commit_device_states(path, states, device, previous)
 }
 
-/// Read the locally remembered device state; a missing or corrupt file yields
-/// defaults. Out-of-range volume values are clamped to the protocol maximum.
-pub fn load_device_state(path: &Path) -> DeviceState {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return DeviceState::default();
-    };
-    let Ok(mut state) = toml::from_str::<DeviceState>(&text) else {
-        return DeviceState::default();
-    };
-
+fn sanitize_device_state(state: &mut DeviceState) {
     if let Some(volume) = state.volume {
         state.volume = Some(volume.min(SIDETONE_MAX));
     }
-
-    state
 }
 
-/// Persist the locally remembered device state, creating its directory when
-/// missing.
-pub fn save_device_state(path: &Path, state: &DeviceState) -> io::Result<()> {
+/// Read the per-device cache.
+///
+/// Both the current `[devices."vid:pid"]` format and the old flat
+/// `volume`/`anc`/`equalizer_preset` format are accepted. A flat file is
+/// migrated into `active_device`'s entry at load time. Missing or corrupt
+/// files yield an empty cache. Out-of-range volumes are clamped.
+pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> DeviceStates {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return DeviceStates::default();
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+        return DeviceStates::default();
+    };
+    let Some(table) = value.as_table() else {
+        return DeviceStates::default();
+    };
+
+    if table.contains_key("devices") {
+        let Ok(mut states) = toml::from_str::<DeviceStates>(&text) else {
+            return DeviceStates::default();
+        };
+        for state in states.devices.values_mut() {
+            sanitize_device_state(state);
+        }
+        return states;
+    }
+
+    let Ok(mut state) = toml::from_str::<DeviceState>(&text) else {
+        return DeviceStates::default();
+    };
+    sanitize_device_state(&mut state);
+
+    let mut states = DeviceStates::default();
+    if state != DeviceState::default() {
+        states.devices.insert(device_key(active_device), state);
+    }
+    states
+}
+
+/// Persist the per-device cache, creating its directory when missing.
+pub fn save_device_states(path: &Path, states: &DeviceStates) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let content = toml::to_string(state).map_err(io::Error::other)?;
+    let content = toml::to_string(states).map_err(io::Error::other)?;
 
     std::fs::write(path, content)
 }
 
-/// Persist `state` after a device write, restoring the previous value when the
-/// cache cannot be written.
-fn commit_device_state(
+/// Persist `states` after a device write, restoring the previous device entry
+/// when the cache cannot be written.
+fn commit_device_states(
     path: &Path,
-    state: &mut DeviceState,
-    previous: DeviceState,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    previous: Option<DeviceState>,
 ) -> Result<(), String> {
-    match save_device_state(path, state) {
+    match save_device_states(path, states) {
         Ok(()) => Ok(()),
         Err(err) => {
-            *state = previous;
+            match previous {
+                Some(previous) => {
+                    states.devices.insert(device_key(device), previous);
+                }
+                None => states.remove(device),
+            }
             Err(format!("could not save device state: {err}"))
         }
     }
@@ -534,29 +638,31 @@ fn commit_device_state(
 pub fn write_volume(
     headset: &dyn Headset,
     level: u8,
-    state: &mut DeviceState,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
     path: &Path,
 ) -> Result<(), String> {
     let level = level.min(SIDETONE_MAX);
     headset.set_volume(level).map_err(|err| err.to_string())?;
 
-    let previous = *state;
-    state.volume = Some(level);
-    commit_device_state(path, state, previous)
+    let previous = states.get(device).copied();
+    states.entry(device).volume = Some(level);
+    commit_device_states(path, states, device, previous)
 }
 
 /// Write an ANC mode from the device modal and persist it on success.
 pub fn write_anc(
     headset: &dyn Headset,
     mode: AncMode,
-    state: &mut DeviceState,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
     path: &Path,
 ) -> Result<(), String> {
     headset.set_anc(mode).map_err(|err| err.to_string())?;
 
-    let previous = *state;
-    state.anc = Some(mode);
-    commit_device_state(path, state, previous)
+    let previous = states.get(device).copied();
+    states.entry(device).anc = Some(mode);
+    commit_device_states(path, states, device, previous)
 }
 
 /// Write an equalizer preset index from the device modal and persist it on
@@ -564,16 +670,17 @@ pub fn write_anc(
 pub fn write_equalizer_preset(
     headset: &dyn Headset,
     preset: u8,
-    state: &mut DeviceState,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
     path: &Path,
 ) -> Result<(), String> {
     headset
         .set_equalizer_preset(preset)
         .map_err(|err| err.to_string())?;
 
-    let previous = *state;
-    state.equalizer_preset = Some(preset);
-    commit_device_state(path, state, previous)
+    let previous = states.get(device).copied();
+    states.entry(device).equalizer_preset = Some(preset);
+    commit_device_states(path, states, device, previous)
 }
 
 #[cfg(test)]
@@ -649,6 +756,8 @@ mod tests {
         assert_eq!(state.battery_state, BatteryState::Unavailable);
         assert_eq!(state.time_to_empty_min, None);
         assert_eq!(state.time_to_full_min, None);
+        assert_eq!(state.battery_voltage_mv, None);
+        assert_eq!(state.device_id, None);
         assert_eq!(state.device_name, "");
         assert!(state.has_sidetone);
         assert!(!state.sidetone_reported);
@@ -729,6 +838,47 @@ mod tests {
 
         assert_eq!(state.time_to_empty_min, None);
         assert_eq!(state.time_to_full_min, None);
+    }
+
+    #[test]
+    fn apply_status_copies_device_id_and_battery_voltage() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.device_id = Some(DeviceId::new(0xf00b, 0xa00c));
+        status.battery_voltage_mv = Some(3650);
+
+        apply_status(&mut state, Ok(status));
+
+        assert_eq!(state.device_id, Some(DeviceId::new(0xf00b, 0xa00c)));
+        assert_eq!(state.battery_voltage_mv, Some(3650));
+    }
+
+    #[test]
+    fn apply_status_replaces_missing_device_id_and_voltage_with_none() {
+        let mut state = ui_state(10);
+        let mut device_status = status(true);
+        device_status.device_id = Some(DeviceId::new(0xf00b, 0xa00c));
+        device_status.battery_voltage_mv = Some(3650);
+        apply_status(&mut state, Ok(device_status));
+
+        apply_status(&mut state, Ok(status(true)));
+
+        assert_eq!(state.device_id, None);
+        assert_eq!(state.battery_voltage_mv, None);
+    }
+
+    #[test]
+    fn apply_status_error_clears_device_id_and_battery_voltage() {
+        let mut state = ui_state(10);
+        let mut status = status(true);
+        status.device_id = Some(DeviceId::new(0xf00b, 0xa00c));
+        status.battery_voltage_mv = Some(3650);
+        apply_status(&mut state, Ok(status));
+
+        apply_status(&mut state, Err(HeadsetError::NoDevice));
+
+        assert_eq!(state.device_id, None);
+        assert_eq!(state.battery_voltage_mv, None);
     }
 
     #[test]
@@ -941,6 +1091,7 @@ mod tests {
             volume: Some(40),
             anc: Some(AncMode::Ambient),
             equalizer_preset: Some(2),
+            lights_on: None,
         };
         let mut status = status(true);
         status.volume = Some(55);
@@ -1006,90 +1157,150 @@ mod tests {
     }
 
     #[test]
-    fn save_lights_state_round_trips_and_creates_directories() {
+    fn write_lights_calls_the_backend_and_persists_in_per_device_cache() {
         let dir = temp_dir();
-        let path = dir.path().join("nested").join("lights");
-
-        save_lights_state(&path, true).unwrap();
-        assert_eq!(read(&path), "on");
-        assert!(lights_state(&path));
-
-        save_lights_state(&path, false).unwrap();
-        assert_eq!(read(&path), "off");
-        assert!(!lights_state(&path));
-    }
-
-    #[test]
-    fn write_lights_calls_the_backend_and_persists_success() {
-        let dir = temp_dir();
-        let path = dir.path().join("lights");
+        let path = dir.path().join("device-state");
         let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
 
-        write_lights(&headset, true, &path).unwrap();
+        write_lights(&headset, true, &mut states, device, &path).unwrap();
 
         assert_eq!(*headset.lights_calls.borrow(), vec![true]);
-        assert_eq!(read(&path), "on");
+        assert_eq!(states.get(device).unwrap().lights_on, Some(true));
+        let cached = load_device_states(&path, device);
+        assert_eq!(cached.get(device).unwrap().lights_on, Some(true));
     }
 
     #[test]
     fn write_lights_backend_failure_leaves_the_cache_unchanged() {
         let dir = temp_dir();
-        let path = dir.path().join("lights");
-        std::fs::write(&path, "off").unwrap();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).lights_on = Some(false);
+        save_device_states(&path, &states).unwrap();
+        let before = read(&path);
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
 
-        let error = write_lights(&headset, true, &path).unwrap_err();
+        let error = write_lights(&headset, true, &mut states, device, &path).unwrap_err();
 
         assert!(error.contains("headsetcontrol exited with status 1"));
         assert_eq!(*headset.lights_calls.borrow(), vec![true]);
-        assert_eq!(read(&path), "off");
+        assert_eq!(states.get(device).unwrap().lights_on, Some(false));
+        assert_eq!(read(&path), before);
     }
 
     #[test]
     fn write_lights_missing_cache_is_not_created_on_failure() {
         let dir = temp_dir();
-        let path = dir.path().join("lights");
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
+        let mut states = DeviceStates::default();
 
-        assert!(write_lights(&headset, true, &path).is_err());
+        assert!(write_lights(&headset, true, &mut states, device, &path).is_err());
         assert!(!path.exists());
+        assert!(states.devices.is_empty());
+    }
+
+    #[test]
+    fn legacy_lights_file_is_used_as_fallback_and_persisted_on_next_save() {
+        let dir = temp_dir();
+        let legacy = dir.path().join("headset-tui-lights-state");
+        std::fs::write(&legacy, "on").unwrap();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+
+        assert!(apply_legacy_lights(&mut states, device, &legacy));
+        assert_eq!(states.get(device).unwrap().lights_on, Some(true));
+
+        save_device_states(&path, &states).unwrap();
+        let reloaded = load_device_states(&path, device);
+        assert_eq!(reloaded.get(device).unwrap().lights_on, Some(true));
+        // The legacy file is only read, never rewritten.
+        assert_eq!(read(&legacy), "on");
+    }
+
+    #[test]
+    fn legacy_lights_fallback_prefers_the_per_device_value() {
+        let dir = temp_dir();
+        let legacy = dir.path().join("headset-tui-lights-state");
+        std::fs::write(&legacy, "on").unwrap();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).lights_on = Some(false);
+
+        assert!(!apply_legacy_lights(&mut states, device, &legacy));
+        assert_eq!(states.get(device).unwrap().lights_on, Some(false));
+    }
+
+    #[test]
+    fn legacy_lights_fallback_without_the_file_leaves_lights_unset() {
+        let dir = temp_dir();
+        let legacy = dir.path().join("missing-lights");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+
+        assert!(!apply_legacy_lights(&mut states, device, &legacy));
+        assert_eq!(states.get(device).unwrap().lights_on, None);
+    }
+
+    #[test]
+    fn legacy_lights_fallback_reads_an_off_file_as_some_false() {
+        let dir = temp_dir();
+        let legacy = dir.path().join("headset-tui-lights-state");
+        std::fs::write(&legacy, "off").unwrap();
+        let device = None;
+        let mut states = DeviceStates::default();
+
+        assert!(!apply_legacy_lights(&mut states, device, &legacy));
+        assert_eq!(states.get(device).unwrap().lights_on, Some(false));
     }
 
     // -- device state cache ------------------------------------------------
 
     #[test]
-    fn load_device_state_missing_file_yields_defaults() {
+    fn device_key_uses_canonical_id_and_unknown_fallback() {
+        assert_eq!(device_key(Some(DeviceId::new(1, 2))), "0001:0002");
+        assert_eq!(device_key(Some(DeviceId::new(0xf00b, 0xa00c))), "f00b:a00c");
+        assert_eq!(device_key(None), "unknown");
+    }
+
+    #[test]
+    fn load_device_states_missing_file_yields_empty_cache() {
         let dir = temp_dir();
 
         assert_eq!(
-            load_device_state(&dir.path().join("missing")),
-            DeviceState::default()
+            load_device_states(&dir.path().join("missing"), None),
+            DeviceStates::default()
         );
     }
 
     #[test]
-    fn load_device_state_empty_file_yields_defaults() {
+    fn load_device_states_empty_file_yields_empty_cache() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
         std::fs::write(&path, "").unwrap();
 
-        assert_eq!(load_device_state(&path), DeviceState::default());
+        assert_eq!(load_device_states(&path, None), DeviceStates::default());
     }
 
     #[test]
-    fn save_device_state_default_round_trips() {
+    fn save_device_states_default_round_trips() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
 
-        save_device_state(&path, &DeviceState::default()).unwrap();
+        save_device_states(&path, &DeviceStates::default()).unwrap();
 
-        assert_eq!(load_device_state(&path), DeviceState::default());
+        assert_eq!(load_device_states(&path, None), DeviceStates::default());
     }
 
     #[test]
-    fn load_device_state_corrupt_file_yields_defaults() {
+    fn load_device_states_corrupt_file_yields_empty_cache() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
 
@@ -1098,86 +1309,140 @@ mod tests {
             "volume = \"loud\"",
             "anc = 9",
             "volume = -1",
+            "[devices.\"f00b:a00c\"]\nvolume = \"loud\"",
+            "[devices.\"f00b:a00c\"\nvolume = 80",
         ] {
             std::fs::write(&path, content).unwrap();
             assert_eq!(
-                load_device_state(&path),
-                DeviceState::default(),
+                load_device_states(&path, None),
+                DeviceStates::default(),
                 "{content:?}"
             );
         }
     }
 
     #[test]
-    fn save_and_load_device_state_round_trips_all_fields() {
+    fn save_and_load_device_states_round_trips_all_fields() {
         let dir = temp_dir();
         let path = dir.path().join("nested").join("device-state");
-        let state = DeviceState {
-            volume: Some(77),
-            anc: Some(AncMode::NoiseCancelling),
-            equalizer_preset: Some(2),
-        };
+        let first = DeviceId::new(0xf00b, 0xa00c);
+        let second = DeviceId::new(0x1b1c, 0x0a4f);
+        let mut states = DeviceStates::default();
+        states.devices.insert(
+            device_key(Some(first)),
+            DeviceState {
+                volume: Some(77),
+                anc: Some(AncMode::NoiseCancelling),
+                equalizer_preset: Some(2),
+                lights_on: Some(true),
+            },
+        );
+        states.devices.insert(
+            device_key(Some(second)),
+            DeviceState {
+                volume: Some(30),
+                ..DeviceState::default()
+            },
+        );
 
-        save_device_state(&path, &state).unwrap();
+        save_device_states(&path, &states).unwrap();
 
-        assert_eq!(load_device_state(&path), state);
+        assert_eq!(load_device_states(&path, Some(first)), states);
         let text = read(&path);
+        assert!(text.contains("[devices.\"f00b:a00c\"]"), "{text}");
+        assert!(text.contains("[devices.\"1b1c:0a4f\"]"), "{text}");
         assert!(text.contains("volume = 77"));
         assert!(text.contains("anc = 1"));
         assert!(text.contains("equalizer_preset = 2"));
+        assert!(text.contains("lights_on = true"));
     }
 
     #[test]
-    fn save_device_state_skips_unset_fields() {
+    fn save_device_states_skips_unset_fields() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).volume = Some(50);
 
-        save_device_state(
-            &path,
-            &DeviceState {
-                volume: Some(50),
-                anc: None,
-                equalizer_preset: None,
-            },
-        )
-        .unwrap();
+        save_device_states(&path, &states).unwrap();
 
         let text = read(&path);
         assert!(text.contains("volume = 50"));
         assert!(!text.contains("anc"));
         assert!(!text.contains("equalizer_preset"));
+        assert!(!text.contains("lights_on"));
     }
 
     #[test]
-    fn load_device_state_clamps_volume_above_max() {
+    fn load_device_states_migrates_flat_format_to_the_active_device() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
-        std::fs::write(&path, "volume = 255\n").unwrap();
+        std::fs::write(&path, "volume = 80\nanc = 1\nequalizer_preset = 2\n").unwrap();
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
 
+        let states = load_device_states(&path, active);
+
+        assert_eq!(states.devices.len(), 1);
         assert_eq!(
-            load_device_state(&path),
-            DeviceState {
-                volume: Some(SIDETONE_MAX),
-                anc: None,
-                equalizer_preset: None,
-            }
+            states.get(active),
+            Some(&DeviceState {
+                volume: Some(80),
+                anc: Some(AncMode::NoiseCancelling),
+                equalizer_preset: Some(2),
+                lights_on: None,
+            })
         );
     }
 
     #[test]
-    fn load_device_state_fills_missing_fields() {
+    fn load_device_states_migrates_flat_format_under_unknown_without_id() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
         std::fs::write(&path, "equalizer_preset = 3\n").unwrap();
 
+        let states = load_device_states(&path, None);
+
         assert_eq!(
-            load_device_state(&path),
-            DeviceState {
-                volume: None,
-                anc: None,
+            states.get(None),
+            Some(&DeviceState {
                 equalizer_preset: Some(3),
-            }
+                ..DeviceState::default()
+            })
         );
+    }
+
+    #[test]
+    fn load_device_states_clamps_volume_in_both_formats() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        std::fs::write(&path, "volume = 255\n").unwrap();
+        let states = load_device_states(&path, active);
+        assert_eq!(states.get(active).unwrap().volume, Some(SIDETONE_MAX));
+
+        std::fs::write(&path, "[devices.\"f00b:a00c\"]\nvolume = 255\n").unwrap();
+        let states = load_device_states(&path, active);
+        assert_eq!(states.get(active).unwrap().volume, Some(SIDETONE_MAX));
+    }
+
+    #[test]
+    fn load_device_states_fills_missing_fields_from_defaults() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        std::fs::write(&path, "[devices.\"f00b:a00c\"]\nequalizer_preset = 3\n").unwrap();
+
+        let states = load_device_states(&path, Some(DeviceId::new(0x1, 0x2)));
+
+        assert_eq!(
+            states.get(Some(DeviceId::new(0xf00b, 0xa00c))),
+            Some(&DeviceState {
+                equalizer_preset: Some(3),
+                ..DeviceState::default()
+            })
+        );
+        assert_eq!(states.get(Some(DeviceId::new(0x1, 0x2))), None);
     }
 
     #[test]
@@ -1185,13 +1450,20 @@ mod tests {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
         let headset = MockHeadset::available();
-        let mut state = DeviceState::default();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
 
-        write_volume(&headset, 80, &mut state, &path).unwrap();
+        write_volume(&headset, 80, &mut states, device, &path).unwrap();
 
         assert_eq!(*headset.volume_calls.borrow(), vec![80]);
-        assert_eq!(state.volume, Some(80));
-        assert_eq!(load_device_state(&path).volume, Some(80));
+        assert_eq!(states.get(device).unwrap().volume, Some(80));
+        assert_eq!(
+            load_device_states(&path, device)
+                .get(device)
+                .unwrap()
+                .volume,
+            Some(80)
+        );
     }
 
     #[test]
@@ -1200,43 +1472,54 @@ mod tests {
         let path = dir.path().join("device-state");
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
-        let mut state = DeviceState {
-            volume: Some(40),
-            ..DeviceState::default()
-        };
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).volume = Some(40);
 
-        let error = write_volume(&headset, 80, &mut state, &path).unwrap_err();
+        let error = write_volume(&headset, 80, &mut states, device, &path).unwrap_err();
 
         assert!(error.contains("headsetcontrol exited with status 1"));
         assert_eq!(*headset.volume_calls.borrow(), vec![80]);
-        assert_eq!(state.volume, Some(40));
+        assert_eq!(states.get(device).unwrap().volume, Some(40));
         assert!(!path.exists());
     }
 
     #[test]
-    fn write_anc_and_equalizer_preset_persist_in_order() {
+    fn write_anc_and_equalizer_preset_persist_in_order_per_device() {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
         let headset = MockHeadset::available();
-        let mut state = DeviceState::default();
+        let first = Some(DeviceId::new(0xf00b, 0xa00c));
+        let second = Some(DeviceId::new(0x1b1c, 0x0a4f));
+        let mut states = DeviceStates::default();
 
-        write_volume(&headset, 80, &mut state, &path).unwrap();
-        write_anc(&headset, AncMode::NoiseCancelling, &mut state, &path).unwrap();
-        write_anc(&headset, AncMode::Ambient, &mut state, &path).unwrap();
-        write_equalizer_preset(&headset, 1, &mut state, &path).unwrap();
-        write_equalizer_preset(&headset, 2, &mut state, &path).unwrap();
+        write_volume(&headset, 80, &mut states, first, &path).unwrap();
+        write_volume(&headset, 30, &mut states, second, &path).unwrap();
+        write_anc(
+            &headset,
+            AncMode::NoiseCancelling,
+            &mut states,
+            first,
+            &path,
+        )
+        .unwrap();
+        write_anc(&headset, AncMode::Ambient, &mut states, first, &path).unwrap();
+        write_equalizer_preset(&headset, 1, &mut states, first, &path).unwrap();
+        write_equalizer_preset(&headset, 2, &mut states, first, &path).unwrap();
 
-        assert_eq!(*headset.volume_calls.borrow(), vec![80]);
+        assert_eq!(*headset.volume_calls.borrow(), vec![80, 30]);
         assert_eq!(
             *headset.anc_calls.borrow(),
             vec![AncMode::NoiseCancelling, AncMode::Ambient]
         );
         assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![1, 2]);
 
-        let cached = load_device_state(&path);
-        assert_eq!(cached.volume, Some(80));
-        assert_eq!(cached.anc, Some(AncMode::Ambient));
-        assert_eq!(cached.equalizer_preset, Some(2));
+        let cached = load_device_states(&path, first);
+        let cached_first = cached.get(first).unwrap();
+        assert_eq!(cached_first.volume, Some(80));
+        assert_eq!(cached_first.anc, Some(AncMode::Ambient));
+        assert_eq!(cached_first.equalizer_preset, Some(2));
+        assert_eq!(cached.get(second).unwrap().volume, Some(30));
     }
 
     #[test]
@@ -1245,13 +1528,12 @@ mod tests {
         let path = dir.path().join("device-state");
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
-        let mut state = DeviceState {
-            anc: Some(AncMode::Off),
-            ..DeviceState::default()
-        };
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).anc = Some(AncMode::Off);
 
-        assert!(write_anc(&headset, AncMode::Ambient, &mut state, &path).is_err());
-        assert_eq!(state.anc, Some(AncMode::Off));
+        assert!(write_anc(&headset, AncMode::Ambient, &mut states, device, &path).is_err());
+        assert_eq!(states.get(device).unwrap().anc, Some(AncMode::Off));
         assert!(!path.exists());
     }
 
@@ -1261,14 +1543,49 @@ mod tests {
         let path = dir.path().join("device-state");
         let mut headset = MockHeadset::available();
         headset.fail_set = true;
-        let mut state = DeviceState {
-            equalizer_preset: Some(0),
-            ..DeviceState::default()
-        };
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_preset = Some(0);
 
-        assert!(write_equalizer_preset(&headset, 2, &mut state, &path).is_err());
-        assert_eq!(state.equalizer_preset, Some(0));
+        assert!(write_equalizer_preset(&headset, 2, &mut states, device, &path).is_err());
+        assert_eq!(states.get(device).unwrap().equalizer_preset, Some(0));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn save_failure_rolls_back_the_previous_device_state() {
+        let dir = temp_dir();
+        // A directory at the cache path makes the save fail.
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).volume = Some(40);
+
+        let error = write_anc(&headset, AncMode::Ambient, &mut states, device, &path).unwrap_err();
+
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states.get(device).unwrap().volume, Some(40));
+        assert_eq!(states.get(device).unwrap().anc, None);
+
+        let error = write_volume(&headset, 90, &mut states, device, &path).unwrap_err();
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states.get(device).unwrap().volume, Some(40));
+    }
+
+    #[test]
+    fn save_failure_removes_a_newly_created_device_entry() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+
+        assert!(write_volume(&headset, 80, &mut states, device, &path).is_err());
+        assert!(states.get(device).is_none());
+        assert!(states.devices.is_empty());
     }
 
     // -- apply_action: level changes ---------------------------------------

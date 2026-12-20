@@ -193,7 +193,7 @@ fn change_sidetone(
 }
 
 fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = config::load(mode);
+    let config = config::load(mode);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
     let lights_state_path = config::lights_state_path(mode);
@@ -213,33 +213,26 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let initial = app::initial_level(reported, saved, config.default_sidetone);
 
     let mut state = UiState::new(initial, mode);
-    state.lights_on = app::lights_state(&lights_state_path);
-    state.device_state = app::load_device_state(&device_state_path);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
+    let mut device_states = app::load_device_states(&device_state_path, state.device_id);
+    state.lights_on =
+        app::apply_legacy_lights(&mut device_states, state.device_id, &lights_state_path);
+    state.device_state = device_states
+        .get(state.device_id)
+        .copied()
+        .unwrap_or_default();
 
-    match reported {
-        // The device can report its level, so trust it and keep the local
-        // memory in sync with what is actually configured.
-        Some(level) => {
-            if let Err(err) = app::save_sidetone_state(&level_path, &state_path, level) {
-                state.last_error = Some(format!("could not save sidetone state: {err}"));
-            }
-        }
-        // The device cannot report its level. Re-apply the remembered level so
-        // the sidetone survives a headset power cycle or a new TUI session.
-        None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
-            match headset.set_sidetone(initial) {
-                Ok(()) => {
-                    if let Err(err) = app::save_sidetone_state(&level_path, &state_path, initial) {
-                        state.last_error = Some(format!("could not save sidetone state: {err}"));
-                    }
-                }
-                Err(err) => state.last_error = Some(err.to_string()),
-            }
-        }
-        None => {}
-    }
+    apply_startup_sidetone(
+        &headset,
+        &mut state,
+        &config,
+        &level_path,
+        &state_path,
+        reported,
+        saved,
+        initial,
+    );
 
     // Setup terminal
     enable_raw_mode()?;
@@ -254,12 +247,14 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         lights: &lights_state_path,
         device_state: &device_state_path,
     };
+    let mut keys = config.keys.clone();
     let result = run_app(
         &mut terminal,
-        &mut config.keys,
+        &mut keys,
         &mut state,
         &headset,
         &paths,
+        &mut device_states,
     );
 
     // Restore terminal
@@ -274,8 +269,48 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
 struct CachePaths<'a> {
     level: &'a Path,
     state: &'a Path,
+    /// Legacy lights file, read only as a fallback for older caches.
     lights: &'a Path,
     device_state: &'a Path,
+}
+
+/// Adopt or re-apply the sidetone level when the TUI starts or switches devices.
+///
+/// A level reported by the device wins and is remembered; otherwise devices
+/// with sidetone support get the remembered/default level applied so it
+/// survives a headset power cycle or a new session.
+fn apply_startup_sidetone(
+    headset: &dyn Headset,
+    state: &mut UiState,
+    config: &config::Config,
+    level_path: &Path,
+    state_path: &Path,
+    reported: Option<u8>,
+    saved: Option<u8>,
+    initial: u8,
+) {
+    match reported {
+        // The device can report its level, so trust it and keep the local
+        // memory in sync with what is actually configured.
+        Some(level) => {
+            if let Err(err) = app::save_sidetone_state(level_path, state_path, level) {
+                state.last_error = Some(format!("could not save sidetone state: {err}"));
+            }
+        }
+        // The device cannot report its level. Re-apply the remembered level so
+        // the sidetone survives a headset power cycle or a new TUI session.
+        None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
+            match headset.set_sidetone(initial) {
+                Ok(()) => {
+                    if let Err(err) = app::save_sidetone_state(level_path, state_path, initial) {
+                        state.last_error = Some(format!("could not save sidetone state: {err}"));
+                    }
+                }
+                Err(err) => state.last_error = Some(err.to_string()),
+            }
+        }
+        None => {}
+    }
 }
 
 fn run_app(
@@ -284,6 +319,7 @@ fn run_app(
     state: &mut UiState,
     headset: &dyn Headset,
     paths: &CachePaths<'_>,
+    device_states: &mut app::DeviceStates,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
     let mut editor: Option<ConfigEditor> = None;
@@ -393,11 +429,21 @@ fn run_app(
                 }
                 DeviceOutcome::SetLights(on) => {
                     if let Some(active) = device_editor.as_mut() {
-                        match app::write_lights(headset, on, paths.lights) {
+                        match app::write_lights(
+                            headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
                             Ok(()) => {
                                 active.lights_on = on;
                                 active.message = None;
                                 state.lights_on = on;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
                                 state.last_error = None;
                             }
                             Err(message) => {
@@ -412,13 +458,18 @@ fn run_app(
                         match app::write_volume(
                             headset,
                             level,
-                            &mut state.device_state,
+                            device_states,
+                            state.device_id,
                             paths.device_state,
                         ) {
                             Ok(()) => {
                                 active.volume = level.min(headset::SIDETONE_MAX);
                                 active.message = None;
                                 state.reported_volume = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
                                 state.last_error = None;
                             }
                             Err(message) => {
@@ -433,12 +484,17 @@ fn run_app(
                         match app::write_anc(
                             headset,
                             mode,
-                            &mut state.device_state,
+                            device_states,
+                            state.device_id,
                             paths.device_state,
                         ) {
                             Ok(()) => {
                                 active.anc_mode = mode;
                                 active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
                                 state.last_error = None;
                             }
                             Err(message) => {
@@ -453,12 +509,17 @@ fn run_app(
                         match app::write_equalizer_preset(
                             headset,
                             index,
-                            &mut state.device_state,
+                            device_states,
+                            state.device_id,
                             paths.device_state,
                         ) {
                             Ok(()) => {
                                 active.equalizer_preset = index;
                                 active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
                                 state.last_error = None;
                             }
                             Err(message) => {
