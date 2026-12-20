@@ -4390,7 +4390,9 @@ mod tests {
         };
 
         headset.set_equalizer(&[0.0, 2.0, -2.0]).unwrap();
-        headset.set_parametric_equalizer(&[band.clone()]).unwrap();
+        headset
+            .set_parametric_equalizer(std::slice::from_ref(&band))
+            .unwrap();
         headset.set_volume_limiter(true).unwrap();
         headset.set_volume_limiter(false).unwrap();
 

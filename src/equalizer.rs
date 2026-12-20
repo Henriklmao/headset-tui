@@ -84,6 +84,7 @@ pub enum EqualizerMode {
 
 impl EqualizerMode {
     /// UI label for the mode.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Preset => "Preset",
@@ -144,6 +145,7 @@ impl ParametricKind {
     }
 
     /// Human-readable label for the UI.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::LowShelf => "Low shelf",
@@ -343,6 +345,7 @@ pub fn validate_parametric_bands(
 }
 
 /// Validate a single parametric band.
+#[allow(dead_code)]
 pub fn validate_parametric_band(
     band: &ParametricBand,
     info: Option<&EqualizerInfo>,

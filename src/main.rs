@@ -29,6 +29,7 @@ use config::KeyConfig;
 use config_editor::{ConfigEditor, EditorOutcome};
 use device_editor::{DeviceEditor, DeviceOutcome};
 use device_picker::{DevicePicker, PickerOutcome};
+use equalizer::EqualizerMode;
 use headset::{DeviceId, Headset, HeadsetControl};
 use input::Action;
 
@@ -477,6 +478,31 @@ fn run_app(
                         }
                     }
                 }
+                DeviceOutcome::SetVolumeLimiter(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_volume_limiter(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.volume_limiter = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
                 DeviceOutcome::SetAnc(mode) => {
                     if let Some(active) = device_editor.as_mut() {
                         match app::write_anc(
@@ -513,6 +539,59 @@ fn run_app(
                         ) {
                             Ok(()) => {
                                 active.equalizer_preset = index;
+                                active.equalizer_mode = Some(EqualizerMode::Preset);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetEqualizerCurve(bands) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_equalizer_curve(
+                            &*headset,
+                            &bands,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.equalizer_curve = Some(bands);
+                                active.equalizer_mode = Some(EqualizerMode::Custom);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetParametricEqualizer(bands) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_parametric_equalizer(
+                            &*headset,
+                            &bands,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.parametric_equalizer = Some(bands);
+                                active.equalizer_mode = Some(EqualizerMode::Parametric);
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)

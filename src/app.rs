@@ -4661,5 +4661,10 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("could not save device state"), "{error}");
         assert_eq!(states, snapshot);
+
+        let error =
+            write_equalizer_preset(&headset, 1, &mut states, device, &failing_path).unwrap_err();
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states, snapshot);
     }
 }
