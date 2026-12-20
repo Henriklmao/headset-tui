@@ -1,7 +1,7 @@
-use crate::app::{UiState, format_minutes};
+use crate::app::{BT_CALL_VOLUME_MAX, INACTIVE_TIME_MAX, UiState, format_minutes};
 use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::config_editor::{ConfigEditor, Row};
-use crate::device_editor::{DeviceEditor, DeviceRow};
+use crate::device_editor::{ButtonModesEditor, DeviceEditor, DeviceRow, DeviceView};
 use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
@@ -601,7 +601,10 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     let area = f.area();
     let rows = editor.rows();
     let width = area.width.saturating_sub(4).min(78);
-    let content_rows = rows.len().max(1);
+    let content_rows = match editor.view() {
+        DeviceView::AncButtonModes(_) => ButtonModesEditor::LABELS.len() + 1,
+        DeviceView::List => rows.len().max(1),
+    };
     let height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
@@ -623,6 +626,45 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     f.render_widget(block, popup);
 
     let message = editor.message.as_ref().or(state.last_error.as_ref());
+
+    if let DeviceView::AncButtonModes(subview) = editor.view() {
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "ANC button modes",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        for (index, label) in ButtonModesEditor::LABELS.iter().enumerate() {
+            let line_style = if index == subview.selected() {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let checkbox = if subview.is_checked(index) { "x" } else { " " };
+            let text = format!("[{checkbox}] {label}");
+            let padded = format!("{text:<width$}", width = inner.width as usize);
+            lines.push(Line::from(Span::styled(padded, line_style)));
+        }
+        if let Some(message) = message {
+            lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "↑/↓/Tab select • Enter/Space toggle",
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            "F2 save • Esc cancel",
+            Style::default().fg(Color::DarkGray),
+        )));
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
     let message_lines = usize::from(message.is_some());
     let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
     let total = rows.len();
@@ -709,6 +751,42 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
                 DeviceRow::EqualizerPreset => {
                     format!("EQ preset: {}", editor.equalizer_preset_label())
                 }
+                DeviceRow::InactiveTime => {
+                    if editor.is_editing_row(DeviceRow::InactiveTime) {
+                        format!(
+                            "Inactive time: [{}_]/{} min",
+                            editor.edit_buffer(),
+                            INACTIVE_TIME_MAX
+                        )
+                    } else {
+                        format!("Inactive time: {}", editor.inactive_time_label())
+                    }
+                }
+                DeviceRow::BtWhenPoweredOn => format!(
+                    "BT when powered on: {}",
+                    if editor.bt_when_powered_on {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                ),
+                DeviceRow::BtCallVolume => {
+                    if editor.is_editing_row(DeviceRow::BtCallVolume) {
+                        format!(
+                            "BT call volume: [{}_]/{}",
+                            editor.edit_buffer(),
+                            BT_CALL_VOLUME_MAX
+                        )
+                    } else {
+                        format!("BT call volume: {}", editor.bt_call_volume_label())
+                    }
+                }
+                DeviceRow::AncStartupMode => {
+                    format!("ANC startup mode: {}", editor.anc_startup_mode.label())
+                }
+                DeviceRow::AncButtonModes => {
+                    format!("ANC button modes: {}", editor.anc_button_modes_label())
+                }
                 DeviceRow::MicVolume => {
                     if editor.is_editing_mic_volume() {
                         format!("Mic volume: [{}_]/128", editor.mic_volume_buffer())
@@ -770,6 +848,14 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
         ),
         Some(DeviceRow::MicVolume) => (
             "Mic volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        ),
+        Some(DeviceRow::InactiveTime) => (
+            "Inactive time edit • digits 0-90",
+            "Enter confirm • Esc cancel edit",
+        ),
+        Some(DeviceRow::BtCallVolume) => (
+            "BT call volume edit • digits 0-100",
             "Enter confirm • Esc cancel edit",
         ),
         _ if editor.is_editing_light_color() => (
@@ -2092,6 +2178,11 @@ mod tests {
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
                 "microphone mute led brightness".to_string(),
+                "inactive time".to_string(),
+                "bluetooth when powered on".to_string(),
+                "bluetooth call volume".to_string(),
+                "anc startup mode".to_string(),
+                "anc button modes".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -2109,7 +2200,12 @@ mod tests {
         for expected in [
             "Device controls",
             "Mic mute LED: 1/3",
-            "Mic noise filter: Off",
+            "Inactive time: Never",
+            "BT when powered on: Off",
+            "BT call volume: 50/100",
+            "ANC startup mode: Off",
+            "ANC button modes: Not configured",
+            "Mic: unmuted",
             "Mic attached: yes",
             "more up",
             "Esc close",
@@ -2159,6 +2255,11 @@ mod tests {
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
                 "microphone mute led brightness".to_string(),
+                "inactive time".to_string(),
+                "bluetooth when powered on".to_string(),
+                "bluetooth call volume".to_string(),
+                "anc startup mode".to_string(),
+                "anc button modes".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -2339,6 +2440,11 @@ mod tests {
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
                 "microphone mute led brightness".to_string(),
+                "inactive time".to_string(),
+                "bluetooth when powered on".to_string(),
+                "bluetooth call volume".to_string(),
+                "anc startup mode".to_string(),
+                "anc button modes".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -2353,8 +2459,11 @@ mod tests {
 
         for expected in [
             "Mic attached: yes",
-            "Mic mute LED: 1/3",
-            "Mic noise filter: Off",
+            "Inactive time: Never",
+            "BT when powered on: Off",
+            "BT call volume: 50/100",
+            "ANC startup mode: Off",
+            "ANC button modes: Not configured",
             "more up",
             "write failed",
         ] {
@@ -2364,6 +2473,216 @@ mod tests {
             );
         }
         assert!(!rendered.contains("Lights: Off"));
+    }
+
+    fn power_rows_editor() -> DeviceEditor {
+        DeviceEditor::new(
+            "Test Device",
+            vec![
+                "inactive time".to_string(),
+                "bluetooth when powered on".to_string(),
+                "bluetooth call volume".to_string(),
+                "anc startup mode".to_string(),
+                "anc button modes".to_string(),
+            ],
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn device_modal_renders_power_and_bluetooth_rows_and_defaults() {
+        let editor = power_rows_editor();
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Inactive time: Never",
+            "BT when powered on: Off",
+            "BT call volume: 50/100",
+            "ANC startup mode: Off",
+            "ANC button modes: Not configured",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        let mut editor = power_rows_editor();
+        editor.inactive_time = 15;
+        editor.bt_when_powered_on = true;
+        editor.bt_call_volume = 50;
+        editor.anc_startup_mode = crate::headset::AncStartupMode::NoiseCancelling;
+        editor.anc_button_modes = crate::headset::AncButtonModes {
+            off: true,
+            anc: true,
+            ambient: false,
+        };
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Inactive time: 15 min",
+            "BT when powered on: On",
+            "BT call volume: 50/100",
+            "ANC startup mode: Noise cancelling",
+            "ANC button modes: Off, Noise cancelling",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_shows_numeric_edit_buffers_for_power_rows() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["inactive time".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char('2')));
+        editor.handle_key(key(KeyCode::Char('5')));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Inactive time: [25_]/90 min",
+            "Inactive time edit • digits 0-90",
+            "Enter confirm",
+            "Esc cancel edit",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["bluetooth call volume".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char('7')));
+        editor.handle_key(key(KeyCode::Char('5')));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+
+        for expected in [
+            "BT call volume: [75_]/100",
+            "BT call volume edit • digits 0-100",
+            "Enter confirm",
+            "Esc cancel edit",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_renders_anc_button_modes_subview() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["anc button modes".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char(' ')));
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Device controls",
+            "Test Device",
+            "ANC button modes",
+            "[x] Off",
+            "[x] Noise cancelling",
+            "[ ] Ambient",
+            "Enter/Space toggle",
+            "F2 save",
+            "Esc cancel",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_button_modes_subview_renders_message_in_small_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["anc button modes".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::F(2)));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+
+        for expected in [
+            "Device controls",
+            "ANC button modes",
+            "[ ] Off",
+            "[ ] Noise cancelling",
+            "[ ] Ambient",
+            "Select at least one mode",
+            "F2 save",
+            "Esc cancel",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_power_rows_and_subview_render_at_narrow_width() {
+        let mut editor = power_rows_editor();
+        let rendered = render_with_device(&state(), &editor, 32, 20);
+
+        for expected in [
+            "Inactive time: Never",
+            "BT call volume: 50/100",
+            "ANC startup mode: Off",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::End));
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Char(' ')));
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, 32, 16);
+
+        for expected in [
+            "ANC button modes",
+            "[x] Off",
+            "[x] Noise cancelling",
+            "[ ] Ambient",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
     }
 
     // -- headset picker modal ----------------------------------------------

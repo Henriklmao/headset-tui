@@ -357,6 +357,177 @@ impl<'de> serde::Deserialize<'de> for Rgb {
     }
 }
 
+/// ANC mode the headset starts in when powered on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AncStartupMode {
+    #[default]
+    Off,
+    NoiseCancelling,
+    Ambient,
+    ModeAtPowerOff,
+}
+
+impl AncStartupMode {
+    /// Numeric mode index, also used in the device state cache.
+    pub const fn index(self) -> u8 {
+        match self {
+            AncStartupMode::Off => 0,
+            AncStartupMode::NoiseCancelling => 1,
+            AncStartupMode::Ambient => 2,
+            AncStartupMode::ModeAtPowerOff => 3,
+        }
+    }
+
+    /// Parse a numeric mode index; invalid values yield `None`.
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(AncStartupMode::Off),
+            1 => Some(AncStartupMode::NoiseCancelling),
+            2 => Some(AncStartupMode::Ambient),
+            3 => Some(AncStartupMode::ModeAtPowerOff),
+            _ => None,
+        }
+    }
+
+    /// The next mode in the `0 -> 1 -> 2 -> 3 -> 0` cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            AncStartupMode::Off => AncStartupMode::NoiseCancelling,
+            AncStartupMode::NoiseCancelling => AncStartupMode::Ambient,
+            AncStartupMode::Ambient => AncStartupMode::ModeAtPowerOff,
+            AncStartupMode::ModeAtPowerOff => AncStartupMode::Off,
+        }
+    }
+
+    /// Numeric argument accepted by `headsetcontrol --anc-startup-mode`.
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            AncStartupMode::Off => "0",
+            AncStartupMode::NoiseCancelling => "1",
+            AncStartupMode::Ambient => "2",
+            AncStartupMode::ModeAtPowerOff => "3",
+        }
+    }
+
+    /// Short human readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            AncStartupMode::Off => "Off",
+            AncStartupMode::NoiseCancelling => "Noise cancelling",
+            AncStartupMode::Ambient => "Ambient",
+            AncStartupMode::ModeAtPowerOff => "Mode at power off",
+        }
+    }
+}
+
+impl serde::Serialize for AncStartupMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(self.index())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AncStartupMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let index = u8::deserialize(deserializer)?;
+        Self::from_index(index)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid ANC startup mode {index}")))
+    }
+}
+
+/// Which ANC modes the headset's ANC button cycles through.
+///
+/// The cache stores the active mode names as a JSON string array in the fixed
+/// order `off`, `anc`, `ambient`, e.g. `["off", "ambient"]`. Deserialization
+/// is tolerant: unknown names and non-string entries are ignored, a single
+/// comma-separated string is accepted as well, and missing or malformed values
+/// yield the default (no mode selected).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AncButtonModes {
+    pub off: bool,
+    pub anc: bool,
+    pub ambient: bool,
+}
+
+impl AncButtonModes {
+    fn active_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::with_capacity(3);
+        if self.off {
+            names.push("off");
+        }
+        if self.anc {
+            names.push("anc");
+        }
+        if self.ambient {
+            names.push("ambient");
+        }
+        names
+    }
+
+    fn enable_by_name(&mut self, name: &str) {
+        match name {
+            "off" => self.off = true,
+            "anc" => self.anc = true,
+            "ambient" => self.ambient = true,
+            _ => {}
+        }
+    }
+
+    /// Comma-separated argument for `headsetcontrol --anc-button-modes`, or
+    /// `None` when no mode is enabled.
+    pub fn to_arg(self) -> Option<String> {
+        let names = self.active_names();
+        (!names.is_empty()).then(|| names.join(","))
+    }
+
+    /// Number of enabled modes.
+    pub const fn count(self) -> u8 {
+        self.off as u8 + self.anc as u8 + self.ambient as u8
+    }
+}
+
+impl serde::Serialize for AncButtonModes {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_seq(self.active_names())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AncButtonModes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        let mut modes = Self::default();
+
+        match value {
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if let serde_json::Value::String(name) = item {
+                        modes.enable_by_name(&name);
+                    }
+                }
+            }
+            Some(serde_json::Value::String(text)) => {
+                for name in text.split(',') {
+                    modes.enable_by_name(name.trim());
+                }
+            }
+            _ => {}
+        }
+
+        Ok(modes)
+    }
+}
+
 /// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
@@ -434,6 +605,14 @@ pub trait Headset {
     fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError>;
     fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError>;
+    fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError>;
+    fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError>;
+    fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError>;
+    fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError>;
+    /// When no mode is enabled, the empty argument is still passed to
+    /// HeadsetControl (`--anc-button-modes ""`) so it rejects the command;
+    /// the application blocks empty selections before calling.
+    fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -547,6 +726,27 @@ impl HeadsetControl {
 
     fn voice_prompts_command(&self, on: bool) -> Command {
         self.write_command(&["-v", if on { "1" } else { "0" }])
+    }
+
+    fn inactive_time_command(&self, minutes: u8) -> Command {
+        self.write_command(&["-i", &minutes.to_string()])
+    }
+
+    fn bt_when_powered_on_command(&self, on: bool) -> Command {
+        self.write_command(&["--bt-when-powered-on", if on { "1" } else { "0" }])
+    }
+
+    fn bt_call_volume_command(&self, level: u8) -> Command {
+        self.write_command(&["--bt-call-volume", &level.to_string()])
+    }
+
+    fn anc_startup_mode_command(&self, mode: AncStartupMode) -> Command {
+        self.write_command(&["--anc-startup-mode", mode.as_arg()])
+    }
+
+    fn anc_button_modes_command(&self, modes: AncButtonModes) -> Command {
+        let arg = modes.to_arg().unwrap_or_default();
+        self.write_command(&["--anc-button-modes", &arg])
     }
 
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
@@ -671,6 +871,25 @@ impl Headset for HeadsetControl {
 
     fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError> {
         Self::run_write_command(self.voice_prompts_command(on))
+    }
+    fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.inactive_time_command(minutes))
+    }
+
+    fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.bt_when_powered_on_command(on))
+    }
+
+    fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.bt_call_volume_command(level))
+    }
+
+    fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.anc_startup_mode_command(mode))
+    }
+
+    fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.anc_button_modes_command(modes))
     }
 }
 
@@ -1071,6 +1290,11 @@ pub mod mock {
         pub light_color_calls: RefCell<Vec<Rgb>>,
         pub notification_sound_calls: RefCell<Vec<bool>>,
         pub voice_prompts_calls: RefCell<Vec<bool>>,
+        pub inactive_time_calls: RefCell<Vec<u8>>,
+        pub bt_when_powered_on_calls: RefCell<Vec<bool>>,
+        pub bt_call_volume_calls: RefCell<Vec<u8>>,
+        pub anc_startup_mode_calls: RefCell<Vec<AncStartupMode>>,
+        pub anc_button_modes_calls: RefCell<Vec<AncButtonModes>>,
         /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
@@ -1092,6 +1316,11 @@ pub mod mock {
                 light_color_calls: RefCell::new(Vec::new()),
                 notification_sound_calls: RefCell::new(Vec::new()),
                 voice_prompts_calls: RefCell::new(Vec::new()),
+                inactive_time_calls: RefCell::new(Vec::new()),
+                bt_when_powered_on_calls: RefCell::new(Vec::new()),
+                bt_call_volume_calls: RefCell::new(Vec::new()),
+                anc_startup_mode_calls: RefCell::new(Vec::new()),
+                anc_button_modes_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -1295,6 +1524,56 @@ pub mod mock {
 
         fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError> {
             self.mic_mute_led_calls.borrow_mut().push(brightness);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError> {
+            self.inactive_time_calls.borrow_mut().push(minutes);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError> {
+            self.bt_when_powered_on_calls.borrow_mut().push(on);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError> {
+            self.bt_call_volume_calls.borrow_mut().push(level);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError> {
+            self.anc_startup_mode_calls.borrow_mut().push(mode);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
+            self.anc_button_modes_calls.borrow_mut().push(modes);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -3352,5 +3631,376 @@ mod tests {
         let headset = mock::MockHeadset::available().with_devices(configured.clone());
 
         assert_eq!(headset.devices(), Ok(configured));
+    }
+    #[test]
+    fn anc_startup_modes_cycle_through_indices_and_labels() {
+        let modes = [
+            (AncStartupMode::Off, 0, "Off"),
+            (AncStartupMode::NoiseCancelling, 1, "Noise cancelling"),
+            (AncStartupMode::Ambient, 2, "Ambient"),
+            (AncStartupMode::ModeAtPowerOff, 3, "Mode at power off"),
+        ];
+
+        for (mode, index, label) in modes {
+            assert_eq!(mode.index(), index);
+            assert_eq!(AncStartupMode::from_index(index), Some(mode));
+            assert_eq!(mode.as_arg(), index.to_string());
+            assert_eq!(mode.label(), label);
+        }
+
+        assert_eq!(AncStartupMode::Off.next(), AncStartupMode::NoiseCancelling);
+        assert_eq!(
+            AncStartupMode::NoiseCancelling.next(),
+            AncStartupMode::Ambient
+        );
+        assert_eq!(
+            AncStartupMode::Ambient.next(),
+            AncStartupMode::ModeAtPowerOff
+        );
+        assert_eq!(AncStartupMode::ModeAtPowerOff.next(), AncStartupMode::Off);
+        assert_eq!(AncStartupMode::from_index(4), None);
+        assert_eq!(AncStartupMode::from_index(255), None);
+        assert_eq!(AncStartupMode::default(), AncStartupMode::Off);
+    }
+
+    #[test]
+    fn anc_startup_mode_serde_uses_u8_and_rejects_invalid_indices() {
+        for (mode, json) in [
+            (AncStartupMode::Off, "0"),
+            (AncStartupMode::NoiseCancelling, "1"),
+            (AncStartupMode::Ambient, "2"),
+            (AncStartupMode::ModeAtPowerOff, "3"),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            assert_eq!(serde_json::from_str::<AncStartupMode>(json).unwrap(), mode);
+        }
+
+        assert!(serde_json::from_str::<AncStartupMode>("4").is_err());
+        assert!(serde_json::from_str::<AncStartupMode>("-1").is_err());
+        assert!(serde_json::from_str::<AncStartupMode>("\"1\"").is_err());
+    }
+
+    #[test]
+    fn anc_button_modes_to_arg_covers_all_combinations() {
+        assert_eq!(
+            AncButtonModes::default(),
+            AncButtonModes {
+                off: false,
+                anc: false,
+                ambient: false,
+            }
+        );
+        assert_eq!(AncButtonModes::default().count(), 0);
+        assert_eq!(AncButtonModes::default().to_arg(), None);
+
+        for (off, anc, ambient, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some("off")),
+            (false, true, false, Some("anc")),
+            (false, false, true, Some("ambient")),
+            (true, true, false, Some("off,anc")),
+            (true, false, true, Some("off,ambient")),
+            (false, true, true, Some("anc,ambient")),
+            (true, true, true, Some("off,anc,ambient")),
+        ] {
+            let modes = AncButtonModes { off, anc, ambient };
+            assert_eq!(modes.to_arg().as_deref(), expected, "{modes:?}");
+            assert_eq!(modes.count(), off as u8 + anc as u8 + ambient as u8);
+        }
+    }
+
+    #[test]
+    fn anc_button_modes_serde_roundtrips_as_active_name_list() {
+        let cases = [
+            (AncButtonModes::default(), "[]"),
+            (
+                AncButtonModes {
+                    off: true,
+                    anc: false,
+                    ambient: false,
+                },
+                r#"["off"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: false,
+                    anc: true,
+                    ambient: false,
+                },
+                r#"["anc"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: false,
+                    anc: false,
+                    ambient: true,
+                },
+                r#"["ambient"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: true,
+                    anc: true,
+                    ambient: false,
+                },
+                r#"["off","anc"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: true,
+                    anc: false,
+                    ambient: true,
+                },
+                r#"["off","ambient"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: false,
+                    anc: true,
+                    ambient: true,
+                },
+                r#"["anc","ambient"]"#,
+            ),
+            (
+                AncButtonModes {
+                    off: true,
+                    anc: true,
+                    ambient: true,
+                },
+                r#"["off","anc","ambient"]"#,
+            ),
+        ];
+
+        for (modes, json) in cases {
+            assert_eq!(serde_json::to_string(&modes).unwrap(), json);
+            assert_eq!(serde_json::from_str::<AncButtonModes>(json).unwrap(), modes);
+        }
+    }
+
+    #[test]
+    fn anc_button_modes_deserialization_is_tolerant() {
+        assert_eq!(
+            serde_json::from_str::<AncButtonModes>(r#"["ambient","bogus",42,null,"off"]"#).unwrap(),
+            AncButtonModes {
+                off: true,
+                anc: false,
+                ambient: true,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<AncButtonModes>(r#""anc, ambient""#).unwrap(),
+            AncButtonModes {
+                off: false,
+                anc: true,
+                ambient: true,
+            }
+        );
+
+        for invalid in ["null", "42", "{}", "true", r#"["bogus"]"#] {
+            assert_eq!(
+                serde_json::from_str::<AncButtonModes>(invalid).unwrap(),
+                AncButtonModes::default(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_and_bluetooth_write_commands_use_the_expected_flags() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(args_of(&headset.inactive_time_command(0)), vec!["-i", "0"]);
+        assert_eq!(
+            args_of(&headset.inactive_time_command(90)),
+            vec!["-i", "90"]
+        );
+        assert_eq!(
+            args_of(&headset.bt_when_powered_on_command(false)),
+            vec!["--bt-when-powered-on", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.bt_when_powered_on_command(true)),
+            vec!["--bt-when-powered-on", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.bt_call_volume_command(0)),
+            vec!["--bt-call-volume", "0"]
+        );
+        assert_eq!(
+            args_of(&headset.bt_call_volume_command(100)),
+            vec!["--bt-call-volume", "100"]
+        );
+        for mode in [
+            AncStartupMode::Off,
+            AncStartupMode::NoiseCancelling,
+            AncStartupMode::Ambient,
+            AncStartupMode::ModeAtPowerOff,
+        ] {
+            assert_eq!(
+                args_of(&headset.anc_startup_mode_command(mode)),
+                vec!["--anc-startup-mode", mode.as_arg()]
+            );
+        }
+        assert_eq!(
+            args_of(&headset.anc_button_modes_command(AncButtonModes {
+                off: false,
+                anc: true,
+                ambient: true,
+            })),
+            vec!["--anc-button-modes", "anc,ambient"]
+        );
+        assert_eq!(
+            args_of(&headset.anc_button_modes_command(AncButtonModes {
+                off: true,
+                anc: true,
+                ambient: true,
+            })),
+            vec!["--anc-button-modes", "off,anc,ambient"]
+        );
+        // An empty selection still passes the empty argument so
+        // HeadsetControl rejects the command.
+        assert_eq!(
+            args_of(&headset.anc_button_modes_command(AncButtonModes::default())),
+            vec!["--anc-button-modes", ""]
+        );
+    }
+
+    #[test]
+    fn power_and_bluetooth_write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+
+        assert_eq!(
+            args_of(&headset.inactive_time_command(15)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-i", "15"]
+        );
+        assert_eq!(
+            args_of(&headset.bt_when_powered_on_command(true)),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--bt-when-powered-on",
+                "1"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.bt_call_volume_command(50)),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--bt-call-volume",
+                "50"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.anc_startup_mode_command(AncStartupMode::ModeAtPowerOff)),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--anc-startup-mode",
+                "3"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.anc_button_modes_command(AncButtonModes {
+                off: true,
+                anc: false,
+                ambient: true,
+            })),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--anc-button-modes",
+                "off,ambient"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.anc_button_modes_command(AncButtonModes::default())),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--anc-button-modes",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn mock_records_power_and_bluetooth_writes() {
+        let headset = mock::MockHeadset::available();
+        let startup_mode = AncStartupMode::ModeAtPowerOff;
+        let button_modes = AncButtonModes {
+            off: true,
+            anc: true,
+            ambient: false,
+        };
+
+        headset.set_inactive_time(0).unwrap();
+        headset.set_inactive_time(90).unwrap();
+        headset.set_bt_when_powered_on(true).unwrap();
+        headset.set_bt_when_powered_on(false).unwrap();
+        headset.set_bt_call_volume(0).unwrap();
+        headset.set_bt_call_volume(100).unwrap();
+        headset.set_anc_startup_mode(startup_mode).unwrap();
+        headset.set_anc_button_modes(button_modes).unwrap();
+        headset
+            .set_anc_button_modes(AncButtonModes::default())
+            .unwrap();
+
+        assert_eq!(*headset.inactive_time_calls.borrow(), vec![0, 90]);
+        assert_eq!(
+            *headset.bt_when_powered_on_calls.borrow(),
+            vec![true, false]
+        );
+        assert_eq!(*headset.bt_call_volume_calls.borrow(), vec![0, 100]);
+        assert_eq!(*headset.anc_startup_mode_calls.borrow(), vec![startup_mode]);
+        assert_eq!(
+            *headset.anc_button_modes_calls.borrow(),
+            vec![button_modes, AncButtonModes::default()]
+        );
+    }
+
+    #[test]
+    fn mock_can_fail_power_and_bluetooth_writes() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+        let startup_mode = AncStartupMode::Ambient;
+        let button_modes = AncButtonModes {
+            off: false,
+            anc: true,
+            ambient: true,
+        };
+
+        assert_eq!(
+            headset.set_inactive_time(15),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_bt_when_powered_on(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_bt_call_volume(50),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_anc_startup_mode(startup_mode),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_anc_button_modes(button_modes),
+            Err(HeadsetError::CommandFailed(1))
+        );
+
+        assert_eq!(*headset.inactive_time_calls.borrow(), vec![15]);
+        assert_eq!(*headset.bt_when_powered_on_calls.borrow(), vec![true]);
+        assert_eq!(*headset.bt_call_volume_calls.borrow(), vec![50]);
+        assert_eq!(*headset.anc_startup_mode_calls.borrow(), vec![startup_mode]);
+        assert_eq!(*headset.anc_button_modes_calls.borrow(), vec![button_modes]);
     }
 }

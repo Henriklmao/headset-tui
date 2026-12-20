@@ -28,7 +28,7 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
 
 **headset-tui** provides a fast, keyboard-driven frontend for [HeadsetControl](https://github.com/Sapd/HeadsetControl) in your Linux terminal — with optional **Waybar** integration. Instead of running one-off CLI commands to check battery percentage or adjust sidetone, you get:
 
-1. **An interactive terminal UI (TUI)** built with Rust and [ratatui](https://ratatui.rs/) for real-time battery monitoring, sidetone control, configurable presets, capability-aware device controls (lights, light color, notification sound, voice prompts, volume, ANC, equalizer presets, microphone controls, mic status), a headset picker, and in-app keybinding configuration.
+1. **An interactive terminal UI (TUI)** built with Rust and [ratatui](https://ratatui.rs/) for real-time battery monitoring, sidetone control, configurable presets, capability-aware device controls (lights, light color, notification sound, voice prompts, volume, ANC, equalizer presets, microphone controls, power/Bluetooth settings, mic status), a headset picker, and in-app keybinding configuration.
 2. **Optional Waybar module support** with color-coded Nerd Font battery icons, rich multiline hover tooltips (device name, remaining battery time, time to full charge, and microphone mute state), scroll-wheel sidetone adjustment, and right-click sidetone toggling.
 
 > **Hardware support:** Works with all USB and wireless headsets supported by [HeadsetControl](https://github.com/Sapd/HeadsetControl#supported-devices) (including Corsair, SteelSeries, Logitech, HyperX, Razer, Roccat, and more). You can also try every feature without hardware using `--test`.
@@ -40,12 +40,12 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
 - **Optional Waybar Battery Status & Tooltip** — Color-coded Nerd Font icon in Waybar (blue while charging, green >50%, yellow 15–50%, red <15%) with a multiline tooltip showing battery percentage, device name, remaining/full-charge time, and mic mute state. Automatically hides from Waybar when no headset is available.
 - **Interactive Sidetone Gauge (`0–128`)** — Smooth real-time adjustment with debounced device writes: held keys update the TUI immediately and send only the final level to your headset.
 - **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
-- **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set the **light color** (`#RRGGBB`), toggle **notification sound** and **voice prompts**, set **volume** (`0–128`), cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, set **microphone volume** (`0–128`), cycle the **microphone noise filter** (`Off` → `Low` → `High`), toggle **rotate to mute**, set **microphone mute LED brightness** (`0–3`), and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
+- **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set the **light color** (`#RRGGBB`), toggle **notification sound** and **voice prompts**, set **volume** (`0–128`), cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, set **microphone volume** (`0–128`), cycle the **microphone noise filter** (`Off` → `Low` → `High`), toggle **rotate to mute**, set **microphone mute LED brightness** (`0–3`), set **inactive time** (`0–90` min), toggle **Bluetooth when powered on**, set **Bluetooth call volume** (`0–100`), cycle **ANC startup mode**, edit **ANC button modes** in a checkbox subview, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
 - **Verbose Diagnostics (`v`)** — View battery state, voltage when reported, active mode, sidetone support and source, remaining/full time, key status, read-only **Chatmix** dial position, and a wrapped list of reported capabilities when available.
 - **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic key-help overlay.
 - **Waybar Scroll & Script CLI** — `--increase`, `--decrease`, `--set-sidetone`, and `--toggle-sidetone` for Waybar scroll handlers, keybindings, and automation scripts.
 - **Multi-Device Selection (`p` / `--device`)** — Pick a connected headset in the TUI with `p`; the choice is saved to `config.toml`. You can also target a specific headset by USB `VID:PID` via `--device` or `config.toml`.
-- **Per-Device Sidetone & State Persistence** — Remembers sidetone globally and lights, light color, notification sound, voice prompts, volume, ANC, EQ preset, microphone volume, noise filter, rotate-to-mute, and mute LED brightness per device across restarts for headsets that do not support hardware read-back (such as many Corsair models).
+- **Per-Device Sidetone & State Persistence** — Remembers sidetone globally and lights, light color, notification sound, voice prompts, volume, ANC, EQ preset, microphone volume, noise filter, rotate-to-mute, mute LED brightness, inactive time, Bluetooth settings, and ANC startup/button modes per device across restarts for headsets that do not support hardware read-back (such as many Corsair models).
 - **Safe Waybar Installer** — `headset-tui --install-waybar-config` atomically updates `~/.config/waybar/config.jsonc` as your normal user and saves a `.bak` backup.
 - **Zero-Hardware Test Mode (`--test`)** — Run the TUI, CLI, and Waybar output against HeadsetControl's simulated device (`--test-device`) using isolated `.test` config and cache files.
 
@@ -63,8 +63,8 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
   <tr>
     <td width="50%" align="center">
       <strong>Device Controls Modal (<code>m</code>)</strong><br />
-      <sub>Lights, light color, sounds, Volume, ANC, EQ presets, Mic controls, and Mic status</sub><br /><br />
-      <img src="docs/tui-device-controls.png" alt="headset-tui device controls modal showing Lights, light color, notification sound, voice prompts, Volume, ANC, Equalizer Preset, Microphone controls, and Microphone status" />
+      <sub>Lights, light color, sounds, Volume, ANC, EQ presets, Mic controls, power/Bluetooth controls, and Mic status</sub><br /><br />
+      <img src="docs/tui-device-controls.png" alt="headset-tui device controls modal showing Lights, light color, notification sound, voice prompts, Volume, ANC, Equalizer Preset, Microphone controls, power and Bluetooth controls, and Microphone status" />
     </td>
     <td width="50%" align="center">
       <strong>Verbose Status Mode (<code>v</code>)</strong><br />
@@ -269,10 +269,19 @@ Shows the connected headset name and only the controls and sensors supported by 
 - **Mic noise filter (`Off` / `Low` / `High`, default `Off`)**: Press `Enter` or `Space` to cycle `Off -> Low -> High -> Off`.
 - **Rotate to mute (`On` / `Off`, default `Off`)**: Press `Enter` or `Space` to toggle.
 - **Mic mute LED (`0–3`, default display `1`)**: Press `Enter` or `Space` to cycle `0 -> 1 -> 2 -> 3 -> 0`.
+- **Inactive Time (`0–90` min)**: Displays `Inactive time: <N> min` or `Inactive time: Never` for `0` (default `Never` when no value is cached). Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels).
+- **Bluetooth When Powered On (`On` / `Off`)**: Press `Enter` or `Space` to toggle (default `Off` when no value is cached).
+- **Bluetooth Call Volume (`0–100`)**: Displays `BT call volume: <N>/100` (default `50/100` when no value is cached). Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels).
+- **ANC Startup Mode (`Off` / `Noise cancelling` / `Ambient` / `Mode at power off`)**: Press `Enter` or `Space` to cycle `0 → 1 → 2 → 3 → 0`; every change is written immediately.
+- **ANC Button Modes**: Shows a summary such as `ANC button modes: Off, Noise cancelling`, or `Not configured` when no mode is set. Press `Enter` or `Space` to open the checkbox subview:
+  - Three checkboxes: `[x] Off`, `[x] Noise cancelling`, `[x] Ambient`.
+  - Navigate with `↑`/`↓` or `Tab`/`Shift+Tab` (also `Home`/`End`); press `Enter` or `Space` to toggle the selected mode.
+  - Press `F2` to save and return to the list. An empty selection is rejected with a message (`Select at least one mode`) and no write is attempted.
+  - Press `Esc` to discard changes and return to the list at the same selected row (it does not close the modal).
 - **Microphone Status (read-only)**: Displays `Mic: muted` / `Mic: unmuted` and `Mic attached: yes` / `no` when reported.
 - **Chatmix (read-only)**: Displayed in Verbose mode (`v`) when reported.
 
-Numeric rows share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal is open. Display defaults (`64`, `Off`, `Off`, `1`) are used only until a value is written or loaded from the cache.
+Numeric rows (`Volume`, `Mic volume`, `Inactive time`, and `BT call volume`) share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Toggle and cycle rows (`Lights`, `Notification sound`, `Voice prompts`, `ANC`, `Equalizer preset`, `Mic noise filter`, `Rotate to mute`, `Mic mute LED`, `Bluetooth when powered on`, `ANC startup mode`, and `ANC button modes`) use `Enter` or `Space`; `Light color` uses the separate hex editor described above. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal (including subviews) is open. Display defaults (`64`, `Off`, `Off`, `1`, `Never`, `Off`, `50/100`) are used only until a value is written or loaded from the cache.
 
 ### Verbose Status Panel (`v`)
 
@@ -364,13 +373,13 @@ Selecting a headset with the picker (`p`) updates the `device` value above. Olde
 
 ## Sidetone Persistence & Caching
 
-Many headsets (including several Corsair models) support *writing* controls such as sidetone, lights, light color, notification sound, voice prompts, volume, ANC, EQ presets, or microphone controls, but do not expose readable status back through HeadsetControl. `headset-tui` handles this transparently:
+Many headsets (including several Corsair models) support *writing* controls such as sidetone, lights, light color, notification sound, voice prompts, volume, ANC, EQ presets, microphone controls, power-off time, Bluetooth settings, or ANC startup/button modes, but do not expose readable status back through HeadsetControl. `headset-tui` handles this transparently:
 
 1. **Readable hardware state**: When HeadsetControl reports a `sidetone` or `headset_volume` object in `-o json`, the live device value is used and synced.
 2. **Local state fallback**: Otherwise, `headset-tui` remembers the last successful value it wrote and restores sidetone on TUI startup:
    - `~/.cache/headset-tui-sidetone-level` — last set sidetone level
    - `~/.cache/headset-tui-sidetone-state` — Waybar `--toggle-sidetone` state
-   - `~/.cache/headset-tui-device-state` — per-device TOML cache for `volume`, `anc`, `equalizer_preset`, `lights_on`, `light_color`, `notification_sound`, `voice_prompts`, `mic_volume`, `noise_filter`, `rotate_to_mute`, and `mic_mute_led_brightness`
+   - `~/.cache/headset-tui-device-state` — per-device TOML cache for `volume`, `anc`, `equalizer_preset`, `lights_on`, `inactive_time`, `bt_when_powered_on`, `bt_call_volume`, `anc_startup_mode`, `anc_button_modes`, `light_color`, `notification_sound`, `voice_prompts`, `mic_volume`, `noise_filter`, `rotate_to_mute`, and `mic_mute_led_brightness`
    - `~/.cache/headset-tui-lights-state` — legacy lights file, read only as a fallback for older caches and no longer written
 3. **Per-device cache format**: `~/.cache/headset-tui-device-state` stores one table per headset keyed by its canonical USB ID (`vid:pid`), or `"unknown"` when the device reports no ID:
 
@@ -380,16 +389,21 @@ volume = 80
 anc = 1
 equalizer_preset = 2
 lights_on = true
+inactive_time = 15
+bt_when_powered_on = true
+bt_call_volume = 70
+anc_startup_mode = 2
+anc_button_modes = ["off", "anc"]
+light_color = "1a2b3c"
+notification_sound = true
+voice_prompts = false
 mic_volume = 64
 noise_filter = 1
 rotate_to_mute = false
 mic_mute_led_brightness = 1
-light_color = "1a2b3c"
-notification_sound = true
-voice_prompts = false
 ```
 
-   `noise_filter` is stored as a numeric index (`0` = Off, `1` = Low, `2` = High), and colors are stored as lowercase hex without `#`. Older flat files (`volume`, `anc`, `equalizer_preset` at the top level) are migrated to the active device's entry on load. If an active device has no `lights_on` yet and the legacy `headset-tui-lights-state` file exists, its value is read as a fallback and persisted into the per-device cache on the next successful save. Missing or corrupt cache files fall back to defaults, out-of-range values are clamped (`volume` and `mic_volume` to `0–128`, `mic_mute_led_brightness` to `0–3`), and invalid values or types in the microphone fields are ignored as unset without discarding the rest of the cache. A malformed or wrongly typed `light_color` value is ignored (`None`) without discarding the rest of the device entry or cache. Display defaults are not written until a successful write, and `--test` uses the same format with the `.test` suffix.
+   `anc_startup_mode` is stored as a numeric index (`0` Off, `1` Noise cancelling, `2` Ambient, `3` Mode at power off). `anc_button_modes` is stored as the list of active mode names in the fixed order `off`, `anc`, `ambient`; an empty selection is rejected before any backend call, and unknown names are ignored when reading older or hand-edited files. `noise_filter` is stored as a numeric index (`0` = Off, `1` = Low, `2` = High), and colors are stored as lowercase hex without `#`. Older flat files (`volume`, `anc`, `equalizer_preset` at the top level) are migrated to the active device's entry on load. If an active device has no `lights_on` yet and the legacy `headset-tui-lights-state` file exists, its value is read as a fallback and persisted into the per-device cache on the next successful save. Missing or corrupt cache files fall back to defaults. Out-of-range values are clamped (`volume` and `mic_volume` to `0–128`, `mic_mute_led_brightness` to `0–3`, `inactive_time` to `0–90`, `bt_call_volume` to `0–100`), and invalid values, field types, or out-of-range enum indices are ignored per field without discarding the rest of the device entry or cache. The microphone fields and `light_color` use the same tolerant per-field handling, and malformed `anc_button_modes` values fall back to the unset default. Display defaults are not written until a successful write, and `--test` uses the same format with the `.test` suffix.
 4. **Safety guard**: Devices without sidetone support are never written to, and failed writes leave cached state unchanged.
 
 ---
@@ -418,7 +432,7 @@ headset-tui --config --test           # Edit isolated test config
 - Requires a `headsetcontrol` build supporting `--test-device` (listed under `ADVANCED` in `headsetcontrol --help-all`).
 - If real headsets are connected alongside the mock device, `headset-tui --test` automatically picks the mock device ID (e.g. `f00b:a00c`) unless `--device` or `device` in `config.test.toml` overrides it.
 - In `--test` mode the picker (`p`) lists the devices reported by `--test-device` and marks the mock device `[mock]`; selecting a device persists it to `config.test.toml`.
-- The simulated device accepts control writes (lights, light color, notification sound, voice prompts, volume, ANC, EQ presets, mic volume, noise filter, rotate to mute, mute LED brightness) and reports success, but it does not persist or read them back. `headset-tui` still stores successful writes in its isolated `.test` per-device cache, so the modal shows the last written values and nothing touches real hardware or real cache files; unit tests use `MockHeadset`, which records every call and can simulate write failures.
+- The simulated device accepts control writes (lights, light color, notification sound, voice prompts, volume, ANC, EQ presets, mic volume, noise filter, rotate to mute, mute LED brightness, inactive time, Bluetooth when powered on, Bluetooth call volume, ANC startup mode, ANC button modes) and reports success, but it does not persist or read them back. `headset-tui` still stores successful writes in its isolated `.test` per-device cache, so the modal shows the last written values and nothing touches real hardware or real cache files; unit tests use `MockHeadset`, which records every call and can simulate write failures.
 
 ---
 

@@ -3,8 +3,8 @@
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
 use crate::headset::{
-    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, NoiseFilter, Rgb,
-    SIDETONE_MAX,
+    AncButtonModes, AncMode, AncStartupMode, BatteryState, DeviceId, Headset, HeadsetError,
+    HeadsetStatus, NoiseFilter, Rgb, SIDETONE_MAX,
 };
 use crate::input::Action;
 use serde::Deserializer;
@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 
 /// Assumed volume used only when neither the device nor the cache reports one.
 pub const DEFAULT_VOLUME: u8 = 77;
+
+/// Maximum idle time in minutes before the headset turns off (0 means never).
+pub const INACTIVE_TIME_MAX: u8 = 90;
+
+/// Maximum Bluetooth call volume accepted by HeadsetControl.
+pub const BT_CALL_VOLUME_MAX: u8 = 100;
 
 /// Maximum microphone volume accepted by HeadsetControl.
 pub const MIC_VOLUME_MAX: u8 = 128;
@@ -70,6 +76,36 @@ pub struct DeviceState {
     pub notification_sound: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_prompts: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_inactive_time"
+    )]
+    pub inactive_time: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_bt_when_powered_on"
+    )]
+    pub bt_when_powered_on: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_bt_call_volume"
+    )]
+    pub bt_call_volume: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_anc_startup_mode"
+    )]
+    pub anc_startup_mode: Option<AncStartupMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_anc_button_modes"
+    )]
+    pub anc_button_modes: Option<AncButtonModes>,
 }
 
 /// Deserialize a value tolerantly; invalid values or types become `None`.
@@ -127,6 +163,183 @@ where
         Some(toml::Value::String(text)) => Rgb::parse(&text),
         _ => None,
     })
+}
+
+/// Loose representation of a cached TOML value used to keep one malformed
+/// field from discarding the rest of the cache.
+enum RawValue {
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Str(String),
+    Seq(Vec<RawValue>),
+    Other,
+}
+
+struct RawValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RawValueVisitor {
+    type Value = RawValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any cached value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<RawValue, E> {
+        Ok(RawValue::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<RawValue, E> {
+        Ok(RawValue::Signed(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<RawValue, E> {
+        Ok(RawValue::Unsigned(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<RawValue, E> {
+        Ok(RawValue::Str(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<RawValue, E> {
+        Ok(RawValue::Str(value))
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<RawValue, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = sequence.next_element::<RawValue>()? {
+            items.push(item);
+        }
+        Ok(RawValue::Seq(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<RawValue, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(RawValue::Other)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<RawValue, E> {
+        Ok(RawValue::Other)
+    }
+
+    fn visit_char<E>(self, value: char) -> Result<RawValue, E> {
+        Ok(RawValue::Str(value.to_string()))
+    }
+
+    fn visit_bytes<E>(self, _value: &[u8]) -> Result<RawValue, E> {
+        Ok(RawValue::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<RawValue, E> {
+        Ok(RawValue::Other)
+    }
+
+    fn visit_none<E>(self) -> Result<RawValue, E> {
+        Ok(RawValue::Other)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<RawValue, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawValue::deserialize(deserializer)
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<RawValue, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawValue::deserialize(deserializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(RawValueVisitor)
+    }
+}
+
+fn clamped_u8(value: RawValue, max: u8) -> Option<u8> {
+    match value {
+        RawValue::Unsigned(number) => Some(number.min(u64::from(max)) as u8),
+        RawValue::Signed(number) if number >= 0 => Some((number as u64).min(u64::from(max)) as u8),
+        _ => None,
+    }
+}
+
+fn deserialize_inactive_time<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(clamped_u8(value, INACTIVE_TIME_MAX))
+}
+
+fn deserialize_bt_call_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(clamped_u8(value, BT_CALL_VOLUME_MAX))
+}
+
+fn deserialize_bt_when_powered_on<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(match value {
+        RawValue::Bool(value) => Some(value),
+        _ => None,
+    })
+}
+
+fn deserialize_anc_startup_mode<'de, D>(deserializer: D) -> Result<Option<AncStartupMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(clamped_u8(value, u8::MAX).and_then(AncStartupMode::from_index))
+}
+
+fn raw_value_to_json(value: RawValue) -> serde_json::Value {
+    match value {
+        RawValue::Bool(value) => serde_json::Value::Bool(value),
+        RawValue::Signed(value) => serde_json::Value::from(value),
+        RawValue::Unsigned(value) => serde_json::Value::from(value),
+        RawValue::Str(value) => serde_json::Value::String(value),
+        RawValue::Seq(items) => {
+            serde_json::Value::Array(items.into_iter().map(raw_value_to_json).collect())
+        }
+        RawValue::Other => serde_json::Value::Null,
+    }
+}
+
+fn deserialize_anc_button_modes<'de, D>(deserializer: D) -> Result<Option<AncButtonModes>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = raw_value_to_json(RawValue::deserialize(deserializer)?);
+    match value {
+        serde_json::Value::Array(_) | serde_json::Value::String(_) => {
+            serde_json::from_value::<AncButtonModes>(value)
+                .map(Some)
+                .map_err(|err| serde::de::Error::custom(err.to_string()))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
@@ -694,6 +907,12 @@ fn sanitize_device_state(state: &mut DeviceState) {
     if let Some(brightness) = state.mic_mute_led_brightness {
         state.mic_mute_led_brightness = Some(brightness.min(MIC_MUTE_LED_MAX));
     }
+    if let Some(inactive_time) = state.inactive_time {
+        state.inactive_time = Some(inactive_time.min(INACTIVE_TIME_MAX));
+    }
+    if let Some(bt_call_volume) = state.bt_call_volume {
+        state.bt_call_volume = Some(bt_call_volume.min(BT_CALL_VOLUME_MAX));
+    }
 }
 
 /// Read the per-device cache.
@@ -947,6 +1166,97 @@ pub fn write_voice_prompts(
 
     let previous = states.get(device).copied();
     states.entry(device).voice_prompts = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the idle power-off time from the device modal and persist it on
+/// success, clamping it to the supported range.
+pub fn write_inactive_time(
+    headset: &dyn Headset,
+    minutes: u8,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    let minutes = minutes.min(INACTIVE_TIME_MAX);
+    headset
+        .set_inactive_time(minutes)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).inactive_time = Some(minutes);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the Bluetooth-when-powered-on flag from the device modal and persist
+/// it on success.
+pub fn write_bt_when_powered_on(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_bt_when_powered_on(on)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).bt_when_powered_on = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the Bluetooth call volume from the device modal and persist it on
+/// success, clamping it to the supported range.
+pub fn write_bt_call_volume(
+    headset: &dyn Headset,
+    level: u8,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    let level = level.min(BT_CALL_VOLUME_MAX);
+    headset
+        .set_bt_call_volume(level)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).bt_call_volume = Some(level);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the ANC startup mode from the device modal and persist it on success.
+pub fn write_anc_startup_mode(
+    headset: &dyn Headset,
+    mode: AncStartupMode,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_anc_startup_mode(mode)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).anc_startup_mode = Some(mode);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the ANC button modes from the device modal and persist them on
+/// success. The modal blocks saving an empty selection before calling this.
+pub fn write_anc_button_modes(
+    headset: &dyn Headset,
+    modes: AncButtonModes,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_anc_button_modes(modes)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).anc_button_modes = Some(modes);
     commit_device_states(path, states, device, previous)
 }
 
@@ -1611,6 +1921,15 @@ mod tests {
                 light_color: Some(Rgb::new(0x1a, 0x2b, 0x3c)),
                 notification_sound: Some(true),
                 voice_prompts: Some(false),
+                inactive_time: Some(15),
+                bt_when_powered_on: Some(true),
+                bt_call_volume: Some(70),
+                anc_startup_mode: Some(AncStartupMode::ModeAtPowerOff),
+                anc_button_modes: Some(AncButtonModes {
+                    off: true,
+                    anc: false,
+                    ambient: true,
+                }),
             },
         );
         states.devices.insert(
@@ -1638,6 +1957,11 @@ mod tests {
         assert!(text.contains("light_color = \"1a2b3c\""));
         assert!(text.contains("notification_sound = true"));
         assert!(text.contains("voice_prompts = false"));
+        assert!(text.contains("inactive_time = 15"));
+        assert!(text.contains("bt_when_powered_on = true"));
+        assert!(text.contains("bt_call_volume = 70"));
+        assert!(text.contains("anc_startup_mode = 3"));
+        assert!(text.contains("anc_button_modes"));
     }
 
     #[test]
@@ -1662,6 +1986,11 @@ mod tests {
         assert!(!text.contains("light_color"));
         assert!(!text.contains("notification_sound"));
         assert!(!text.contains("voice_prompts"));
+        assert!(!text.contains("inactive_time"));
+        assert!(!text.contains("bt_when_powered_on"));
+        assert!(!text.contains("bt_call_volume"));
+        assert!(!text.contains("anc_startup_mode"));
+        assert!(!text.contains("anc_button_modes"));
     }
 
     #[test]
@@ -2280,6 +2609,292 @@ mod tests {
         assert!(write_mic_volume(&headset, 80, &mut empty, device, &path).is_err());
         assert!(empty.get(device).is_none());
         assert!(empty.devices.is_empty());
+    }
+
+    #[test]
+    fn save_and_load_device_states_round_trips_power_and_bluetooth_fields() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let modes = AncButtonModes {
+            off: true,
+            anc: false,
+            ambient: true,
+        };
+        let mut states = DeviceStates::default();
+        states.devices.insert(
+            device_key(device),
+            DeviceState {
+                volume: Some(50),
+                inactive_time: Some(15),
+                bt_when_powered_on: Some(true),
+                bt_call_volume: Some(70),
+                anc_startup_mode: Some(AncStartupMode::ModeAtPowerOff),
+                anc_button_modes: Some(modes),
+                ..DeviceState::default()
+            },
+        );
+
+        save_device_states(&path, &states).unwrap();
+
+        assert_eq!(load_device_states(&path, device), states);
+        let text = read(&path);
+        assert!(text.contains("inactive_time = 15"), "{text}");
+        assert!(text.contains("bt_when_powered_on = true"), "{text}");
+        assert!(text.contains("bt_call_volume = 70"), "{text}");
+        assert!(text.contains("anc_startup_mode = 3"), "{text}");
+        assert!(text.contains("anc_button_modes"), "{text}");
+        assert!(text.contains("\"off\""), "{text}");
+        assert!(text.contains("\"ambient\""), "{text}");
+        assert!(!text.contains("\"anc\""), "{text}");
+    }
+
+    #[test]
+    fn load_device_states_clamps_inactive_time_and_bt_call_volume() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        std::fs::write(
+            &path,
+            "inactive_time = 200\nbt_call_volume = 255\nvolume = 80\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.inactive_time, Some(INACTIVE_TIME_MAX));
+        assert_eq!(state.bt_call_volume, Some(BT_CALL_VOLUME_MAX));
+        assert_eq!(state.volume, Some(80));
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\ninactive_time = 91\nbt_call_volume = 101\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.inactive_time, Some(INACTIVE_TIME_MAX));
+        assert_eq!(state.bt_call_volume, Some(BT_CALL_VOLUME_MAX));
+    }
+
+    #[test]
+    fn load_device_states_ignores_invalid_power_and_bluetooth_fields_per_field() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for invalid in [
+            "inactive_time = \"long\"",
+            "inactive_time = -5",
+            "bt_when_powered_on = 1",
+            "bt_when_powered_on = \"yes\"",
+            "bt_call_volume = -1",
+            "bt_call_volume = 1.5",
+            "anc_startup_mode = 4",
+            "anc_startup_mode = 255",
+            "anc_startup_mode = \"ambient\"",
+            "anc_button_modes = 7",
+            "anc_button_modes = true",
+        ] {
+            std::fs::write(
+                &path,
+                format!("[devices.\"f00b:a00c\"]\nvolume = 80\n{invalid}\n"),
+            )
+            .unwrap();
+            let states = load_device_states(&path, active);
+            assert_eq!(
+                states.get(active),
+                Some(&DeviceState {
+                    volume: Some(80),
+                    ..DeviceState::default()
+                }),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_device_states_keeps_tolerant_anc_button_mode_lists() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nanc_button_modes = [\"off\", \"bogus\", 42, \"ambient\"]\n",
+        )
+        .unwrap();
+
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.volume, Some(80));
+        assert_eq!(
+            state.anc_button_modes,
+            Some(AncButtonModes {
+                off: true,
+                anc: false,
+                ambient: true,
+            })
+        );
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nanc_button_modes = \"anc, off\"\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        assert_eq!(
+            states.get(active).unwrap().anc_button_modes,
+            Some(AncButtonModes {
+                off: true,
+                anc: true,
+                ambient: false,
+            })
+        );
+    }
+
+    #[test]
+    fn write_power_and_bluetooth_controls_clamp_and_persist() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        let modes = AncButtonModes {
+            off: true,
+            anc: true,
+            ambient: false,
+        };
+
+        write_inactive_time(&headset, 120, &mut states, device, &path).unwrap();
+        write_bt_when_powered_on(&headset, true, &mut states, device, &path).unwrap();
+        write_bt_call_volume(&headset, 150, &mut states, device, &path).unwrap();
+        write_anc_startup_mode(
+            &headset,
+            AncStartupMode::Ambient,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap();
+        write_anc_button_modes(&headset, modes, &mut states, device, &path).unwrap();
+
+        assert_eq!(
+            *headset.inactive_time_calls.borrow(),
+            vec![INACTIVE_TIME_MAX]
+        );
+        assert_eq!(*headset.bt_when_powered_on_calls.borrow(), vec![true]);
+        assert_eq!(
+            *headset.bt_call_volume_calls.borrow(),
+            vec![BT_CALL_VOLUME_MAX]
+        );
+        assert_eq!(
+            *headset.anc_startup_mode_calls.borrow(),
+            vec![AncStartupMode::Ambient]
+        );
+        assert_eq!(*headset.anc_button_modes_calls.borrow(), vec![modes]);
+
+        let cached = load_device_states(&path, device);
+        let state = cached.get(device).unwrap();
+        assert_eq!(state.inactive_time, Some(INACTIVE_TIME_MAX));
+        assert_eq!(state.bt_when_powered_on, Some(true));
+        assert_eq!(state.bt_call_volume, Some(BT_CALL_VOLUME_MAX));
+        assert_eq!(state.anc_startup_mode, Some(AncStartupMode::Ambient));
+        assert_eq!(state.anc_button_modes, Some(modes));
+    }
+
+    #[test]
+    fn write_power_and_bluetooth_backend_failure_leaves_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).volume = Some(40);
+        let modes = AncButtonModes {
+            off: true,
+            anc: false,
+            ambient: false,
+        };
+
+        assert!(write_inactive_time(&headset, 120, &mut states, device, &path).is_err());
+        assert!(write_bt_when_powered_on(&headset, true, &mut states, device, &path).is_err());
+        assert!(write_bt_call_volume(&headset, 150, &mut states, device, &path).is_err());
+        assert!(
+            write_anc_startup_mode(
+                &headset,
+                AncStartupMode::NoiseCancelling,
+                &mut states,
+                device,
+                &path
+            )
+            .is_err()
+        );
+        assert!(write_anc_button_modes(&headset, modes, &mut states, device, &path).is_err());
+
+        assert_eq!(
+            *headset.inactive_time_calls.borrow(),
+            vec![INACTIVE_TIME_MAX]
+        );
+        assert_eq!(*headset.bt_when_powered_on_calls.borrow(), vec![true]);
+        assert_eq!(
+            *headset.bt_call_volume_calls.borrow(),
+            vec![BT_CALL_VOLUME_MAX]
+        );
+        assert_eq!(
+            *headset.anc_startup_mode_calls.borrow(),
+            vec![AncStartupMode::NoiseCancelling]
+        );
+        assert_eq!(*headset.anc_button_modes_calls.borrow(), vec![modes]);
+        assert_eq!(
+            states.get(device),
+            Some(&DeviceState {
+                volume: Some(40),
+                ..DeviceState::default()
+            })
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn save_failure_rolls_back_power_and_bluetooth_fields() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        states.entry(device).volume = Some(40);
+        let modes = AncButtonModes {
+            off: false,
+            anc: true,
+            ambient: true,
+        };
+
+        for result in [
+            write_inactive_time(&headset, 15, &mut states, device, &path),
+            write_bt_when_powered_on(&headset, true, &mut states, device, &path),
+            write_bt_call_volume(&headset, 60, &mut states, device, &path),
+            write_anc_startup_mode(
+                &headset,
+                AncStartupMode::ModeAtPowerOff,
+                &mut states,
+                device,
+                &path,
+            ),
+            write_anc_button_modes(&headset, modes, &mut states, device, &path),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains("could not save device state"), "{error}");
+        }
+
+        assert_eq!(
+            states.get(device),
+            Some(&DeviceState {
+                volume: Some(40),
+                ..DeviceState::default()
+            })
+        );
     }
 
     // -- apply_action: level changes ---------------------------------------
