@@ -11,7 +11,7 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
 ## Features
 
 - **Battery Display** - Shows battery percentage with color-coded icons (green >50%, yellow 15-50%, red <15%) and optional remaining/full-charge time when reported by HeadsetControl
-- **Battery Time Details** - The TUI battery line appends the compact remaining time and the verbose panel lists `Remaining:`/`Full in:`; the Waybar tooltip is multiline with battery status, device name and available times
+- **Battery Time Details** - The TUI battery line appends the compact remaining time (`2h 24m left`) and the verbose panel lists `Remaining:`/`Full in:`; the Waybar tooltip is multiline with battery status, device name and available times
 - **Sidetone Control** - Interactive TUI to adjust sidetone levels (0-128); held
   keys update the gauge immediately and send only the final level to the device
 - **Sidetone Presets** - Keys `1`-`5` jump to five configurable presets
@@ -122,7 +122,7 @@ You can modify the position in your waybar manually here `~/.config/waybar/confi
 
 The Waybar tooltip shows the existing glyph and battery status on its first
 line. When HeadsetControl provides them, extra lines list the device name, the
-estimated remaining time (`Remaining: 2h 24m`) or time to full
+estimated remaining time (`Remaining: 2h 24m left`) or time to full
 (`Full in: 45m`), and the microphone state (`Mic: muted` or `Mic: unmuted`);
 missing values are omitted.
 

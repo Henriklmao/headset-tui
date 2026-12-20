@@ -71,7 +71,7 @@ fn battery_tooltip(status: &HeadsetStatus) -> String {
     }
 
     if let Some(minutes) = status.time_to_empty_min {
-        lines.push(format!("Remaining: {}", format_minutes(minutes)));
+        lines.push(format!("Remaining: {} left", format_minutes(minutes)));
     }
 
     if let Some(minutes) = status.time_to_full_min {
@@ -195,7 +195,7 @@ mod tests {
 
         assert_eq!(
             output.tooltip.as_deref(),
-            Some("󱊣 90%\nTest Device\nRemaining: 2h 24m")
+            Some("󱊣 90%\nTest Device\nRemaining: 2h 24m left")
         );
     }
 
@@ -309,7 +309,7 @@ mod tests {
 
         assert_eq!(
             output.tooltip.as_deref(),
-            Some("󱊣 90%\nTest Device\nRemaining: 0m\nFull in: 2h 0m")
+            Some("󱊣 90%\nTest Device\nRemaining: 0m left\nFull in: 2h 0m")
         );
     }
 

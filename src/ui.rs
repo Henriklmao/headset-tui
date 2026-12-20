@@ -94,7 +94,7 @@ fn draw_with_overlays(
 
     let remaining = state
         .time_to_empty_min
-        .map(|minutes| format!(" ({})", format_minutes(minutes)))
+        .map(|minutes| format!(" ({} left)", format_minutes(minutes)))
         .unwrap_or_default();
     let mut battery_text = vec![match state.battery {
         Some(level) if level >= 0 => Line::from(vec![Span::styled(
@@ -159,7 +159,7 @@ fn draw_with_overlays(
         )));
         let mut timing_parts = Vec::new();
         if let Some(minutes) = state.time_to_empty_min {
-            timing_parts.push(format!("Remaining: {}", format_minutes(minutes)));
+            timing_parts.push(format!("Remaining: {} left", format_minutes(minutes)));
         }
         if let Some(minutes) = state.time_to_full_min {
             timing_parts.push(format!("Full in: {}", format_minutes(minutes)));
@@ -798,7 +798,7 @@ mod tests {
         let rendered = render(&state, &KeyConfig::default());
 
         assert!(rendered.contains("Battery: 42% - Test Device"));
-        assert!(rendered.contains("Battery: 42% - Test Device (2h 24m)"));
+        assert!(rendered.contains("Battery: 42% - Test Device (2h 24m left)"));
     }
 
     #[test]
@@ -817,7 +817,7 @@ mod tests {
 
         let rendered = render(&state, &KeyConfig::default());
 
-        assert!(rendered.contains("Battery: 42% - Test Device (0m)"));
+        assert!(rendered.contains("Battery: 42% - Test Device (0m left)"));
     }
 
     #[test]
@@ -1027,7 +1027,7 @@ mod tests {
 
         let rendered = render(&state, &KeyConfig::default());
 
-        assert!(rendered.contains("Remaining: 2h 24m"));
+        assert!(rendered.contains("Remaining: 2h 24m left"));
         assert!(rendered.contains("Full in: 45m"));
     }
 
@@ -1038,7 +1038,7 @@ mod tests {
         state.time_to_empty_min = Some(144);
 
         let rendered = render(&state, &KeyConfig::default());
-        assert!(rendered.contains("Remaining: 2h 24m"));
+        assert!(rendered.contains("Remaining: 2h 24m left"));
         assert!(!rendered.contains("Full in:"));
 
         state.time_to_empty_min = None;
