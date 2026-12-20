@@ -2,7 +2,7 @@
 //!
 //! The modal shows only the controls and readings the connected device
 //! supports. Lights, volume, ANC and equalizer presets are writable;
-//! microphone status and chatmix are read-only.
+//! microphone status is read-only. Chatmix is read-only and not shown here.
 
 use crate::app::{DEFAULT_VOLUME, UiState};
 use crate::headset::{AncMode, SIDETONE_MAX};
@@ -17,7 +17,6 @@ pub enum DeviceRow {
     EqualizerPreset,
     Mic,
     MicAttached,
-    Chatmix,
 }
 
 /// What the event loop should do after the device modal handled a key.
@@ -42,7 +41,6 @@ pub struct DeviceEditor {
     pub capabilities: Vec<String>,
     pub mic_muted: Option<bool>,
     pub mic_attached: Option<bool>,
-    pub chatmix: Option<u8>,
     pub lights_on: bool,
     /// Volume displayed in the modal (status read wins over the local cache).
     pub volume: u8,
@@ -69,7 +67,6 @@ impl DeviceEditor {
         capabilities: Vec<String>,
         mic_muted: Option<bool>,
         mic_attached: Option<bool>,
-        chatmix: Option<u8>,
         lights_on: bool,
     ) -> Self {
         Self {
@@ -77,7 +74,6 @@ impl DeviceEditor {
             capabilities,
             mic_muted,
             mic_attached,
-            chatmix,
             lights_on,
             volume: DEFAULT_VOLUME,
             volume_reported: None,
@@ -100,7 +96,6 @@ impl DeviceEditor {
             state.capabilities.clone(),
             state.mic_muted,
             state.mic_attached,
-            state.chatmix,
             state.lights_on,
         );
         editor.volume = state.current_volume();
@@ -147,10 +142,6 @@ impl DeviceEditor {
 
         if self.mic_attached.is_some() || self.has_capability("microphone attachment status") {
             rows.push(DeviceRow::MicAttached);
-        }
-
-        if self.chatmix.is_some() {
-            rows.push(DeviceRow::Chatmix);
         }
 
         rows
@@ -281,9 +272,7 @@ impl DeviceEditor {
             }
             Some(DeviceRow::Anc) => self.next_anc(),
             Some(DeviceRow::EqualizerPreset) => self.next_equalizer_preset(),
-            Some(DeviceRow::Mic | DeviceRow::MicAttached | DeviceRow::Chatmix) | None => {
-                DeviceOutcome::Continue
-            }
+            Some(DeviceRow::Mic | DeviceRow::MicAttached) | None => DeviceOutcome::Continue,
         }
     }
 
@@ -292,10 +281,9 @@ impl DeviceEditor {
             Some(DeviceRow::Lights | DeviceRow::Anc | DeviceRow::EqualizerPreset) => {
                 self.activate()
             }
-            Some(
-                DeviceRow::Volume | DeviceRow::Mic | DeviceRow::MicAttached | DeviceRow::Chatmix,
-            )
-            | None => DeviceOutcome::Continue,
+            Some(DeviceRow::Volume | DeviceRow::Mic | DeviceRow::MicAttached) | None => {
+                DeviceOutcome::Continue
+            }
         }
     }
 
@@ -395,7 +383,7 @@ mod tests {
     }
 
     fn empty_editor() -> DeviceEditor {
-        DeviceEditor::new("Test Device", Vec::new(), None, None, None, false)
+        DeviceEditor::new("Test Device", Vec::new(), None, None, false)
     }
 
     fn full_editor() -> DeviceEditor {
@@ -405,11 +393,9 @@ mod tests {
                 "lights".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
-                "chatmix".to_string(),
             ],
             Some(false),
             Some(true),
-            Some(64),
             false,
         )
     }
@@ -424,22 +410,14 @@ mod tests {
 
     #[test]
     fn lights_row_depends_on_the_lights_capability() {
-        let editor = DeviceEditor::new(
-            "Device",
-            vec!["lights".to_string()],
-            None,
-            None,
-            None,
-            false,
-        );
+        let editor = DeviceEditor::new("Device", vec!["lights".to_string()], None, None, false);
 
         assert_eq!(editor.rows(), vec![DeviceRow::Lights]);
     }
 
     #[test]
     fn mic_rows_depend_on_readings_or_capabilities() {
-        let with_reads =
-            DeviceEditor::new("Device", Vec::new(), Some(true), Some(false), None, false);
+        let with_reads = DeviceEditor::new("Device", Vec::new(), Some(true), Some(false), false);
         assert_eq!(
             with_reads.rows(),
             vec![DeviceRow::Mic, DeviceRow::MicAttached]
@@ -453,7 +431,6 @@ mod tests {
             ],
             None,
             None,
-            None,
             false,
         );
         assert_eq!(
@@ -463,31 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn chatmix_row_depends_on_the_read() {
-        let editor = DeviceEditor::new(
-            "Device",
-            vec!["chatmix".to_string()],
-            None,
-            None,
-            None,
-            false,
-        );
+    fn chatmix_capability_does_not_add_a_row() {
+        let editor = DeviceEditor::new("Device", vec!["chatmix".to_string()], None, None, false);
         assert!(editor.rows().is_empty());
-
-        let editor = DeviceEditor::new("Device", Vec::new(), None, None, Some(64), false);
-        assert_eq!(editor.rows(), vec![DeviceRow::Chatmix]);
     }
 
     #[test]
     fn full_device_lists_all_rows_in_order() {
         assert_eq!(
             full_editor().rows(),
-            vec![
-                DeviceRow::Lights,
-                DeviceRow::Mic,
-                DeviceRow::MicAttached,
-                DeviceRow::Chatmix,
-            ]
+            vec![DeviceRow::Lights, DeviceRow::Mic, DeviceRow::MicAttached]
         );
     }
 
@@ -510,13 +472,13 @@ mod tests {
         assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
 
         editor.handle_key(press(KeyCode::Up));
-        assert_eq!(editor.selected_row(), Some(DeviceRow::Chatmix));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::MicAttached));
 
         editor.handle_key(press(KeyCode::Home));
         assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
 
         editor.handle_key(press(KeyCode::End));
-        assert_eq!(editor.selected_row(), Some(DeviceRow::Chatmix));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::MicAttached));
 
         editor.handle_key(press(KeyCode::Down));
         assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
@@ -584,11 +546,6 @@ mod tests {
             editor.handle_key(press(KeyCode::Char(' '))),
             DeviceOutcome::Continue
         );
-        editor.handle_key(press(KeyCode::Down));
-        assert_eq!(
-            editor.handle_key(press(KeyCode::Enter)),
-            DeviceOutcome::Continue
-        );
     }
 
     #[test]
@@ -624,12 +581,7 @@ mod tests {
     }
 
     fn full_without_caps() -> Vec<DeviceRow> {
-        vec![
-            DeviceRow::Lights,
-            DeviceRow::Mic,
-            DeviceRow::MicAttached,
-            DeviceRow::Chatmix,
-        ]
+        vec![DeviceRow::Lights, DeviceRow::Mic, DeviceRow::MicAttached]
     }
 
     fn apply_outcome(editor: &mut DeviceEditor, outcome: DeviceOutcome) {
@@ -655,11 +607,9 @@ mod tests {
                 "equalizer preset".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
-                "chatmix".to_string(),
             ],
             Some(false),
             Some(true),
-            Some(64),
             false,
         );
         editor.volume_reported = Some(77);
@@ -680,19 +630,13 @@ mod tests {
             ("anc", DeviceRow::Anc),
             ("equalizer preset", DeviceRow::EqualizerPreset),
         ] {
-            let editor = DeviceEditor::new(
-                "Device",
-                vec![capability.to_string()],
-                None,
-                None,
-                None,
-                false,
-            );
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
 
             assert_eq!(editor.rows(), vec![expected], "{capability}");
         }
 
-        let mut editor = DeviceEditor::new("Device", Vec::new(), None, None, None, false);
+        let mut editor = DeviceEditor::new("Device", Vec::new(), None, None, false);
         editor.volume_reported = Some(77);
         assert_eq!(editor.rows(), vec![DeviceRow::Volume]);
         editor.volume_reported = None;
@@ -710,7 +654,6 @@ mod tests {
                 DeviceRow::EqualizerPreset,
                 DeviceRow::Mic,
                 DeviceRow::MicAttached,
-                DeviceRow::Chatmix,
             ]
         );
     }
@@ -912,7 +855,6 @@ mod tests {
             vec!["equalizer preset".to_string()],
             None,
             None,
-            None,
             false,
         );
         editor.equalizer_presets_count = Some(4);
@@ -931,7 +873,6 @@ mod tests {
         let mut editor = DeviceEditor::new(
             "Device",
             vec!["equalizer preset".to_string()],
-            None,
             None,
             None,
             false,

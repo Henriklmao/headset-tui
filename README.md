@@ -24,11 +24,11 @@ A simple Rust and [ratatui](https://ratatui.rs/) based integration of HeadsetCon
 - **Persistent Sidetone** - The last level set through the app is remembered and restored on the next start
 - **In-TUI Configuration** - Press `c` to rebind keys and edit the default sidetone and presets in a modal
 - **Device Controls** - Press `m` to open a capability-aware modal for lights,
-  volume, ANC and equalizer presets, plus read-only microphone and chatmix
-  status when the headset reports them
+  volume, ANC and equalizer presets, plus read-only microphone status when the
+  headset reports it
 - **Key Help** - Press `?` for an overlay with all fixed and configured shortcuts;
   `Esc`, `?` or `Enter` close it
-- **Verbose Mode** - Press `v` to show the battery state, remaining/full time, sidetone source, mode and key status
+- **Verbose Mode** - Press `v` to show the battery state, remaining/full time, sidetone source, mode, read-only chatmix (when reported) and key status
 - **Test Mode** - `--test` runs the whole tool against HeadsetControl's simulated device, no headset required
 - Automatically hidden from your waybar when no headphones are connected. Tui can still be launched from your terminal.
 
@@ -160,8 +160,7 @@ Default keybindings:
 - **c** - Open the configuration modal
 - **m** - Open the device controls modal
 - **?** - Show key help; the overlay closes with `Esc`, `?` or `Enter`
-- **v** - Toggle verbose mode (battery state, sidetone source, mode, and whether
-  the keys are customized)
+- **v** - Toggle verbose mode (battery state, sidetone source, mode, read-only chatmix when reported, and whether the keys are customized)
 - **q/ESC** - Quit
 
 Fixed sidetone shortcuts, always available:
@@ -205,7 +204,9 @@ the rows the connected headset supports:
   `microphone mute status` capability is present (read-only).
 - `Mic attached: yes` / `Mic attached: no` when attachment status is reported
   or the `microphone attachment status` capability is present (read-only).
-- `Chatmix: <value>/128` when a chatmix reading is reported (read-only).
+
+Chatmix is read-only in HeadsetControl (it reports the physical dial position);
+when reported it is shown in the verbose status panel instead of the modal.
 
 Use `↑`/`↓`, `Tab`/`Shift+Tab` to move between rows, `Home`/`End` to jump, and
 `Esc` to close the modal. Arrow keys always move the selection, so the list

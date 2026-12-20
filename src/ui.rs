@@ -51,7 +51,11 @@ fn draw_with_overlays(
     show_help: bool,
     device: Option<&DeviceEditor>,
 ) {
-    let status_height = if state.verbose_mode { 9 } else { 5 };
+    let status_height = if state.verbose_mode {
+        9 + u16::from(state.chatmix.is_some())
+    } else {
+        5
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
@@ -167,6 +171,12 @@ fn draw_with_overlays(
         if !timing_parts.is_empty() {
             battery_text.push(Line::from(Span::styled(
                 format!("  {}", timing_parts.join("   ")),
+                detail,
+            )));
+        }
+        if let Some(chatmix) = state.chatmix {
+            battery_text.push(Line::from(Span::styled(
+                format!("  Chatmix: {}/{}", chatmix.min(SIDETONE_MAX), SIDETONE_MAX),
                 detail,
             )));
         }
@@ -571,10 +581,6 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
                         Some(false) => "no",
                         None => "unknown",
                     }
-                ),
-                DeviceRow::Chatmix => format!(
-                    "Chatmix: {}/128",
-                    editor.chatmix.unwrap_or(0).min(SIDETONE_MAX)
                 ),
             };
 
@@ -1060,6 +1066,19 @@ mod tests {
     }
 
     #[test]
+    fn verbose_mode_shows_chatmix_when_reported_and_omits_it_otherwise() {
+        let mut state = state();
+        state.verbose_mode = true;
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Chatmix:"));
+
+        state.chatmix = Some(64);
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Chatmix: 64/128"));
+    }
+
+    #[test]
     fn verbose_mode_renders_in_a_small_terminal() {
         let mut state = state();
         state.verbose_mode = true;
@@ -1326,7 +1345,6 @@ mod tests {
             vec!["lights".to_string()],
             Some(true),
             Some(false),
-            Some(64),
             false,
         );
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
@@ -1337,7 +1355,6 @@ mod tests {
             "Lights: Off",
             "Mic: muted",
             "Mic attached: no",
-            "Chatmix: 64/128",
             "Esc close",
         ] {
             assert!(
@@ -1345,11 +1362,12 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        assert!(!rendered.contains("Chatmix:"));
     }
 
     #[test]
     fn device_modal_hides_unsupported_rows_and_shows_empty_message() {
-        let editor = DeviceEditor::new("Bare Device", Vec::new(), None, None, None, false);
+        let editor = DeviceEditor::new("Bare Device", Vec::new(), None, None, false);
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
 
         assert!(rendered.contains("No device controls available"));
@@ -1366,7 +1384,6 @@ mod tests {
             vec!["lights".to_string()],
             None,
             None,
-            None,
             false,
         );
 
@@ -1378,14 +1395,7 @@ mod tests {
 
     #[test]
     fn device_modal_shows_on_and_unmuted_states() {
-        let editor = DeviceEditor::new(
-            "Test Device",
-            Vec::new(),
-            Some(false),
-            Some(true),
-            None,
-            true,
-        );
+        let editor = DeviceEditor::new("Test Device", Vec::new(), Some(false), Some(true), true);
 
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(rendered.contains("Mic: unmuted"));
@@ -1395,14 +1405,8 @@ mod tests {
 
     #[test]
     fn device_modal_shows_modal_and_state_errors() {
-        let mut editor = DeviceEditor::new(
-            "Test Device",
-            vec!["lights".to_string()],
-            None,
-            None,
-            None,
-            false,
-        );
+        let mut editor =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
         editor.message = Some("modal write failed".to_string());
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(rendered.contains("modal write failed"));
@@ -1421,7 +1425,6 @@ mod tests {
             vec!["lights".to_string()],
             Some(false),
             Some(true),
-            Some(64),
             false,
         );
         let rendered = render_with_device(&state(), &editor, 40, 16);
@@ -1435,16 +1438,23 @@ mod tests {
     fn device_modal_scrolls_to_the_selected_row_in_a_tiny_terminal() {
         let mut editor = DeviceEditor::new(
             "Test Device",
-            vec!["lights".to_string()],
+            vec![
+                "lights".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
             Some(false),
             Some(true),
-            Some(64),
             false,
         );
+        editor.equalizer_presets = vec!["flat".to_string()];
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 9);
 
-        assert!(rendered.contains("Chatmix: 64/128"));
+        assert!(rendered.contains("Mic attached: yes"));
         assert!(rendered.contains("more up"));
         assert!(!rendered.contains("Lights: Off"));
     }
@@ -1458,7 +1468,6 @@ mod tests {
                 "anc".to_string(),
                 "equalizer preset".to_string(),
             ],
-            None,
             None,
             None,
             false,
@@ -1490,7 +1499,6 @@ mod tests {
             vec!["equalizer preset".to_string()],
             None,
             None,
-            None,
             false,
         );
         editor.equalizer_presets_count = Some(3);
@@ -1505,7 +1513,6 @@ mod tests {
         let mut editor = DeviceEditor::new(
             "Test Device",
             vec!["headset volume".to_string()],
-            None,
             None,
             None,
             false,
@@ -1532,18 +1539,17 @@ mod tests {
                 "equalizer preset".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
-                "chatmix".to_string(),
             ],
             Some(false),
             Some(true),
-            Some(64),
             false,
         );
         editor.equalizer_presets = vec!["flat".to_string()];
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 9);
 
-        assert!(rendered.contains("Chatmix: 64/128"));
+        assert!(rendered.contains("Mic attached: yes"));
+        assert!(!rendered.contains("Chatmix:"));
         assert!(rendered.contains("more up"));
         assert!(!rendered.contains("Lights: Off"));
     }
