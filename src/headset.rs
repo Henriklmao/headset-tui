@@ -1087,8 +1087,8 @@ fn resolve_equalizer_info(
     }
 
     let bands = preset_curves
-        .first()
-        .filter(|curve| !curve.is_empty())
+        .iter()
+        .find(|curve| !curve.is_empty())
         .map(|curve| curve.len().min(usize::from(u8::MAX)) as u8)
         .unwrap_or(10);
     Some(EqualizerInfo::fallback(bands))
@@ -4111,6 +4111,35 @@ mod tests {
 
         let status = parse_status(json.as_bytes()).unwrap();
         assert_eq!(status.equalizer_info, None);
+    }
+
+    #[test]
+    fn parse_status_fallback_uses_the_first_non_empty_preset_curve() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Later Curve Headset",
+              "capabilities_str": ["equalizer"],
+              "equalizer_presets": {
+                "malformed": "not a curve",
+                "empty": [],
+                "valid": [1, 2, 3, 4]
+              },
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, Some(EqualizerInfo::fallback(4)));
+
+        let empty = Vec::new();
+        let long = vec![0.0; usize::from(u8::MAX) + 20];
+        let info = resolve_equalizer_info(None, &["equalizer".to_string()], &[empty, long])
+            .expect("equalizer capability yields fallback info");
+        assert_eq!(info, EqualizerInfo::fallback(u8::MAX));
     }
 
     #[test]

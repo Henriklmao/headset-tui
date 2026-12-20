@@ -60,7 +60,7 @@ pub struct DeviceState {
     pub noise_filter: Option<NoiseFilter>,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_rotate_to_mute"
+        deserialize_with = "deserialize_optional_bool"
     )]
     pub rotate_to_mute: Option<bool>,
     #[serde(
@@ -73,9 +73,17 @@ pub struct DeviceState {
         deserialize_with = "deserialize_optional_rgb"
     )]
     pub light_color: Option<Rgb>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_bool"
+    )]
     pub notification_sound: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_bool"
+    )]
     pub voice_prompts: Option<bool>,
     #[serde(
         default,
@@ -86,7 +94,7 @@ pub struct DeviceState {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_bt_when_powered_on"
+        deserialize_with = "deserialize_optional_bool"
     )]
     pub bt_when_powered_on: Option<bool>,
     #[serde(
@@ -107,13 +115,29 @@ pub struct DeviceState {
         deserialize_with = "deserialize_anc_button_modes"
     )]
     pub anc_button_modes: Option<AncButtonModes>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_bool"
+    )]
     pub volume_limiter: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_equalizer_curve"
+    )]
     pub equalizer_curve: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_parametric_equalizer"
+    )]
     pub parametric_equalizer: Option<Vec<ParametricBand>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_equalizer_mode"
+    )]
     pub equalizer_mode: Option<EqualizerMode>,
 }
 
@@ -143,12 +167,15 @@ where
     Ok(value)
 }
 
-fn deserialize_rotate_to_mute<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value: Option<bool> = deserialize_tolerant(deserializer)?;
-    Ok(value)
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(match value {
+        RawValue::Bool(value) => Some(value),
+        _ => None,
+    })
 }
 
 fn deserialize_mic_mute_led_brightness<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
@@ -180,6 +207,7 @@ enum RawValue {
     Bool(bool),
     Signed(i64),
     Unsigned(u64),
+    Float(f64),
     Str(String),
     Seq(Vec<RawValue>),
     Other,
@@ -236,8 +264,8 @@ impl<'de> serde::de::Visitor<'de> for RawValueVisitor {
         Ok(RawValue::Other)
     }
 
-    fn visit_f64<E>(self, _value: f64) -> Result<RawValue, E> {
-        Ok(RawValue::Other)
+    fn visit_f64<E>(self, value: f64) -> Result<RawValue, E> {
+        Ok(RawValue::Float(value))
     }
 
     fn visit_char<E>(self, value: char) -> Result<RawValue, E> {
@@ -304,17 +332,6 @@ where
     Ok(clamped_u8(value, BT_CALL_VOLUME_MAX))
 }
 
-fn deserialize_bt_when_powered_on<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(match value {
-        RawValue::Bool(value) => Some(value),
-        _ => None,
-    })
-}
-
 fn deserialize_anc_startup_mode<'de, D>(deserializer: D) -> Result<Option<AncStartupMode>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -328,12 +345,84 @@ fn raw_value_to_json(value: RawValue) -> serde_json::Value {
         RawValue::Bool(value) => serde_json::Value::Bool(value),
         RawValue::Signed(value) => serde_json::Value::from(value),
         RawValue::Unsigned(value) => serde_json::Value::from(value),
+        RawValue::Float(value) => serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
         RawValue::Str(value) => serde_json::Value::String(value),
         RawValue::Seq(items) => {
             serde_json::Value::Array(items.into_iter().map(raw_value_to_json).collect())
         }
         RawValue::Other => serde_json::Value::Null,
     }
+}
+
+fn deserialize_optional_equalizer_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<EqualizerMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    Ok(match value {
+        RawValue::Str(text) => text.parse::<EqualizerMode>().ok(),
+        _ => None,
+    })
+}
+
+fn deserialize_optional_equalizer_curve<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = RawValue::deserialize(deserializer)?;
+    let RawValue::Seq(items) = value else {
+        return Ok(None);
+    };
+
+    let mut curve = Vec::with_capacity(items.len());
+    for item in items {
+        let gain = match item {
+            RawValue::Signed(number) => number as f64,
+            RawValue::Unsigned(number) => number as f64,
+            RawValue::Float(number) => number,
+            RawValue::Str(text) => match text.trim().parse::<f64>() {
+                Ok(number) => number,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if !gain.is_finite() {
+            return Ok(None);
+        }
+        curve.push(gain);
+    }
+    Ok(Some(curve))
+}
+
+fn deserialize_optional_parametric_equalizer<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<ParametricBand>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<toml::Value>::deserialize(deserializer)?;
+    let Some(toml::Value::Array(entries)) = value else {
+        return Ok(None);
+    };
+
+    let mut bands = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let band: ParametricBand = match entry.try_into() {
+            Ok(band) => band,
+            Err(_) => return Ok(None),
+        };
+        if !band.gain.is_finite() || !band.q.is_finite() {
+            return Ok(None);
+        }
+        bands.push(band);
+    }
+    Ok(Some(bands))
 }
 
 fn deserialize_anc_button_modes<'de, D>(deserializer: D) -> Result<Option<AncButtonModes>, D::Error>
@@ -949,39 +1038,55 @@ fn sanitize_device_state(state: &mut DeviceState) {
 /// `volume`/`anc`/`equalizer_preset` format are accepted. A flat file is
 /// migrated into `active_device`'s entry at load time. Missing or corrupt
 /// files yield an empty cache. Out-of-range volumes and microphone values are
-/// clamped; invalid microphone fields are ignored per field.
+/// clamped; invalid fields are ignored per field.
+#[allow(dead_code)]
 pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> DeviceStates {
+    load_device_states_migrating(path, active_device).0
+}
+
+/// Read the per-device cache and report whether a legacy flat file was
+/// migrated into the active device's entry.
+///
+/// The boolean is `true` only when an existing flat file contained non-default
+/// data that was converted to the per-device format in memory. Callers that
+/// can write the cache should persist it immediately so later loads do not
+/// migrate the old values into a different device.
+pub fn load_device_states_migrating(
+    path: &Path,
+    active_device: Option<DeviceId>,
+) -> (DeviceStates, bool) {
+    let empty = || (DeviceStates::default(), false);
     let Ok(text) = std::fs::read_to_string(path) else {
-        return DeviceStates::default();
+        return empty();
     };
     let Ok(value) = toml::from_str::<toml::Value>(&text) else {
-        return DeviceStates::default();
+        return empty();
     };
     let Some(table) = value.as_table() else {
-        return DeviceStates::default();
+        return empty();
     };
 
     if table.contains_key("devices") {
         let Ok(mut states) = toml::from_str::<DeviceStates>(&text) else {
-            return DeviceStates::default();
+            return empty();
         };
         for state in states.devices.values_mut() {
             sanitize_device_state(state);
         }
-        return states;
+        return (states, false);
     }
 
     let Ok(mut state) = toml::from_str::<DeviceState>(&text) else {
-        return DeviceStates::default();
+        return empty();
     };
     if state == DeviceState::default() {
-        return DeviceStates::default();
+        return empty();
     }
     sanitize_device_state(&mut state);
 
     let mut states = DeviceStates::default();
     states.devices.insert(device_key(active_device), state);
-    states
+    (states, true)
 }
 
 /// Persist the per-device cache, creating its directory when missing.
@@ -2165,6 +2270,239 @@ mod tests {
                 ..DeviceState::default()
             })
         );
+    }
+
+    #[test]
+    fn load_device_states_migrating_reports_whether_flat_data_was_migrated() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        let (states, migrated) = load_device_states_migrating(&path, active);
+        assert_eq!(states, DeviceStates::default());
+        assert!(!migrated);
+
+        std::fs::write(&path, "").unwrap();
+        let (states, migrated) = load_device_states_migrating(&path, active);
+        assert_eq!(states, DeviceStates::default());
+        assert!(!migrated);
+
+        std::fs::write(&path, "not = [valid").unwrap();
+        let (states, migrated) = load_device_states_migrating(&path, active);
+        assert_eq!(states, DeviceStates::default());
+        assert!(!migrated);
+
+        std::fs::write(&path, "[devices.\"f00b:a00c\"]\nvolume = 80\n").unwrap();
+        let (states, migrated) = load_device_states_migrating(&path, active);
+        assert_eq!(states.get(active).unwrap().volume, Some(80));
+        assert!(!migrated);
+
+        std::fs::write(&path, "volume = 80\n").unwrap();
+        let (states, migrated) = load_device_states_migrating(&path, active);
+        assert_eq!(states.get(active).unwrap().volume, Some(80));
+        assert!(migrated);
+    }
+
+    #[test]
+    fn saving_a_migrated_cache_prevents_re_migration_to_another_device() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let first = Some(DeviceId::new(0xf00b, 0xa00c));
+        let second = Some(DeviceId::new(0x1b1c, 0x0a4f));
+        std::fs::write(&path, "volume = 80\nequalizer_preset = 2\n").unwrap();
+
+        let (states, migrated) = load_device_states_migrating(&path, first);
+        assert!(migrated);
+        assert_eq!(states.get(first).unwrap().volume, Some(80));
+        save_device_states(&path, &states).unwrap();
+
+        let text = read(&path);
+        assert!(text.contains("[devices.\"f00b:a00c\"]"), "{text}");
+        assert!(!text.starts_with("volume ="), "{text}");
+
+        let (reloaded, migrated) = load_device_states_migrating(&path, second);
+        assert!(!migrated);
+        assert_eq!(reloaded.get(first), states.get(first));
+        assert_eq!(reloaded.get(second), None);
+        assert_eq!(
+            load_device_states(&path, second),
+            reloaded,
+            "reloading for another active device must not re-migrate the old flat values"
+        );
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_notification_and_voice_fields() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for (field, value) in [
+            ("notification_sound", "\"yes\""),
+            ("notification_sound", "1"),
+            ("notification_sound", "[true]"),
+            ("voice_prompts", "\"no\""),
+            ("voice_prompts", "2"),
+            ("voice_prompts", "[false]"),
+        ] {
+            let content = format!("[devices.\"f00b:a00c\"]\nvolume = 80\n{field} = {value}\n");
+            std::fs::write(&path, content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states
+                .get(active)
+                .unwrap_or_else(|| panic!("device state missing for {field} = {value}"));
+            assert_eq!(state.volume, Some(80), "{field} = {value}");
+            assert_eq!(state.notification_sound, None, "{field} = {value}");
+            assert_eq!(state.voice_prompts, None, "{field} = {value}");
+            assert_eq!(state.equalizer_mode, Some(EqualizerMode::Preset));
+        }
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nnotification_sound = true\nvoice_prompts = false\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.notification_sound, Some(true));
+        assert_eq!(state.voice_prompts, Some(false));
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_volume_limiter_per_field() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for value in ["\"on\"", "1", "[true]"] {
+            let content =
+                format!("[devices.\"f00b:a00c\"]\nvolume = 80\nvolume_limiter = {value}\n");
+            std::fs::write(&path, content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states.get(active).unwrap();
+            assert_eq!(state.volume, Some(80), "volume_limiter = {value}");
+            assert_eq!(state.volume_limiter, None, "volume_limiter = {value}");
+            assert_eq!(state.equalizer_mode, Some(EqualizerMode::Preset));
+        }
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_equalizer_mode_and_keeps_inference() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for value in ["\"bogus\"", "1", "true", "[\"custom\"]"] {
+            let content =
+                format!("[devices.\"f00b:a00c\"]\nvolume = 80\nequalizer_mode = {value}\n");
+            std::fs::write(&path, content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states.get(active).unwrap();
+            assert_eq!(state.volume, Some(80), "equalizer_mode = {value}");
+            assert_eq!(
+                state.equalizer_mode,
+                Some(EqualizerMode::Preset),
+                "equalizer_mode = {value}"
+            );
+        }
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nequalizer_mode = \"bogus\"\nequalizer_curve = [0.0, 1.0]\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.volume, Some(80));
+        assert_eq!(state.equalizer_curve, Some(vec![0.0, 1.0]));
+        assert_eq!(state.equalizer_mode, Some(EqualizerMode::Custom));
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nequalizer_mode = 42\nparametric_equalizer = [{ freq = 1000, gain = 2.0, q = 1.0, kind = \"peaking\" }]\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.volume, Some(80));
+        assert_eq!(state.parametric_equalizer.as_ref().unwrap().len(), 1);
+        assert_eq!(state.equalizer_mode, Some(EqualizerMode::Parametric));
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_equalizer_curves_per_field() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for value in [
+            "\"0,1,2\"",
+            "1",
+            "true",
+            "[0.0, \"oops\"]",
+            "[0.0, true]",
+            "[0.0, nan]",
+            "[0.0, inf]",
+        ] {
+            let content =
+                format!("[devices.\"f00b:a00c\"]\nvolume = 80\nequalizer_curve = {value}\n");
+            std::fs::write(&path, content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states
+                .get(active)
+                .unwrap_or_else(|| panic!("device state missing for equalizer_curve = {value}"));
+            assert_eq!(state.volume, Some(80), "equalizer_curve = {value}");
+            assert_eq!(state.equalizer_curve, None, "equalizer_curve = {value}");
+            assert_eq!(state.equalizer_mode, Some(EqualizerMode::Preset));
+        }
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nequalizer_curve = [0, \"2.5\", -1.5]\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.volume, Some(80));
+        assert_eq!(state.equalizer_curve, Some(vec![0.0, 2.5, -1.5]));
+        assert_eq!(state.equalizer_mode, Some(EqualizerMode::Custom));
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_parametric_equalizers_per_field() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for value in [
+            "\"bad\"",
+            "1",
+            "true",
+            "[{ freq = 1000, gain = 2.0, q = 1.0, kind = \"bogus\" }]",
+            "[{ freq = 1000, gain = 2.0, q = 1.0 }]",
+            "[{ freq = \"1000\", gain = 2.0, q = 1.0, kind = \"peaking\" }]",
+            "[\"peaking\"]",
+            "[{ freq = 1000, gain = nan, q = 1.0, kind = \"peaking\" }]",
+        ] {
+            let content =
+                format!("[devices.\"f00b:a00c\"]\nvolume = 80\nparametric_equalizer = {value}\n");
+            std::fs::write(&path, content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states.get(active).unwrap_or_else(|| {
+                panic!("device state missing for parametric_equalizer = {value}")
+            });
+            assert_eq!(state.volume, Some(80), "parametric_equalizer = {value}");
+            assert_eq!(
+                state.parametric_equalizer, None,
+                "parametric_equalizer = {value}"
+            );
+            assert_eq!(state.equalizer_mode, Some(EqualizerMode::Preset));
+        }
     }
 
     #[test]

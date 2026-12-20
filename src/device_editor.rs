@@ -591,6 +591,12 @@ impl DeviceEditor {
         &self.view
     }
 
+    /// Return from an equalizer subview to the control list after its write
+    /// succeeded.
+    pub fn finish_write(&mut self) {
+        self.view = DeviceView::List;
+    }
+
     /// Mutable view access for tests.
     #[cfg(test)]
     pub fn view_mut(&mut self) -> &mut DeviceView {
@@ -1270,6 +1276,7 @@ impl DeviceEditor {
             KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
                 Ok(bands) => {
                     self.message = None;
+                    self.view = DeviceView::EqualizerCurve(editor);
                     DeviceOutcome::SetEqualizerCurve(bands)
                 }
                 Err(error) => {
@@ -1370,7 +1377,6 @@ impl DeviceEditor {
                         Ok(()) => {
                             self.message = None;
                             outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone());
-                            keep_view = false;
                         }
                         Err(error) => self.message = Some(error),
                     }
@@ -3449,9 +3455,29 @@ mod tests {
             outcome,
             DeviceOutcome::SetEqualizerCurve(vec![1.0, 0.0, 0.0])
         );
+        // F2 keeps the subview and edited draft open until the write succeeds.
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor to stay open after F2");
+        };
+        assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
+
+        // A write error stays visible with the draft intact and retry emits the
+        // same normalized curve.
+        editor.message = Some("headsetcontrol failed".to_string());
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        let retry = editor.handle_key(press(KeyCode::F(2)));
+        assert_eq!(retry, DeviceOutcome::SetEqualizerCurve(vec![1.0, 0.0, 0.0]));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor to stay open on retry");
+        };
+        assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
+        assert_eq!(editor.message, None);
+
+        // The event loop closes the subview only after the write succeeds.
+        editor.finish_write();
         assert_eq!(editor.view(), &DeviceView::List);
         assert_eq!(editor.selected_row(), Some(DeviceRow::EqualizerCurve));
-        apply_outcome(&mut editor, outcome);
+        apply_outcome(&mut editor, retry);
         assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Custom));
         assert_eq!(editor.equalizer_curve, Some(vec![1.0, 0.0, 0.0]));
 
@@ -3825,9 +3851,37 @@ mod tests {
                 ParametricKind::Peaking
             )])
         );
+        // F2 keeps the subview and draft open until the write succeeds.
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor to stay open after F2");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+
+        // A write error stays visible with the draft intact and retry emits the
+        // same bands.
+        editor.message = Some("headsetcontrol failed".to_string());
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        let retry = editor.handle_key(press(KeyCode::F(2)));
+        assert_eq!(
+            retry,
+            DeviceOutcome::SetParametricEqualizer(vec![band(
+                1000,
+                0.5,
+                1.0,
+                ParametricKind::Peaking
+            )])
+        );
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor to stay open on retry");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+        assert_eq!(editor.message, None);
+
+        // The event loop closes the subview only after the write succeeds.
+        editor.finish_write();
         assert_eq!(editor.view(), &DeviceView::List);
         assert_eq!(editor.selected_row(), Some(DeviceRow::ParametricEqualizer));
-        apply_outcome(&mut editor, outcome);
+        apply_outcome(&mut editor, retry);
         assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Parametric));
         assert_eq!(editor.parametric_equalizer_label(), "1 bands");
 

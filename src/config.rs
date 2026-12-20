@@ -3,15 +3,14 @@
 use crate::cli::Mode;
 use crate::headset::{DeviceId, SIDETONE_MAX};
 use crate::keybinding::{KeyBinding, SpecialKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Keybindings.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(default)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct KeyConfig {
     pub dec1: KeyBinding,
     pub dec10: KeyBinding,
@@ -25,6 +24,79 @@ pub struct KeyConfig {
     pub device_select: KeyBinding,
     pub verbose: KeyBinding,
     pub help: KeyBinding,
+}
+
+/// Raw keybindings used to fill missing fields from defaults.
+#[derive(Deserialize)]
+struct RawKeyConfig {
+    dec1: Option<KeyBinding>,
+    dec10: Option<KeyBinding>,
+    inc1: Option<KeyBinding>,
+    inc10: Option<KeyBinding>,
+    full: Option<KeyBinding>,
+    none: Option<KeyBinding>,
+    quit: Option<KeyBinding>,
+    config: Option<KeyBinding>,
+    device: Option<KeyBinding>,
+    device_select: Option<KeyBinding>,
+    verbose: Option<KeyBinding>,
+    help: Option<KeyBinding>,
+}
+
+impl<'de> Deserialize<'de> for KeyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawKeyConfig::deserialize(deserializer)?;
+        let defaults = KeyConfig::default();
+        let mut keys = KeyConfig {
+            dec1: raw.dec1.unwrap_or(defaults.dec1),
+            dec10: raw.dec10.unwrap_or(defaults.dec10),
+            inc1: raw.inc1.unwrap_or(defaults.inc1),
+            inc10: raw.inc10.unwrap_or(defaults.inc10),
+            full: raw.full.unwrap_or(defaults.full),
+            none: raw.none.unwrap_or(defaults.none),
+            quit: raw.quit.unwrap_or(defaults.quit),
+            config: raw.config.unwrap_or(defaults.config),
+            device: raw.device.unwrap_or(defaults.device),
+            device_select: raw.device_select.unwrap_or(defaults.device_select),
+            verbose: raw.verbose.unwrap_or(defaults.verbose),
+            help: raw.help.unwrap_or(defaults.help),
+        };
+
+        if raw.device_select.is_none() {
+            keys.device_select = default_device_select(&keys, defaults.device_select);
+        }
+
+        Ok(keys)
+    }
+}
+
+/// Choose the default `device_select` binding without shadowing an existing
+/// legacy binding.
+fn default_device_select(keys: &KeyConfig, preferred: KeyBinding) -> KeyBinding {
+    let used = |candidate: KeyBinding| {
+        let candidate = candidate.normalised();
+        KeyField::ALL
+            .into_iter()
+            .filter(|field| *field != KeyField::DeviceSelect)
+            .any(|field| field.get(keys).normalised() == candidate)
+    };
+
+    let preferred = preferred.normalised();
+    if !is_reserved_binding(preferred) && !used(preferred) {
+        return preferred;
+    }
+
+    for byte in b'a'..=b'z' {
+        let candidate = KeyBinding::Char(char::from(byte));
+        if !is_reserved_binding(candidate) && !used(candidate) {
+            return candidate;
+        }
+    }
+
+    preferred
 }
 
 impl Default for KeyConfig {
@@ -461,6 +533,48 @@ pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
     let content = toml::to_string_pretty(config).map_err(io::Error::other)?;
 
     fs::write(path, content)
+}
+
+/// Update the selected device in `path`, preserving every other setting.
+///
+/// Returns the config to use for the current session and an optional error
+/// message when persistence failed. An existing config that cannot be read or
+/// parsed is left untouched, so a malformed file is never overwritten with
+/// defaults; the session falls back to defaults in that case. A missing file
+/// is created with defaults plus the selected device. When only saving fails,
+/// the session keeps the already loaded settings (such as `default_sidetone`)
+/// instead of dropping them.
+pub fn persist_device_selection(path: &Path, device: DeviceId) -> (Config, Option<String>) {
+    let mut config = if path.exists() {
+        match read(path) {
+            Some(config) => config,
+            None => {
+                let message = format!(
+                    "Could not read configuration {}: file is unreadable or invalid; left untouched",
+                    path.display()
+                );
+                let fallback = Config {
+                    device: Some(device),
+                    ..Config::default()
+                };
+                return (fallback, Some(message));
+            }
+        }
+    } else {
+        Config::default()
+    };
+
+    config.device = Some(device);
+    match save_to_path(path, &config) {
+        Ok(()) => (config, None),
+        Err(err) => (
+            config,
+            Some(format!(
+                "Could not save configuration {}: {err}",
+                path.display()
+            )),
+        ),
+    }
 }
 
 /// Interactively edit the configuration for `mode`.
@@ -1430,6 +1544,60 @@ quit = \"r\"
     }
 
     #[test]
+    fn old_config_without_device_select_avoids_a_legacy_p_binding() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keys]\nverbose = \"p\"\n").unwrap();
+
+        let config = read(&path).expect("legacy config should load");
+
+        assert_eq!(config.keys.verbose, ch('p'));
+        assert_ne!(config.keys.device_select, ch('p'));
+        assert_eq!(config.keys.conflict(), None);
+        assert!(!is_reserved_binding(config.keys.device_select));
+        assert!(!matches!(config.keys.device_select, KeyBinding::Special(_)));
+        let fallback = config.keys.device_select.to_string();
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback.chars().next().unwrap().is_ascii_lowercase());
+        // Unrelated missing fields still use their defaults.
+        assert_eq!(config.keys.device, ch('m'));
+        assert_eq!(config.keys.help, ch('?'));
+    }
+
+    #[test]
+    fn old_config_without_device_select_avoids_uppercase_p_binding() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keys]\nverbose = \"P\"\n").unwrap();
+
+        let config = read(&path).expect("legacy config should load");
+
+        assert_eq!(config.keys.verbose, ch('p'));
+        assert_ne!(config.keys.device_select, ch('p'));
+        assert_eq!(config.keys.conflict(), None);
+    }
+
+    #[test]
+    fn explicit_device_select_conflicts_still_report_a_duplicate() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[keys]\nverbose = \"p\"\ndevice_select = \"p\"\n").unwrap();
+
+        let config = read(&path).expect("explicit bindings should load");
+
+        assert_eq!(config.keys.verbose, ch('p'));
+        assert_eq!(config.keys.device_select, ch('p'));
+        assert_eq!(
+            config.keys.conflict(),
+            Some(KeyConflict::Duplicate {
+                field: KeyField::Verbose,
+                key: ch('p'),
+                other: KeyField::DeviceSelect,
+            })
+        );
+    }
+
+    #[test]
     fn read_tolerates_unknown_fields() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1604,6 +1772,159 @@ quit = \"r\"
 
         assert_eq!(loaded, Config::default());
         assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+
+    // ------------------------------------------------- persist_device_selection
+
+    #[test]
+    fn persist_device_selection_preserves_existing_settings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let stored = Config {
+            keys: custom_keys(),
+            default_sidetone: 55,
+            presets: [1, 2, 3, 4, 5],
+            device: None,
+        };
+        save_to_path(&path, &stored).unwrap();
+        let device = DeviceId::new(0xf00b, 0xa00c);
+
+        let (saved, error) = persist_device_selection(&path, device);
+        assert_eq!(error, None);
+
+        let expected = Config {
+            device: Some(device),
+            ..stored
+        };
+        assert_eq!(saved, expected);
+        assert_eq!(read(&path), Some(expected));
+    }
+
+    #[test]
+    fn persist_device_selection_creates_missing_config_with_device() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        let device = DeviceId::new(0x1038, 0x12ad);
+
+        let (saved, error) = persist_device_selection(&path, device);
+        assert_eq!(error, None);
+
+        assert_eq!(
+            saved,
+            Config {
+                device: Some(device),
+                ..Config::default()
+            }
+        );
+        assert_eq!(read(&path), Some(saved));
+    }
+
+    #[test]
+    fn persist_device_selection_leaves_invalid_config_untouched() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let device = DeviceId::new(0xf00b, 0xa00c);
+
+        for broken in [
+            b"default_sidetone = \"not a number\"\n".to_vec(),
+            vec![0xff_u8, 0xfe, 0x00, 0x01],
+        ] {
+            fs::write(&path, &broken).unwrap();
+
+            let (fallback, error) = persist_device_selection(&path, device);
+            assert!(error.is_some());
+            assert_eq!(
+                fallback,
+                Config {
+                    device: Some(device),
+                    ..Config::default()
+                }
+            );
+            assert_eq!(fs::read(&path).unwrap(), broken);
+            assert_eq!(read(&path), None);
+        }
+    }
+
+    #[test]
+    fn persist_device_selection_reports_save_failure() {
+        let dir = tempdir().unwrap();
+        let device = DeviceId::new(0xf00b, 0xa00c);
+
+        let directory_path = dir.path().join("config-dir");
+        fs::create_dir(&directory_path).unwrap();
+        let (fallback, error) = persist_device_selection(&directory_path, device);
+        assert!(error.is_some());
+        assert_eq!(
+            fallback,
+            Config {
+                device: Some(device),
+                ..Config::default()
+            }
+        );
+        assert!(directory_path.is_dir());
+
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let blocked_path = blocker.join("config.toml");
+        let (fallback, error) = persist_device_selection(&blocked_path, device);
+        assert!(error.is_some());
+        assert_eq!(
+            fallback,
+            Config {
+                device: Some(device),
+                ..Config::default()
+            }
+        );
+        assert!(!blocked_path.exists());
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "not a directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_device_selection_keeps_loaded_config_when_save_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let stored = Config {
+            keys: custom_keys(),
+            default_sidetone: 77,
+            presets: [1, 2, 3, 4, 5],
+            device: None,
+        };
+        save_to_path(&path, &stored).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let read_only_dir = tempdir().unwrap();
+        let locked_dir = read_only_dir.path().join("locked");
+        fs::create_dir(&locked_dir).unwrap();
+        let locked_path = locked_dir.join("config.toml");
+        fs::copy(&path, &locked_path).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = persist_device_selection(&locked_path, DeviceId::new(0xf00b, 0xa00c));
+
+        // Root ignores directory permissions; only assert when the write was
+        // actually denied.
+        if result.1.is_some() {
+            let device = DeviceId::new(0xf00b, 0xa00c);
+            assert_eq!(
+                result.0,
+                Config {
+                    device: Some(device),
+                    ..stored.clone()
+                }
+            );
+            assert_eq!(fs::read_to_string(&locked_path).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                before,
+                "original config must remain untouched"
+            );
+        }
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read(&path), Some(stored));
     }
 
     // -------------------------------------------------------------- dialogs

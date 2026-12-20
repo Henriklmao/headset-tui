@@ -3512,6 +3512,30 @@ mod tests {
     }
 
     #[test]
+    fn equalizer_subviews_show_write_errors_in_a_small_terminal() {
+        let info = eq_info(3);
+        let mut custom = custom_editor_with_curve(vec![0.0, 0.0, 0.0], Some(info));
+        custom.message = Some("write failed".to_string());
+        let rendered = render_with_device(&state(), &custom, 40, 16);
+        assert!(rendered.contains("write failed"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(info);
+        param.handle_key(key(KeyCode::Enter));
+        param.message = Some("write failed".to_string());
+        let rendered = render_with_device(&state(), &param, 40, 16);
+        assert!(rendered.contains("write failed"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+    }
+
+    #[test]
     fn parametric_editor_renders_fields_highlight_and_numeric_edit() {
         let mut editor = DeviceEditor::new(
             "Test Device",

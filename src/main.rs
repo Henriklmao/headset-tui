@@ -219,7 +219,8 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let mut state = UiState::new(initial, mode);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
-    let mut device_states = app::load_device_states(&device_state_path, state.device_id);
+    let (mut device_states, migrated) =
+        app::load_device_states_migrating(&device_state_path, state.device_id);
     state.lights_on =
         app::apply_legacy_lights(&mut device_states, state.device_id, &lights_state_path);
     state.device_state = device_states
@@ -235,6 +236,10 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     };
 
     apply_startup_sidetone(&headset, &mut state, &config, &paths, reported, saved);
+
+    if migrated && let Err(err) = app::save_device_states(&device_state_path, &device_states) {
+        state.last_error = Some(format!("could not save device state: {err}"));
+    }
 
     // Setup terminal
     enable_raw_mode()?;
@@ -572,6 +577,7 @@ fn run_app(
                                     .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
+                                active.finish_write();
                             }
                             Err(message) => {
                                 active.message = Some(message.clone());
@@ -598,6 +604,7 @@ fn run_app(
                                     .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
+                                active.finish_write();
                             }
                             Err(message) => {
                                 active.message = Some(message.clone());
@@ -929,11 +936,8 @@ fn run_app(
                 }
                 PickerOutcome::Select(id) => {
                     let config_path = config::config_path(state.mode);
-                    let mut new_config = config::load(state.mode);
-                    new_config.device = Some(id);
-                    let save_error = config::save_to_path(&config_path, &new_config)
-                        .err()
-                        .map(|err| format!("Could not save configuration: {err}"));
+                    let (new_config, config_error) =
+                        config::persist_device_selection(&config_path, id);
 
                     *headset = HeadsetControl::with_device(state.mode, Some(id));
 
@@ -952,25 +956,41 @@ fn run_app(
                     app::apply_status(state, status);
                     apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
 
-                    *device_states = app::load_device_states(paths.device_state, state.device_id);
+                    let (mut loaded_states, migrated) =
+                        app::load_device_states_migrating(paths.device_state, state.device_id);
                     state.lights_on =
-                        app::apply_legacy_lights(device_states, state.device_id, paths.lights);
-                    state.device_state = device_states
+                        app::apply_legacy_lights(&mut loaded_states, state.device_id, paths.lights);
+                    state.device_state = loaded_states
                         .get(state.device_id)
                         .cloned()
                         .unwrap_or_default();
+                    let cache_error = if migrated {
+                        match app::save_device_states(paths.device_state, &loaded_states) {
+                            Ok(()) => None,
+                            Err(err) => Some(format!("could not save device state: {err}")),
+                        }
+                    } else {
+                        None
+                    };
+                    *device_states = loaded_states;
                     writer.sync_baseline(state.sidetone);
                     pending_since = None;
                     last_change = None;
                     last_refresh = Instant::now();
 
-                    if let Some(message) = save_error {
-                        if let Some(active) = picker.as_mut() {
-                            active.active = Some(id);
-                            active.message = Some(message);
-                        }
-                    } else {
+                    let mut errors = Vec::new();
+                    if let Some(err) = config_error {
+                        errors.push(err);
+                    }
+                    if let Some(err) = cache_error {
+                        state.last_error = Some(err.clone());
+                        errors.push(err);
+                    }
+                    if errors.is_empty() {
                         picker = None;
+                    } else if let Some(active) = picker.as_mut() {
+                        active.active = Some(id);
+                        active.message = Some(errors.join("; "));
                     }
                 }
             }

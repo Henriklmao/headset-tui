@@ -303,10 +303,10 @@ Header shows `N bands · step X dB · range min..max`. On wide terminals each ba
 | `↑` / `↓` | Increase / decrease selected gain by the device `step`, clamped to `min..=max` and snapped to the step |
 | `r` | Reset selected band to the baseline |
 | `R` | Reset all bands to the baseline |
-| `F2` | Validate and write the curve (`-e 0,2,4,...`), then return to the list |
+| `F2` | Validate and write the curve (`-e 0,2,4,...`); return to the list after a successful write |
 | `Esc` | Discard session edits without writing and return to the list |
 
-`F2` validates that all gains are finite and that the band count matches the reported device band count, clamping to `min..=max` and snapping to `step`; a validation error stays visible in the subview. When `EqualizerInfo` metadata is unavailable the editor uses the conservative fallback described below.
+`F2` validates that all gains are finite and that the band count matches the reported device band count, clamping to `min..=max` and snapping to `step`; a validation or backend/cache write error stays visible in the subview, and the edited draft remains open for retry or `Esc`. When `EqualizerInfo` metadata is unavailable the editor uses the conservative fallback described below.
 
 #### Parametric Equalizer Editor
 
@@ -321,10 +321,10 @@ Structured band editor (no raw `FREQ,GAIN,Q,TYPE` typing). Starts from the cache
 | `Enter` / `Space` on Type | Cycle the six filter types: `lowshelf`, `lowpass`, `peaking`, `highpass`, `highshelf`, `notch` |
 | `a` / `A` | Add a band with the default values (at most 16 bands; a message is shown when full) |
 | `Delete` / `d` | Remove the selected band; the last remaining band cannot be removed (a message is shown) |
-| `F2` | Validate and write the bands (`--parametric-equalizer "FREQ,GAIN,Q,TYPE;..."`), then return to the list |
+| `F2` | Validate and write the bands (`--parametric-equalizer "FREQ,GAIN,Q,TYPE;..."`); return to the list after a successful write |
 | `Esc` | Discard session edits and return to the list |
 
-Editor bounds: frequency `20–20000 Hz`, gain within the reported `min..=max` (fallback `-12..12`), Q `0.1–20` (validation requires Q `> 0` and `<= 20`), at least 1 and at most 16 bands. Validation checks finite values before calling `headsetcontrol`; HeadsetControl performs the final hardware check and any write error stays visible in the modal while the cache remains unchanged.
+Editor bounds: frequency `20–20000 Hz`, gain within the reported `min..=max` (fallback `-12..12`), Q `0.1–20` (validation requires Q `> 0` and `<= 20`), at least 1 and at most 16 bands. Validation checks finite values before calling `headsetcontrol`; HeadsetControl performs the final hardware check and any validation or backend/cache write error stays visible in the subview while the edited draft remains open for retry or `Esc` and the cache remains unchanged.
 
 #### Equalizer Metadata, Fallbacks and Limits
 
@@ -346,7 +346,7 @@ When multiple headsets are reported by HeadsetControl, press `p` to open the hea
 - Lists every reported device with the active device marked by `*`, product and vendor names, `[vid:pid]` (or `[no USB ID]` when missing), and battery state (for example `42% Medium`) when available.
 - In `--test` mode the mock device is marked `[mock]`.
 - Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, or `Home`/`End`; press `Enter` to switch and `Esc` to close. A device without a USB ID cannot be selected (`Device has no USB ID`), and an empty list shows `No supported headset found`.
-- Selecting a device saves it as `device = "vid:pid"` in `config.toml` for future runs and switches the headset, sidetone behavior, and per-device cache for the current session. A `--device` CLI flag still overrides the config for that invocation, but picking a device in the TUI writes the choice into the config for later runs. If saving the config fails, the error stays visible in the picker while the switch still applies for the session.
+- Selecting a device saves it as `device = "vid:pid"` in `config.toml` for future runs and switches the headset, sidetone behavior, and per-device cache for the current session. A `--device` CLI flag still overrides the config for that invocation, but picking a device in the TUI writes the choice into the config for later runs. Existing settings are preserved; if the config file is unreadable or invalid it is left untouched and never overwritten with defaults, and the error stays visible in the picker while the switch still applies for the session using default settings. If saving the config fails, the error also stays visible in the picker while the switch still applies for the session using the already loaded config settings.
 - Background status refreshes pause while the picker is open.
 
 ---
@@ -416,7 +416,7 @@ help = "?"
 quit = "q"
 ```
 
-Selecting a headset with the picker (`p`) updates the `device` value above. Older config files without `device_select` keep working and receive the default `p` binding.
+Selecting a headset with the picker (`p`) updates the `device` value above. Older config files without `device_select` keep working: they receive the default `p` binding when it is free, otherwise the first unused non-reserved lowercase letter so an existing legacy binding to `p` is not shadowed. An explicitly configured `device_select` is kept as-is, with conflicts reported as usual.
 
 ---
 
@@ -462,7 +462,7 @@ mic_mute_led_brightness = 1
 
    `equalizer_mode` is one of `preset`, `custom` or `parametric` and records what is currently active on the device; the stored `equalizer_curve` and `parametric_equalizer` entries are drafts that remain when switching modes. Old caches without `equalizer_mode` infer it on load: a present `equalizer_curve` means `custom`, otherwise a present `parametric_equalizer` means `parametric`, otherwise `preset`. Each write helper sets the corresponding mode only after a successful backend write (`write_equalizer_preset` sets `preset`, `write_equalizer_curve` sets `custom`, `write_parametric_equalizer` sets `parametric`), persists on success and rolls back on save failure; backend failures leave the cache unchanged.
 
-   Older flat files (`volume`, `anc`, `equalizer_preset` at the top level) are migrated to the active device's entry on load. If an active device has no `lights_on` yet and the legacy `headset-tui-lights-state` file exists, its value is read as a fallback and persisted into the per-device cache on the next successful save. Missing or corrupt cache files fall back to defaults. Out-of-range values are clamped (`volume` and `mic_volume` to `0–128`, `mic_mute_led_brightness` to `0–3`, `inactive_time` to `0–90`, `bt_call_volume` to `0–100`), and invalid values, field types, or out-of-range enum indices are ignored per field without discarding the rest of the device entry or cache. The microphone fields and `light_color` use the same tolerant per-field handling, and malformed `anc_button_modes` values fall back to the unset default. Display defaults are not written until a successful write, and `--test` uses the same format with the `.test` suffix.
+   Older flat files (`volume`, `anc`, `equalizer_preset` at the top level) are migrated to the active device's entry on load and written back in the per-device format immediately at startup and on device switch, so later loads cannot migrate the old values to a different device; the migrated cache is also kept in memory and persisted on the next successful cache save if that immediate write fails. If an active device has no `lights_on` yet and the legacy `headset-tui-lights-state` file exists, its value is read as a fallback and persisted into the per-device cache on the next successful save. Missing or corrupt cache files fall back to defaults. Out-of-range values are clamped (`volume` and `mic_volume` to `0–128`, `mic_mute_led_brightness` to `0–3`, `inactive_time` to `0–90`, `bt_call_volume` to `0–100`), and invalid values, field types, or out-of-range enum indices are ignored per field without discarding the rest of the device entry or cache. The microphone fields, `light_color`, `notification_sound`, `voice_prompts`, `volume_limiter`, `equalizer_curve`, `parametric_equalizer`, and `equalizer_mode` use the same tolerant per-field handling, and malformed `anc_button_modes` values fall back to the unset default. Invalid or malformed equalizer fields become unset and mode inference still applies (custom curve, otherwise parametric draft, otherwise preset). Display defaults are not written until a successful write, and `--test` uses the same format with the `.test` suffix.
 4. **Safety guard**: Devices without sidetone support are never written to, and failed writes leave cached state unchanged.
 
 ---
