@@ -28,7 +28,7 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
 
 **headset-tui** provides a fast, keyboard-driven frontend for [HeadsetControl](https://github.com/Sapd/HeadsetControl) in your Linux terminal — with optional **Waybar** integration. Instead of running one-off CLI commands to check battery percentage or adjust sidetone, you get:
 
-1. **An interactive terminal UI (TUI)** built with Rust and [ratatui](https://ratatui.rs/) for real-time battery monitoring, sidetone control, configurable presets, capability-aware device controls (lights, volume, ANC, equalizer presets, mic status), and in-app keybinding configuration.
+1. **An interactive terminal UI (TUI)** built with Rust and [ratatui](https://ratatui.rs/) for real-time battery monitoring, sidetone control, configurable presets, capability-aware device controls (lights, volume, ANC, equalizer presets, mic status), a headset picker, and in-app keybinding configuration.
 2. **Optional Waybar module support** with color-coded Nerd Font battery icons, rich multiline hover tooltips (device name, remaining battery time, time to full charge, and microphone mute state), scroll-wheel sidetone adjustment, and right-click sidetone toggling.
 
 > **Hardware support:** Works with all USB and wireless headsets supported by [HeadsetControl](https://github.com/Sapd/HeadsetControl#supported-devices) (including Corsair, SteelSeries, Logitech, HyperX, Razer, Roccat, and more). You can also try every feature without hardware using `--test`.
@@ -41,11 +41,11 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
 - **Interactive Sidetone Gauge (`0–128`)** — Smooth real-time adjustment with debounced device writes: held keys update the TUI immediately and send only the final level to your headset.
 - **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
 - **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set **volume** (`0–128`), cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
-- **Verbose Diagnostics (`v`)** — View battery state, active mode, sidetone support and source, remaining/full time, key status, and read-only **Chatmix** dial position when reported.
+- **Verbose Diagnostics (`v`)** — View battery state, voltage when reported, active mode, sidetone support and source, remaining/full time, key status, read-only **Chatmix** dial position, and a wrapped list of reported capabilities when available.
 - **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic key-help overlay.
 - **Waybar Scroll & Script CLI** — `--increase`, `--decrease`, `--set-sidetone`, and `--toggle-sidetone` for Waybar scroll handlers, keybindings, and automation scripts.
-- **Multi-Device Selection (`--device`)** — Target a specific headset by USB `VID:PID` via CLI flag or `config.toml` when multiple headsets are connected.
-- **Sidetone & State Persistence** — Remembers sidetone, lights, volume, ANC, and EQ preset locally across restarts for headsets that do not support hardware read-back (such as many Corsair models).
+- **Multi-Device Selection (`p` / `--device`)** — Pick a connected headset in the TUI with `p`; the choice is saved to `config.toml`. You can also target a specific headset by USB `VID:PID` via `--device` or `config.toml`.
+- **Per-Device Sidetone & State Persistence** — Remembers sidetone globally and lights, volume, ANC, and EQ preset per device across restarts for headsets that do not support hardware read-back (such as many Corsair models).
 - **Safe Waybar Installer** — `headset-tui --install-waybar-config` atomically updates `~/.config/waybar/config.jsonc` as your normal user and saves a `.bak` backup.
 - **Zero-Hardware Test Mode (`--test`)** — Run the TUI, CLI, and Waybar output against HeadsetControl's simulated device (`--test-device`) using isolated `.test` config and cache files.
 
@@ -68,8 +68,8 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, A
     </td>
     <td width="50%" align="center">
       <strong>Verbose Status Mode (<code>v</code>)</strong><br />
-      <sub>Battery state, sidetone source, remaining time, and Chatmix</sub><br /><br />
-      <img src="docs/tui-verbose.png" alt="headset-tui verbose status panel showing battery state, sidetone source, remaining time, and Chatmix" />
+      <sub>Battery state and voltage, capabilities, sidetone source, remaining time, and Chatmix</sub><br /><br />
+      <img src="docs/tui-verbose.png" alt="headset-tui verbose status panel showing battery state and voltage, capabilities, sidetone source, remaining time, and Chatmix" />
     </td>
   </tr>
   <tr>
@@ -236,7 +236,8 @@ headset-tui
 | `d` / `w` | Increase sidetone by `1` / `10` | `keys.inc1` / `keys.inc10` |
 | `f` / `e` | Set sidetone to full (`128`) / none (`0`) | `keys.full` / `keys.none` |
 | `m` | Open Device Controls modal | `keys.device` |
-| `v` | Toggle Verbose mode (state, times, Chatmix) | `keys.verbose` |
+| `p` | Open Headset Picker modal | `keys.device_select` |
+| `v` | Toggle Verbose mode (state, voltage, capabilities, times, Chatmix) | `keys.verbose` |
 | `c` | Open Configuration modal | `keys.config` |
 | `?` | Show dynamic Key Help overlay | `keys.help` |
 | `q` / `Esc` | Quit | `keys.quit` (`Esc` always quits main view) |
@@ -265,6 +266,23 @@ Shows the connected headset name and only the controls and sensors supported by 
 - **Chatmix (read-only)**: Displayed in Verbose mode (`v`) when reported.
 
 Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal is open.
+
+### Verbose Status Panel (`v`)
+
+Verbose mode expands the status panel with diagnostics that are shown only in the TUI; Waybar output and tooltips stay unchanged:
+
+- Battery voltage (`Voltage: 3650 mV`) when HeadsetControl reports it.
+- Reported capabilities as a counted, comma-separated list (`Capabilities (25): ...`) wrapped to the panel width. Empty capability lists are omitted, long lists stay inside the panel on narrow terminals, and the main gauge and footer stay usable on small terminals.
+
+### Headset Picker (`p`)
+
+When multiple headsets are reported by HeadsetControl, press `p` to open the headset picker:
+
+- Lists every reported device with the active device marked by `*`, product and vendor names, `[vid:pid]` (or `[no USB ID]` when missing), and battery state (for example `42% Medium`) when available.
+- In `--test` mode the mock device is marked `[mock]`.
+- Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, or `Home`/`End`; press `Enter` to switch and `Esc` to close. A device without a USB ID cannot be selected (`Device has no USB ID`), and an empty list shows `No supported headset found`.
+- Selecting a device saves it as `device = "vid:pid"` in `config.toml` for future runs and switches the headset, sidetone behavior, and per-device cache for the current session. A `--device` CLI flag still overrides the config for that invocation, but picking a device in the TUI writes the choice into the config for later runs. If saving the config fails, the error stays visible in the picker while the switch still applies for the session.
+- Background status refreshes pause while the picker is open.
 
 ---
 
@@ -327,10 +345,13 @@ full = "f"
 none = "e"
 config = "c"
 device = "m"
+device_select = "p"
 verbose = "v"
 help = "?"
 quit = "q"
 ```
+
+Selecting a headset with the picker (`p`) updates the `device` value above. Older config files without `device_select` keep working and receive the default `p` binding.
 
 ---
 
@@ -342,9 +363,20 @@ Many headsets (including several Corsair models) support *writing* sidetone, lig
 2. **Local state fallback**: Otherwise, `headset-tui` remembers the last successful value it wrote and restores sidetone on TUI startup:
    - `~/.cache/headset-tui-sidetone-level` — last set sidetone level
    - `~/.cache/headset-tui-sidetone-state` — Waybar `--toggle-sidetone` state
-   - `~/.cache/headset-tui-lights-state` — last lights state (missing = off)
-   - `~/.cache/headset-tui-device-state` — TOML cache for `volume`, `anc`, and `equalizer_preset`
-3. **Safety guard**: Devices without sidetone support are never written to, and failed writes leave cached state unchanged.
+   - `~/.cache/headset-tui-device-state` — per-device TOML cache for `volume`, `anc`, `equalizer_preset`, and `lights_on`
+   - `~/.cache/headset-tui-lights-state` — legacy lights file, read only as a fallback for older caches and no longer written
+3. **Per-device cache format**: `~/.cache/headset-tui-device-state` stores one table per headset keyed by its canonical USB ID (`vid:pid`), or `"unknown"` when the device reports no ID:
+
+```toml
+[devices."f00b:a00c"]
+volume = 80
+anc = 1
+equalizer_preset = 2
+lights_on = true
+```
+
+   Older flat files (`volume`, `anc`, `equalizer_preset` at the top level) are migrated to the active device's entry on load. If an active device has no `lights_on` yet and the legacy `headset-tui-lights-state` file exists, its value is read as a fallback and persisted into the per-device cache on the next successful save. Missing or corrupt cache files fall back to defaults, out-of-range volumes are clamped, and `--test` uses the same format with the `.test` suffix.
+4. **Safety guard**: Devices without sidetone support are never written to, and failed writes leave cached state unchanged.
 
 ---
 
@@ -366,11 +398,12 @@ headset-tui --config --test           # Edit isolated test config
 | Config | `~/.config/headset-tui/config.toml` | `~/.config/headset-tui/config.test.toml` |
 | Toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
 | Sidetone level | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
-| Lights state | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
-| Device state | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
+| Lights state (legacy read-only fallback) | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
+| Device state (per device) | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
 
 - Requires a `headsetcontrol` build supporting `--test-device` (listed under `ADVANCED` in `headsetcontrol --help-all`).
 - If real headsets are connected alongside the mock device, `headset-tui --test` automatically picks the mock device ID (e.g. `f00b:a00c`) unless `--device` or `device` in `config.test.toml` overrides it.
+- In `--test` mode the picker (`p`) lists the devices reported by `--test-device` and marks the mock device `[mock]`; selecting a device persists it to `config.test.toml`.
 
 ---
 
@@ -390,6 +423,7 @@ Hardware communication sits behind the `Headset` trait, allowing the entire UI a
 | `src/input.rs` | Terminal key events to application actions |
 | `src/config_editor.rs` | In-TUI configuration modal state & key capture |
 | `src/device_editor.rs` | Capability-aware device controls modal state |
+| `src/device_picker.rs` | Headset picker modal state |
 | `src/ui.rs` | `ratatui` layout, gauges, overlays, and modals |
 | `src/main.rs` | Entry point, CLI dispatch, and terminal event loop |
 

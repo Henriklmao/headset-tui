@@ -228,6 +228,8 @@ pub struct HeadsetStatus {
     pub time_to_empty_min: Option<u32>,
     /// Estimated minutes until the battery is full, when reported.
     pub time_to_full_min: Option<u32>,
+    /// Battery voltage in millivolts, when reported.
+    pub battery_voltage_mv: Option<u32>,
     pub has_sidetone: bool,
     /// Sidetone level read back from the device, when the device can report it.
     ///
@@ -263,9 +265,22 @@ impl HeadsetStatus {
     }
 }
 
+/// Short description of one device reported by `headsetcontrol -o json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSummary {
+    pub device_id: Option<DeviceId>,
+    pub product: String,
+    pub vendor: String,
+    pub status: String,
+    pub battery_level: Option<i32>,
+    pub battery_state: Option<BatteryState>,
+}
+
 /// Device access used by the application.
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
+    /// Summary of every device reported by HeadsetControl.
+    fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError>;
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError>;
     fn set_lights(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
@@ -413,6 +428,25 @@ impl Headset for HeadsetControl {
         }
 
         parse_status(&output.stdout)
+    }
+
+    fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
+        // Device listing must include every supported headset, so it never
+        // passes `-d` for the currently selected device.
+        let output = Self::with_device(self.mode, None)
+            .command()
+            .arg("-o")
+            .arg("json")
+            .output()
+            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+
+        if !output.status.success() {
+            return Err(HeadsetError::CommandFailed(
+                output.status.code().unwrap_or(-1),
+            ));
+        }
+
+        parse_devices(&output.stdout)
     }
 
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
@@ -593,6 +627,10 @@ struct Battery {
         deserialize_with = "deserialize_optional_minutes"
     )]
     time_to_full_min: Option<i64>,
+    /// Battery voltage in millivolts, when reported. Missing or malformed
+    /// values are unavailable instead of rejecting the status document.
+    #[serde(default, deserialize_with = "deserialize_optional_voltage")]
+    voltage_mv: Option<u32>,
 }
 
 /// Accept missing, null or malformed optional minute values without rejecting
@@ -619,6 +657,23 @@ fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
     value.and_then(|minutes| u32::try_from(minutes).ok())
 }
 
+/// Parse a battery voltage reading in millivolts.
+///
+/// Accepts numbers and numeric strings. Missing, malformed, zero and negative
+/// values are unavailable (`None`).
+fn parse_voltage(value: Option<&serde_json::Value>) -> Option<u32> {
+    let voltage = json_i64(value?)?;
+    u32::try_from(voltage).ok().filter(|voltage| *voltage > 0)
+}
+
+fn deserialize_optional_voltage<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(parse_voltage(value.as_ref()))
+}
+
 /// Parse a JSON `id_vendor`/`id_product` value as a 16-bit USB ID.
 ///
 /// HeadsetControl emits strings such as `"0xf00b"`; plain hex strings and
@@ -634,6 +689,16 @@ fn parse_usb_id(value: Option<&serde_json::Value>) -> Option<u16> {
     }
 }
 
+/// Build a [`DeviceId`] from parsed USB vendor and product values.
+fn device_id_from_parts(
+    id_vendor: Option<&serde_json::Value>,
+    id_product: Option<&serde_json::Value>,
+) -> Option<DeviceId> {
+    let vendor = parse_usb_id(id_vendor)?;
+    let product = parse_usb_id(id_product)?;
+    Some(DeviceId::new(vendor, product))
+}
+
 #[derive(Debug, Deserialize)]
 struct SidetoneReading {
     #[serde(default)]
@@ -647,13 +712,7 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
 
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
 
-    let device_id = match (
-        parse_usb_id(device.id_vendor.as_ref()),
-        parse_usb_id(device.id_product.as_ref()),
-    ) {
-        (Some(vendor), Some(product)) => Some(DeviceId::new(vendor, product)),
-        _ => None,
-    };
+    let device_id = device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref());
 
     let capabilities = device.capabilities_str.clone();
 
@@ -667,6 +726,7 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         ),
         time_to_empty_min: non_negative_minutes(device.battery.time_to_empty_min),
         time_to_full_min: non_negative_minutes(device.battery.time_to_full_min),
+        battery_voltage_mv: device.battery.voltage_mv,
         has_sidetone: false,
         sidetone_level: device
             .sidetone
@@ -688,6 +748,68 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     };
     status.has_sidetone = status.has_capability("sidetone");
     Ok(status)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDeviceList {
+    devices: Vec<serde_json::Value>,
+}
+
+fn value_string(value: Option<&serde_json::Value>) -> String {
+    value
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn parse_summary_battery(value: Option<&serde_json::Value>) -> (Option<i32>, Option<BatteryState>) {
+    let Some(object) = value.and_then(serde_json::Value::as_object) else {
+        return (None, None);
+    };
+
+    let level = object
+        .get("level")
+        .and_then(json_i64)
+        .and_then(|level| i32::try_from(level).ok());
+    let status = object.get("status").and_then(serde_json::Value::as_str);
+    let state = match (status, level) {
+        (Some(status), Some(level)) => Some(BatteryState::from_headsetcontrol(status, level)),
+        _ => None,
+    };
+
+    (level, state)
+}
+
+/// Parse `headsetcontrol -o json` output into one summary per device.
+///
+/// An empty device list is valid and yields an empty vector. Missing or
+/// malformed optional fields (USB IDs, battery, status, product, vendor) are
+/// tolerated per device so one broken entry does not hide the others.
+pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
+    let output: RawDeviceList =
+        serde_json::from_slice(json).map_err(|err| HeadsetError::Parse(err.to_string()))?;
+
+    let mut summaries = Vec::with_capacity(output.devices.len());
+
+    for entry in output.devices {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+
+        let device_id = device_id_from_parts(object.get("id_vendor"), object.get("id_product"));
+        let (battery_level, battery_state) = parse_summary_battery(object.get("battery"));
+
+        summaries.push(DeviceSummary {
+            device_id,
+            product: value_string(object.get("product")),
+            vendor: value_string(object.get("vendor")),
+            status: value_string(object.get("status")),
+            battery_level,
+            battery_state,
+        });
+    }
+
+    Ok(summaries)
 }
 
 /// Errors from any [`Headset`] backend.
@@ -731,6 +853,8 @@ pub mod mock {
     /// Records every device write and returns a canned status.
     pub struct MockHeadset {
         status: RefCell<Result<HeadsetStatus, HeadsetError>>,
+        /// Optional device list returned by [`Headset::devices`].
+        devices: Option<Vec<DeviceSummary>>,
         pub sidetone_calls: RefCell<Vec<u8>>,
         pub lights_calls: RefCell<Vec<bool>>,
         pub volume_calls: RefCell<Vec<u8>>,
@@ -744,6 +868,7 @@ pub mod mock {
         pub fn new(status: Result<HeadsetStatus, HeadsetError>) -> Self {
             Self {
                 status: RefCell::new(status),
+                devices: None,
                 sidetone_calls: RefCell::new(Vec::new()),
                 lights_calls: RefCell::new(Vec::new()),
                 volume_calls: RefCell::new(Vec::new()),
@@ -751,6 +876,12 @@ pub mod mock {
                 equalizer_preset_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
+        }
+
+        /// Return this fixed device list from [`Headset::devices`].
+        pub fn with_devices(mut self, devices: Vec<DeviceSummary>) -> Self {
+            self.devices = Some(devices);
+            self
         }
 
         /// A healthy mock device: 42%, sidetone support, named "Test Device".
@@ -762,6 +893,7 @@ pub mod mock {
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,
                 time_to_full_min: None,
+                battery_voltage_mv: None,
                 has_sidetone: true,
                 sidetone_level: None,
                 capabilities: Vec::new(),
@@ -783,6 +915,7 @@ pub mod mock {
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,
                 time_to_full_min: None,
+                battery_voltage_mv: None,
                 has_sidetone: true,
                 sidetone_level: Some(level),
                 capabilities: Vec::new(),
@@ -808,6 +941,28 @@ pub mod mock {
     impl Headset for MockHeadset {
         fn status(&self) -> Result<HeadsetStatus, HeadsetError> {
             self.status.borrow().clone()
+        }
+
+        fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
+            if let Some(devices) = &self.devices {
+                return Ok(devices.clone());
+            }
+
+            match self.status.borrow().as_ref() {
+                Ok(status) => Ok(vec![DeviceSummary {
+                    device_id: status.device_id,
+                    product: status.device_name.clone(),
+                    vendor: if status.device_name == "Test Device" {
+                        "HeadsetControl".to_string()
+                    } else {
+                        String::new()
+                    },
+                    status: "success".to_string(),
+                    battery_level: Some(status.battery_level),
+                    battery_state: Some(status.battery_state),
+                }]),
+                Err(err) => Err(err.clone()),
+            }
         }
 
         fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
@@ -1223,6 +1378,230 @@ mod tests {
     }
     "#;
 
+    /// Multi-device output with one entry whose optional ID and battery fields
+    /// are broken.
+    const MULTI_DEVICE_FIXTURE: &str = r#"
+    {
+      "devices": [
+        {
+          "status": "success",
+          "vendor": "HeadsetControl",
+          "product": "Test Device",
+          "id_vendor": "0xf00b",
+          "id_product": "0xa00c",
+          "battery": {
+            "status": "BATTERY_AVAILABLE",
+            "level": 42,
+            "voltage_mv": 3650
+          }
+        },
+        {
+          "status": "partial",
+          "vendor": "Corsair",
+          "product": "CORSAIR HS70 Pro Wireless Gaming Headset",
+          "id_vendor": "0x1b1c",
+          "id_product": "0x0a4f",
+          "battery": {
+            "status": "BATTERY_UNAVAILABLE",
+            "level": -1
+          }
+        },
+        {
+          "status": "partial",
+          "vendor": "Generic",
+          "product": "Broken Optional Fields",
+          "id_vendor": "not-hex",
+          "id_product": "0xa00c",
+          "battery": {
+            "level": "unknown"
+          }
+        }
+      ]
+    }
+    "#;
+
+    #[test]
+    fn parse_status_reads_battery_voltage_from_test_device_fixture() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(status.battery_voltage_mv, Some(3650));
+    }
+
+    #[test]
+    fn parse_status_battery_voltage_is_optional_and_tolerant() {
+        for (field, expected) in [
+            (r#""voltage_mv": 3650"#, Some(3650)),
+            (r#""voltage_mv": "3650""#, Some(3650)),
+            (r#""voltage_mv": 0"#, None),
+            (r#""voltage_mv": -1"#, None),
+            (r#""voltage_mv": -3650"#, None),
+            (r#""voltage_mv": "bad""#, None),
+            (r#""voltage_mv": {"unexpected": true}"#, None),
+            (r#""voltage_mv": null"#, None),
+            ("", None),
+        ] {
+            let extra = if field.is_empty() {
+                String::new()
+            } else {
+                format!(", {field}")
+            };
+            let json = format!(
+                r#"{{
+                  "devices": [
+                    {{
+                      "product": "Voltage Headset",
+                      "battery": {{
+                        "status": "BATTERY_AVAILABLE",
+                        "level": 50{extra}
+                      }}
+                    }}
+                  ]
+                }}"#
+            );
+
+            let status = parse_status(json.as_bytes()).unwrap();
+            assert_eq!(status.battery_voltage_mv, expected, "{field:?}");
+            assert_eq!(status.battery_level, 50, "{field:?}");
+        }
+    }
+
+    #[test]
+    fn parse_status_reads_a_realistic_document_without_voltage() {
+        let status = parse_status(REALISTIC_JSON.as_bytes()).unwrap();
+        assert_eq!(status.battery_voltage_mv, None);
+    }
+
+    #[test]
+    fn parse_devices_reads_multiple_entries_and_tolerates_broken_fields() {
+        let devices = parse_devices(MULTI_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(devices.len(), 3);
+
+        assert_eq!(
+            devices[0],
+            DeviceSummary {
+                device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
+                product: "Test Device".to_string(),
+                vendor: "HeadsetControl".to_string(),
+                status: "success".to_string(),
+                battery_level: Some(42),
+                battery_state: Some(BatteryState::Medium),
+            }
+        );
+        assert_eq!(
+            devices[1],
+            DeviceSummary {
+                device_id: Some(DeviceId::new(0x1b1c, 0x0a4f)),
+                product: "CORSAIR HS70 Pro Wireless Gaming Headset".to_string(),
+                vendor: "Corsair".to_string(),
+                status: "partial".to_string(),
+                battery_level: Some(-1),
+                battery_state: Some(BatteryState::Unavailable),
+            }
+        );
+        assert_eq!(
+            devices[2],
+            DeviceSummary {
+                device_id: None,
+                product: "Broken Optional Fields".to_string(),
+                vendor: "Generic".to_string(),
+                status: "partial".to_string(),
+                battery_level: None,
+                battery_state: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_devices_tolerates_missing_fields_per_device() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Bare",
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            },
+            {
+              "product": "No Battery",
+              "id_vendor": "0x1038",
+              "id_product": "0x12ad",
+              "battery": null
+            },
+            {}
+          ]
+        }
+        "#;
+
+        let devices = parse_devices(json.as_bytes()).unwrap();
+
+        assert_eq!(
+            devices[0],
+            DeviceSummary {
+                device_id: None,
+                product: "Bare".to_string(),
+                vendor: String::new(),
+                status: String::new(),
+                battery_level: Some(50),
+                battery_state: Some(BatteryState::Medium),
+            }
+        );
+        assert_eq!(
+            devices[1],
+            DeviceSummary {
+                device_id: Some(DeviceId::new(0x1038, 0x12ad)),
+                product: "No Battery".to_string(),
+                vendor: String::new(),
+                status: String::new(),
+                battery_level: None,
+                battery_state: None,
+            }
+        );
+        assert_eq!(
+            devices[2],
+            DeviceSummary {
+                device_id: None,
+                product: String::new(),
+                vendor: String::new(),
+                status: String::new(),
+                battery_level: None,
+                battery_state: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_devices_accepts_an_empty_device_list() {
+        assert_eq!(parse_devices(br#"{"devices": []}"#), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn parse_devices_rejects_invalid_documents() {
+        for json in [
+            &b"not json"[..],
+            &b"{}"[..],
+            &b"[]"[..],
+            &b"null"[..],
+            &b"{\"devices\": 42}"[..],
+            &b""[..],
+            &b"{\"devices\": [}{\xFE"[..],
+        ] {
+            assert!(
+                matches!(parse_devices(json), Err(HeadsetError::Parse(_))),
+                "input {json:?} should fail to parse"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_status_still_rejects_broken_required_fields_in_later_devices() {
+        // parse_status keeps its strict document parsing for status reads;
+        // only parse_devices tolerates broken optional fields per device.
+        assert!(matches!(
+            parse_status(MULTI_DEVICE_FIXTURE.as_bytes()),
+            Err(HeadsetError::Parse(_))
+        ));
+    }
+
     #[test]
     fn parse_status_reads_device_id_from_test_device_fixture() {
         let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
@@ -1239,6 +1618,7 @@ mod tests {
         assert_eq!(status.battery_state, BatteryState::Medium);
         assert_eq!(status.time_to_empty_min, Some(302));
         assert_eq!(status.time_to_full_min, None);
+        assert_eq!(status.battery_voltage_mv, Some(3650));
         assert!(status.has_sidetone);
         assert_eq!(status.sidetone_level, Some(85));
         assert_eq!(status.mic_muted, Some(false));
@@ -2194,6 +2574,7 @@ mod tests {
                 battery_state: BatteryState::Medium,
                 time_to_empty_min: None,
                 time_to_full_min: None,
+                battery_voltage_mv: None,
                 has_sidetone: true,
                 sidetone_level: None,
                 capabilities: Vec::new(),
@@ -2294,5 +2675,51 @@ mod tests {
         let headset = mock::MockHeadset::new(Err(HeadsetError::CommandFailed(9)));
 
         assert_eq!(headset.status(), Err(HeadsetError::CommandFailed(9)));
+        assert_eq!(headset.devices(), Err(HeadsetError::CommandFailed(9)));
+    }
+
+    #[test]
+    fn mock_devices_derives_a_summary_from_status() {
+        let headset = mock::MockHeadset::available();
+
+        assert_eq!(
+            headset.devices().unwrap(),
+            vec![DeviceSummary {
+                device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
+                product: "Test Device".to_string(),
+                vendor: "HeadsetControl".to_string(),
+                status: "success".to_string(),
+                battery_level: Some(42),
+                battery_state: Some(BatteryState::Medium),
+            }]
+        );
+    }
+
+    #[test]
+    fn mock_devices_propagates_no_device_and_returns_configured_lists() {
+        let missing = mock::MockHeadset::missing();
+        assert_eq!(missing.devices(), Err(HeadsetError::NoDevice));
+
+        let configured = vec![
+            DeviceSummary {
+                device_id: Some(DeviceId::new(1, 2)),
+                product: "First".to_string(),
+                vendor: "Vendor".to_string(),
+                status: "success".to_string(),
+                battery_level: Some(80),
+                battery_state: Some(BatteryState::Good),
+            },
+            DeviceSummary {
+                device_id: None,
+                product: "Second".to_string(),
+                vendor: "Vendor".to_string(),
+                status: "partial".to_string(),
+                battery_level: None,
+                battery_state: None,
+            },
+        ];
+        let headset = mock::MockHeadset::available().with_devices(configured.clone());
+
+        assert_eq!(headset.devices(), Ok(configured));
     }
 }

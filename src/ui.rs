@@ -2,6 +2,7 @@ use crate::app::{UiState, format_minutes};
 use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::config_editor::{ConfigEditor, Row};
 use crate::device_editor::{DeviceEditor, DeviceRow};
+use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
     Frame,
@@ -11,13 +12,105 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Gauge, Paragraph},
 };
 
+/// Wrap the verbose capabilities summary to `width` terminal columns.
+///
+/// An empty capability list yields no lines. Every returned line fits within
+/// `width`, splitting individual capability names if they are too long.
+fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
+    if capabilities.is_empty() {
+        return Vec::new();
+    }
+
+    let width = width.max(1);
+    let indent = "    ";
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = format!("  Capabilities ({}):", capabilities.len());
+    let mut first_line = true;
+    let mut has_item = false;
+
+    for (index, capability) in capabilities.iter().enumerate() {
+        let mut item = capability.trim().to_string();
+        if index + 1 < capabilities.len() {
+            item.push(',');
+        }
+        let item_chars: Vec<char> = item.chars().collect();
+
+        let separator = if has_item || first_line { " " } else { "" };
+        let available = width.saturating_sub(current.chars().count() + separator.chars().count());
+        if item_chars.len() <= available {
+            current.push_str(separator);
+            current.push_str(&item);
+            has_item = true;
+            continue;
+        }
+
+        if has_item || first_line {
+            lines.push(std::mem::take(&mut current));
+            current = indent.to_string();
+            first_line = false;
+        }
+
+        let available = width.saturating_sub(current.chars().count());
+        if item_chars.len() <= available {
+            current.push_str(&item);
+            has_item = true;
+            continue;
+        }
+
+        let mut position = 0;
+        while position < item_chars.len() {
+            if current.chars().count() >= width {
+                lines.push(std::mem::take(&mut current));
+                current = indent.to_string();
+                if current.chars().count() >= width {
+                    current.clear();
+                }
+            }
+            let available = width.saturating_sub(current.chars().count());
+            if available == 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            let end = (position + available).min(item_chars.len());
+            let chunk: String = item_chars[position..end].iter().collect();
+            current.push_str(&chunk);
+            position = end;
+            if position < item_chars.len() {
+                lines.push(std::mem::take(&mut current));
+                current = indent.to_string();
+                if current.chars().count() >= width {
+                    current.clear();
+                }
+            }
+        }
+        has_item = true;
+    }
+
+    if has_item || !current.trim().is_empty() {
+        lines.push(current.trim_end().to_string());
+    }
+
+    let mut clamped = Vec::new();
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= width {
+            clamped.push(line);
+        } else {
+            for chunk in chars.chunks(width) {
+                clamped.push(chunk.iter().collect());
+            }
+        }
+    }
+    clamped
+}
+
 pub fn draw_with_modal(
     f: &mut Frame,
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, None);
+    draw_with_overlays(f, state, keys, editor, false, None, None);
 }
 
 /// Draw the main screen with the optional configuration modal and help
@@ -29,7 +122,7 @@ pub fn draw_with_help(
     editor: Option<&ConfigEditor>,
     show_help: bool,
 ) {
-    draw_with_overlays(f, state, keys, editor, show_help, None);
+    draw_with_overlays(f, state, keys, editor, show_help, None, None);
 }
 
 /// Draw the main screen with the optional device controls modal.
@@ -40,7 +133,17 @@ pub fn draw_with_device(
     editor: Option<&ConfigEditor>,
     device: Option<&DeviceEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, device);
+    draw_with_overlays(f, state, keys, editor, false, device, None);
+}
+
+/// Draw the main screen with the headset picker modal.
+pub fn draw_with_picker(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    picker: Option<&DevicePicker>,
+) {
+    draw_with_overlays(f, state, keys, None, false, None, picker);
 }
 
 fn draw_with_overlays(
@@ -50,25 +153,10 @@ fn draw_with_overlays(
     editor: Option<&ConfigEditor>,
     show_help: bool,
     device: Option<&DeviceEditor>,
+    picker: Option<&DevicePicker>,
 ) {
-    let status_height = if state.verbose_mode {
-        9 + u16::from(state.chatmix.is_some())
-    } else {
-        5
-    };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints(
-            [
-                Constraint::Length(3),
-                Constraint::Length(status_height),
-                Constraint::Min(3),
-                Constraint::Length(3),
-            ]
-            .as_ref(),
-        )
-        .split(f.area());
+    let area = f.area();
+    let status_inner_width = area.width.saturating_sub(4) as usize;
 
     // Title
     let title_text = if state.mode.is_test() {
@@ -83,7 +171,6 @@ fn draw_with_overlays(
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    f.render_widget(title, chunks[0]);
 
     // Battery status
     let battery_color = if state.battery_state == BatteryState::Charging {
@@ -126,6 +213,12 @@ fn draw_with_overlays(
             ),
             detail,
         )));
+        if let Some(voltage) = state.battery_voltage_mv {
+            battery_text.push(Line::from(Span::styled(
+                format!("  Voltage: {voltage} mV"),
+                detail,
+            )));
+        }
         battery_text.push(Line::from(Span::styled(
             format!(
                 "  Sidetone: {}   Level: {}/{}",
@@ -180,6 +273,9 @@ fn draw_with_overlays(
                 detail,
             )));
         }
+        for line in wrap_capabilities(&state.capabilities, status_inner_width) {
+            battery_text.push(Line::from(Span::styled(line, detail)));
+        }
     }
 
     if let Some(error) = &state.last_error {
@@ -188,6 +284,29 @@ fn draw_with_overlays(
             Style::default().fg(Color::Red),
         )]));
     }
+
+    let status_height = if state.verbose_mode {
+        ((battery_text.len() as u16) + 2)
+            .min(area.height.saturating_sub(11).max(3))
+            .min(area.height)
+    } else {
+        5
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints(
+            [
+                Constraint::Length(3),
+                Constraint::Length(status_height),
+                Constraint::Min(3),
+                Constraint::Length(3),
+            ]
+            .as_ref(),
+        )
+        .split(area);
+
+    f.render_widget(title, chunks[0]);
 
     let status_title = if state.verbose_mode {
         "Status — verbose"
@@ -228,6 +347,7 @@ fn draw_with_overlays(
         format!("[{}] Verbose", key_label(keys.verbose)),
         format!("[{}] Config", key_label(keys.config)),
         format!("[{}] Device", key_label(keys.device)),
+        format!("[{}] Select headset", key_label(keys.device_select)),
         format!("[{}] Help", key_label(keys.help)),
         format!("[{}] Quit", key_label(keys.quit)),
     ];
@@ -270,6 +390,10 @@ fn draw_with_overlays(
     if let Some(device) = device {
         draw_device_modal(f, state, device);
     }
+
+    if let Some(picker) = picker {
+        draw_device_picker(f, state, picker);
+    }
 }
 
 /// Lines rendered inside the key help overlay.
@@ -308,7 +432,7 @@ fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5]) {
     let width = (content_width + 4)
         .max(44)
         .min(area.width.saturating_sub(4));
-    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(1));
+    let height = (lines.len() as u16 + 2).min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -624,11 +748,151 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Draw the headset picker modal centered over the main screen.
+fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
+    let area = f.area();
+    let width = area.width.saturating_sub(4).min(78);
+    let content_rows = picker.entries.len().max(1);
+    let height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Select headset ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let message = picker.message.as_ref().or(state.last_error.as_ref());
+    let message_lines = usize::from(message.is_some());
+    let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
+    let total = picker.entries.len();
+    let selected = if total == 0 {
+        0
+    } else {
+        picker.selected.min(total - 1)
+    };
+    let scrolling = total > list_height;
+    let content_height = if scrolling {
+        list_height.saturating_sub(2).max(1)
+    } else {
+        total.max(1)
+    };
+
+    let mut start = 0usize;
+    if scrolling && selected >= content_height {
+        start = selected + 1 - content_height;
+    }
+    if scrolling {
+        start = start.min(total.saturating_sub(content_height));
+    }
+    if scrolling && selected < start {
+        start = selected;
+    }
+    let end = (start + content_height).min(total);
+    let show_up = scrolling && start > 0;
+    let show_down = scrolling && end < total;
+    let draw_indicators = scrolling && list_height >= 3;
+
+    let mut lines = Vec::new();
+    let indicator_style = Style::default().fg(Color::DarkGray);
+
+    if draw_indicators {
+        let top = if show_up { "▲ more up" } else { "" };
+        lines.push(Line::from(Span::styled(top, indicator_style)));
+    }
+
+    if picker.entries.is_empty() {
+        lines.push(Line::from("No supported headset found"));
+    } else {
+        for (index, entry) in picker
+            .entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end - start)
+        {
+            let is_selected = index == selected;
+            let line_style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+
+            let is_active = picker.active.is_some() && entry.device_id == picker.active;
+            let mut text = format!(
+                "{} {}",
+                if is_active { "*" } else { " " },
+                if entry.product.is_empty() {
+                    "Unknown device"
+                } else {
+                    entry.product.as_str()
+                }
+            );
+            if !entry.vendor.is_empty() {
+                text.push_str(&format!(" — {}", entry.vendor));
+            }
+            match entry.device_id {
+                Some(device_id) => text.push_str(&format!(" [{device_id}]")),
+                None => text.push_str(" [no USB ID]"),
+            }
+            if let Some(level) = entry.battery_level
+                && level >= 0
+            {
+                text.push_str(&format!(" {level}%"));
+                if let Some(battery_state) = entry.battery_state {
+                    text.push(' ');
+                    text.push_str(battery_state.label());
+                }
+            }
+            if state.mode.is_test()
+                && (entry.vendor == "HeadsetControl" || entry.product == "Test Device")
+            {
+                text.push_str(" [mock]");
+            }
+
+            let padded = format!("{text:<width$}", width = inner.width as usize);
+            lines.push(Line::from(Span::styled(padded, line_style)));
+        }
+    }
+
+    if draw_indicators {
+        let bottom = if show_down { "▼ more down" } else { "" };
+        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+    }
+
+    if let Some(message) = message {
+        lines.push(Line::from(Span::styled(
+            message.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "↑/↓/Tab select • Home/End jump • Enter select",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Esc close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::Mode;
     use crate::config::{Config, DEFAULT_PRESETS};
+    use crate::headset::{DeviceId, DeviceSummary};
     use crate::keybinding::KeyBinding;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
@@ -704,6 +968,38 @@ mod tests {
         buffer_to_string(terminal.backend().buffer())
     }
 
+    fn render_with_picker(
+        state: &UiState,
+        picker: &DevicePicker,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_with_picker(frame, state, &KeyConfig::default(), Some(picker)))
+            .expect("draw should succeed");
+
+        buffer_to_string(terminal.backend().buffer())
+    }
+
+    fn summary(
+        device_id: Option<DeviceId>,
+        product: &str,
+        vendor: &str,
+        battery_level: Option<i32>,
+        battery_state: Option<BatteryState>,
+    ) -> DeviceSummary {
+        DeviceSummary {
+            device_id,
+            product: product.to_string(),
+            vendor: vendor.to_string(),
+            status: "success".to_string(),
+            battery_level,
+            battery_state,
+        }
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
@@ -764,6 +1060,7 @@ mod tests {
             quit: ch('x'),
             config: ch('y'),
             device: ch('m'),
+            device_select: ch('s'),
             verbose: ch('h'),
             help: ch('?'),
         }
@@ -1090,6 +1387,138 @@ mod tests {
         assert_eq!(buffer.area().width, 40);
     }
 
+    #[test]
+    fn verbose_mode_shows_battery_voltage_only_when_present_and_verbose() {
+        let mut state = state();
+        state.battery_voltage_mv = Some(3650);
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Voltage:"));
+
+        state.verbose_mode = true;
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Voltage: 3650 mV"));
+
+        state.battery_voltage_mv = None;
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Voltage:"));
+    }
+
+    #[test]
+    fn verbose_mode_shows_capabilities_and_omits_an_empty_list() {
+        let mut state = state();
+        state.verbose_mode = true;
+
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(!rendered.contains("Capabilities"));
+
+        state.capabilities = vec![
+            "sidetone".to_string(),
+            "battery".to_string(),
+            "chatmix".to_string(),
+        ];
+        let rendered = render(&state, &KeyConfig::default());
+        assert!(rendered.contains("Capabilities (3): sidetone, battery, chatmix"));
+    }
+
+    #[test]
+    fn verbose_mode_wraps_a_long_capability_list() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.battery_voltage_mv = Some(3650);
+        state.capabilities = [
+            "sidetone",
+            "battery",
+            "notification sound",
+            "lights",
+            "inactive time",
+            "chatmix",
+            "voice prompts",
+            "rotate to mute",
+            "equalizer preset",
+            "equalizer",
+            "parametric equalizer",
+            "microphone mute led brightness",
+            "microphone volume",
+            "volume limiter",
+            "bluetooth when powered on",
+            "bluetooth call volume",
+            "microphone noise filter",
+            "sidetone status",
+            "anc",
+            "anc startup mode",
+            "anc button modes",
+            "microphone attachment status",
+            "microphone mute status",
+            "headset volume",
+            "light color",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(rendered.contains("Capabilities (25):"));
+        assert!(rendered.contains("light color"));
+        assert!(rendered.contains("Voltage: 3650 mV"));
+        assert!(rendered.contains("Status — verbose"));
+    }
+
+    #[test]
+    fn wrap_capabilities_keeps_every_line_within_width() {
+        assert!(wrap_capabilities(&[], 40).is_empty());
+
+        let capabilities: Vec<String> = [
+            "sidetone",
+            "microphone mute led brightness",
+            "light color",
+            &"x".repeat(100),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        for width in [40, 20, 5, 1] {
+            let lines = wrap_capabilities(&capabilities, width);
+            assert!(!lines.is_empty(), "width {width}");
+            for line in &lines {
+                assert!(
+                    line.chars().count() <= width,
+                    "width {width}, line {line:?}"
+                );
+            }
+            let joined: String = lines
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>()
+                .join("")
+                .replace(' ', "");
+            assert!(joined.contains("sidetone"), "width {width}");
+            assert!(joined.contains("lightcolor"), "width {width}");
+            assert_eq!(joined.matches('x').count(), 100, "width {width}");
+        }
+    }
+
+    #[test]
+    fn verbose_mode_with_voltage_and_long_capabilities_is_stable_at_40x16() {
+        let mut state = state();
+        state.verbose_mode = true;
+        state.battery_voltage_mv = Some(3650);
+        state.chatmix = Some(64);
+        state.capabilities = (0..40)
+            .map(|index| format!("capability number {index} with a long name"))
+            .collect();
+
+        let buffer = render_buffer(&state, &KeyConfig::default(), 40, 16);
+        let rendered = buffer_to_string(&buffer);
+
+        assert_eq!(buffer.area().width, 40);
+        assert!(rendered.contains("Status — verbose"));
+        assert!(rendered.contains("Sidetone Level"));
+        assert!(rendered.contains("Dec-1"));
+    }
+
     // -- configuration modal ----------------------------------------------
 
     #[test]
@@ -1109,6 +1538,7 @@ mod tests {
             "Set sidetone to none (0) (none):",
             "Open configuration menu (config):",
             "Open device controls (device):",
+            "Select headset (device_select):",
             "Toggle verbose mode (verbose):",
             "Show key help (help):",
             "Quit the application (quit):",
@@ -1220,6 +1650,7 @@ mod tests {
             "[V] Verbose",
             "[C] Config",
             "[M] Device",
+            "[P] Select headset",
             "[?] Help",
             "[Q] Quit",
         ] {
@@ -1286,6 +1717,7 @@ mod tests {
             "[V] Verbose",
             "[C] Config",
             "[M] Device",
+            "[P] Select headset",
             "[?] Help",
             "[Q] Quit",
             "↑/k +10",
@@ -1312,6 +1744,7 @@ mod tests {
             "[U] None",
             "[H] Verbose",
             "[Y] Config",
+            "[S] Select headset",
             "[?] Help",
             "[X] Quit",
         ] {
@@ -1554,6 +1987,155 @@ mod tests {
         assert!(!rendered.contains("Lights: Off"));
     }
 
+    // -- headset picker modal ----------------------------------------------
+
+    #[test]
+    fn picker_renders_active_marker_details_and_battery() {
+        let mut state = state();
+        state.battery = Some(42);
+        let picker = DevicePicker::new(
+            vec![
+                summary(
+                    Some(DeviceId::new(0xf00b, 0xa00c)),
+                    "Test Device",
+                    "HeadsetControl",
+                    Some(42),
+                    Some(BatteryState::Medium),
+                ),
+                summary(
+                    Some(DeviceId::new(0x1038, 0x12ad)),
+                    "Arctis",
+                    "SteelSeries",
+                    Some(80),
+                    Some(BatteryState::Good),
+                ),
+            ],
+            Some(DeviceId::new(0xf00b, 0xa00c)),
+        );
+
+        let rendered = render_with_picker(&state, &picker, WIDTH, HEIGHT);
+
+        for expected in [
+            "Select headset",
+            "* Test Device",
+            "HeadsetControl",
+            "[f00b:a00c]",
+            "42% Medium",
+            "Arctis",
+            "SteelSeries",
+            "[1038:12ad]",
+            "80% Good",
+            "Enter select",
+            "Esc close",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("[mock]"));
+    }
+
+    #[test]
+    fn picker_marks_the_mock_device_in_test_mode() {
+        let mut state = state();
+        state.mode = Mode::Test;
+        let picker = DevicePicker::new(
+            vec![
+                summary(
+                    Some(DeviceId::new(0xf00b, 0xa00c)),
+                    "Test Device",
+                    "HeadsetControl",
+                    Some(42),
+                    Some(BatteryState::Medium),
+                ),
+                summary(
+                    Some(DeviceId::new(0x1b1c, 0x0a4f)),
+                    "CORSAIR HS70",
+                    "Corsair",
+                    None,
+                    None,
+                ),
+            ],
+            Some(DeviceId::new(0xf00b, 0xa00c)),
+        );
+
+        let rendered = render_with_picker(&state, &picker, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("Test Device"));
+        let mock_line = rendered
+            .lines()
+            .find(|line| line.contains("f00b:a00c"))
+            .unwrap_or_default();
+        assert!(mock_line.contains("Test Device"), "{rendered}");
+        assert!(mock_line.contains("[mock]"), "{rendered}");
+        let corsair_line = rendered
+            .lines()
+            .find(|line| line.contains("CORSAIR HS70"))
+            .unwrap_or_default();
+        assert!(!corsair_line.contains("[mock]"), "{rendered}");
+    }
+
+    #[test]
+    fn picker_handles_missing_id_and_battery() {
+        let state = state();
+        let picker =
+            DevicePicker::new(vec![summary(None, "Mystery Headset", "", None, None)], None);
+
+        let rendered = render_with_picker(&state, &picker, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("Mystery Headset"));
+        assert!(rendered.contains("[no USB ID]"));
+        let row = rendered
+            .lines()
+            .find(|line| line.contains("Mystery Headset"))
+            .unwrap_or_default();
+        assert!(!row.contains('%'), "{rendered}");
+        assert!(!rendered.contains("* Mystery"));
+    }
+
+    #[test]
+    fn picker_shows_empty_list_and_message() {
+        let mut state = state();
+        state.mode = Mode::Normal;
+        let mut picker = DevicePicker::new(Vec::new(), None);
+        let rendered = render_with_picker(&state, &picker, WIDTH, HEIGHT);
+        assert!(rendered.contains("No supported headset found"));
+        assert!(rendered.contains("Esc close"));
+
+        picker.message = Some("headsetcontrol failed".to_string());
+        let rendered = render_with_picker(&state, &picker, WIDTH, HEIGHT);
+        assert!(rendered.contains("headsetcontrol failed"));
+        assert!(rendered.contains("No supported headset found"));
+    }
+
+    #[test]
+    fn picker_renders_and_scrolls_in_a_small_terminal() {
+        let state = state();
+        let entries: Vec<DeviceSummary> = (1..=15)
+            .map(|index| {
+                summary(
+                    Some(DeviceId::new(0x1000 + index as u16, 0x2000)),
+                    &format!("Device {index:02}"),
+                    "Vendor",
+                    Some(50),
+                    Some(BatteryState::Medium),
+                )
+            })
+            .collect();
+        let mut picker = DevicePicker::new(entries, Some(DeviceId::new(0x1001, 0x2000)));
+        picker.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+
+        let rendered = render_with_picker(&state, &picker, 40, 16);
+
+        assert!(rendered.contains("Select headset"));
+        assert!(rendered.contains("Device 15"));
+        assert!(rendered.contains("more up"));
+        assert!(rendered.contains("Esc close"));
+        assert!(!rendered.contains("Device 01"));
+        assert_eq!(rendered.lines().count(), 16);
+    }
+
     // -- help overlay ------------------------------------------------------
 
     #[test]
@@ -1575,6 +2157,7 @@ mod tests {
             "Increase sidetone by 10",
             "Open configuration menu",
             "Open device controls",
+            "Select headset",
             "Show key help",
             "Quit the application",
             "captures a key",

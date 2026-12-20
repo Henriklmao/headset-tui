@@ -15,6 +15,7 @@ pub enum Action {
     ToggleVerbose,
     Config,
     Device,
+    PickDevice,
     Help,
     Quit,
     None,
@@ -32,6 +33,7 @@ impl KeyField {
             KeyField::None => Action::SetNone,
             KeyField::Config => Action::Config,
             KeyField::Device => Action::Device,
+            KeyField::DeviceSelect => Action::PickDevice,
             KeyField::Verbose => Action::ToggleVerbose,
             KeyField::Help => Action::Help,
             KeyField::Quit => Action::Quit,
@@ -210,6 +212,7 @@ mod tests {
             quit: ch('y'),
             config: ch('n'),
             device: ch('b'),
+            device_select: ch('r'),
             verbose: ch('m'),
             help: ch('g'),
         }
@@ -228,6 +231,7 @@ mod tests {
             ('q', Action::Quit),
             ('c', Action::Config),
             ('m', Action::Device),
+            ('p', Action::PickDevice),
             ('v', Action::ToggleVerbose),
             ('?', Action::Help),
         ];
@@ -255,6 +259,7 @@ mod tests {
             ('Q', Action::Quit),
             ('C', Action::Config),
             ('M', Action::Device),
+            ('P', Action::PickDevice),
             ('V', Action::ToggleVerbose),
             ('?', Action::Help),
         ] {
@@ -308,6 +313,7 @@ mod tests {
             ('y', Action::Quit),
             ('n', Action::Config),
             ('b', Action::Device),
+            ('r', Action::PickDevice),
             ('m', Action::ToggleVerbose),
             ('g', Action::Help),
         ] {
@@ -457,6 +463,8 @@ mod tests {
                 "{character:?} is no longer bound"
             );
         }
+        // The default picker key is intentionally reused by `full` here.
+        assert_eq!(key_to_action(press('p'), &keys), Action::SetFull);
     }
 
     #[test]
