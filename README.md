@@ -71,7 +71,13 @@ yay -S headset-tui-git
 paru -S headset-tui-git
 ```
 
-After installation, the post_install hook will display instructions for Waybar configuration.
+The package hook never modifies Waybar and never runs anything as root. After installation, add the module as your normal user:
+
+```bash
+headset-tui --install-waybar-config
+```
+
+Then restart Waybar to apply the change. A backup of the edited config is saved next to it.
 
 ### Manual Build
 
@@ -100,7 +106,7 @@ sudo install -Dm 755 target/release/headset-tui /usr/bin/headset-tui
 
 You can modify the position in your waybar manually here `~/.config/waybar/config.jsonc`:
 
-> The following can be automatically added to your waybar config by running `./install-waybar-config.sh`
+> The following can be added to your Waybar config by running `headset-tui --install-waybar-config` as your normal user (never with sudo). It edits the config atomically, keeps a `.bak` backup and does not restart Waybar. In a source checkout, `./install-waybar-config.sh` is a wrapper for the same command.
 
 ```jsonc
 {
