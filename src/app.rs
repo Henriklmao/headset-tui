@@ -1171,7 +1171,6 @@ pub fn write_voice_prompts(
 
 /// Write the idle power-off time from the device modal and persist it on
 /// success, clamping it to the supported range.
-#[allow(dead_code)]
 pub fn write_inactive_time(
     headset: &dyn Headset,
     minutes: u8,
@@ -1191,7 +1190,6 @@ pub fn write_inactive_time(
 
 /// Write the Bluetooth-when-powered-on flag from the device modal and persist
 /// it on success.
-#[allow(dead_code)]
 pub fn write_bt_when_powered_on(
     headset: &dyn Headset,
     on: bool,
@@ -1210,7 +1208,6 @@ pub fn write_bt_when_powered_on(
 
 /// Write the Bluetooth call volume from the device modal and persist it on
 /// success, clamping it to the supported range.
-#[allow(dead_code)]
 pub fn write_bt_call_volume(
     headset: &dyn Headset,
     level: u8,
@@ -1229,7 +1226,6 @@ pub fn write_bt_call_volume(
 }
 
 /// Write the ANC startup mode from the device modal and persist it on success.
-#[allow(dead_code)]
 pub fn write_anc_startup_mode(
     headset: &dyn Headset,
     mode: AncStartupMode,
@@ -1248,7 +1244,6 @@ pub fn write_anc_startup_mode(
 
 /// Write the ANC button modes from the device modal and persist them on
 /// success. The modal blocks saving an empty selection before calling this.
-#[allow(dead_code)]
 pub fn write_anc_button_modes(
     headset: &dyn Headset,
     modes: AncButtonModes,

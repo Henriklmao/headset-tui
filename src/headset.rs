@@ -358,8 +358,6 @@ impl<'de> serde::Deserialize<'de> for Rgb {
 }
 
 /// ANC mode the headset starts in when powered on.
-// Consumed by the device editor once the UI integration lands.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AncStartupMode {
     #[default]
@@ -369,7 +367,6 @@ pub enum AncStartupMode {
     ModeAtPowerOff,
 }
 
-#[allow(dead_code)]
 impl AncStartupMode {
     /// Numeric mode index, also used in the device state cache.
     pub const fn index(self) -> u8 {
@@ -450,8 +447,6 @@ impl<'de> serde::Deserialize<'de> for AncStartupMode {
 /// is tolerant: unknown names and non-string entries are ignored, a single
 /// comma-separated string is accepted as well, and missing or malformed values
 /// yield the default (no mode selected).
-// Consumed by the device editor once the UI integration lands.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AncButtonModes {
     pub off: bool,
@@ -459,7 +454,6 @@ pub struct AncButtonModes {
     pub ambient: bool,
 }
 
-#[allow(dead_code)]
 impl AncButtonModes {
     fn active_names(&self) -> Vec<&'static str> {
         let mut names = Vec::with_capacity(3);
@@ -611,18 +605,13 @@ pub trait Headset {
     fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError>;
     fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError>;
     /// When no mode is enabled, the empty argument is still passed to
     /// HeadsetControl (`--anc-button-modes ""`) so it rejects the command;
     /// the application blocks empty selections before calling.
-    #[allow(dead_code)]
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError>;
 
 }
@@ -740,27 +729,22 @@ impl HeadsetControl {
         self.write_command(&["-v", if on { "1" } else { "0" }])
     }
 
-    #[allow(dead_code)]
     fn inactive_time_command(&self, minutes: u8) -> Command {
         self.write_command(&["-i", &minutes.to_string()])
     }
 
-    #[allow(dead_code)]
     fn bt_when_powered_on_command(&self, on: bool) -> Command {
         self.write_command(&["--bt-when-powered-on", if on { "1" } else { "0" }])
     }
 
-    #[allow(dead_code)]
     fn bt_call_volume_command(&self, level: u8) -> Command {
         self.write_command(&["--bt-call-volume", &level.to_string()])
     }
 
-    #[allow(dead_code)]
     fn anc_startup_mode_command(&self, mode: AncStartupMode) -> Command {
         self.write_command(&["--anc-startup-mode", mode.as_arg()])
     }
 
-    #[allow(dead_code)]
     fn anc_button_modes_command(&self, modes: AncButtonModes) -> Command {
         let arg = modes.to_arg().unwrap_or_default();
         self.write_command(&["--anc-button-modes", &arg])

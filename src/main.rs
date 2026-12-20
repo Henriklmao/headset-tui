@@ -704,6 +704,131 @@ fn run_app(
                         }
                     }
                 }
+                DeviceOutcome::SetInactiveTime(minutes) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_inactive_time(
+                            &*headset,
+                            minutes,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.inactive_time = minutes.min(app::INACTIVE_TIME_MAX);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetBtWhenPoweredOn(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_bt_when_powered_on(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.bt_when_powered_on = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetBtCallVolume(level) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_bt_call_volume(
+                            &*headset,
+                            level,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.bt_call_volume = level.min(app::BT_CALL_VOLUME_MAX);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetAncStartupMode(mode) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_anc_startup_mode(
+                            &*headset,
+                            mode,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.anc_startup_mode = mode;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetAncButtonModes(modes) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_anc_button_modes(
+                            &*headset,
+                            modes,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.anc_button_modes = modes;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
             }
 
             continue;

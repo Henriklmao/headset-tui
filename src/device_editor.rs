@@ -2,15 +2,19 @@
 //!
 //! The modal shows only the controls and readings the connected device
 //! supports. Lights, light color, notification sound, voice prompts, volume,
-//! ANC, equalizer presets and microphone controls are writable; microphone
-//! status is read-only. Chatmix is read-only and not shown here.
+//! ANC, equalizer presets, microphone controls, power-off time, Bluetooth and
+//! ANC startup/button controls are writable; microphone status is read-only.
+//! Chatmix is read-only and not shown here.
 
 use crate::app::{
-    DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME, MIC_MUTE_LED_MAX,
-    MIC_VOLUME_MAX, UiState,
+    BT_CALL_VOLUME_MAX, DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME,
+    INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState,
 };
-use crate::headset::{AncMode, NoiseFilter, Rgb, SIDETONE_MAX};
+use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+
+/// Default shown for Bluetooth call volume when the cache has no value.
+pub const DEFAULT_BT_CALL_VOLUME: u8 = 50;
 
 /// Fallback light color shown and compared when the cache has none.
 pub const DEFAULT_LIGHT_COLOR: Rgb = Rgb::new(255, 255, 255);
@@ -32,6 +36,11 @@ pub enum DeviceRow {
     NoiseFilter,
     RotateToMute,
     MicMuteLedBrightness,
+    InactiveTime,
+    BtWhenPoweredOn,
+    BtCallVolume,
+    AncStartupMode,
+    AncButtonModes,
     Mic,
     MicAttached,
 }
@@ -41,6 +50,8 @@ impl DeviceRow {
         match self {
             DeviceRow::Volume => Some("Volume"),
             DeviceRow::MicVolume => Some("Mic volume"),
+            DeviceRow::InactiveTime => Some("Inactive time"),
+            DeviceRow::BtCallVolume => Some("BT call volume"),
             _ => None,
         }
     }
@@ -49,6 +60,8 @@ impl DeviceRow {
         match self {
             DeviceRow::Volume => Some(SIDETONE_MAX),
             DeviceRow::MicVolume => Some(MIC_VOLUME_MAX),
+            DeviceRow::InactiveTime => Some(INACTIVE_TIME_MAX),
+            DeviceRow::BtCallVolume => Some(BT_CALL_VOLUME_MAX),
             _ => None,
         }
     }
@@ -82,6 +95,74 @@ pub enum DeviceOutcome {
     SetNotificationSound(bool),
     /// The user asked to write this voice prompt setting to the device.
     SetVoicePrompts(bool),
+    /// The user asked to write this idle power-off time to the device.
+    SetInactiveTime(u8),
+    /// The user asked to write this Bluetooth-when-powered-on setting.
+    SetBtWhenPoweredOn(bool),
+    /// The user asked to write this Bluetooth call volume to the device.
+    SetBtCallVolume(u8),
+    /// The user asked to write this ANC startup mode to the device.
+    SetAncStartupMode(AncStartupMode),
+    /// The user asked to write these ANC button modes to the device.
+    SetAncButtonModes(AncButtonModes),
+}
+
+/// Draft state for the ANC button modes subview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonModesEditor {
+    modes: AncButtonModes,
+    selected: usize,
+}
+
+impl ButtonModesEditor {
+    /// Checkbox labels in display and `--anc-button-modes` arg order.
+    pub const LABELS: [&'static str; 3] = ["Off", "Noise cancelling", "Ambient"];
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    #[cfg(test)]
+    pub fn modes(&self) -> AncButtonModes {
+        self.modes
+    }
+
+    pub fn is_checked(&self, index: usize) -> bool {
+        match index {
+            0 => self.modes.off,
+            1 => self.modes.anc,
+            2 => self.modes.ambient,
+            _ => false,
+        }
+    }
+
+    fn toggle_selected(&mut self) {
+        match self.selected {
+            0 => self.modes.off = !self.modes.off,
+            1 => self.modes.anc = !self.modes.anc,
+            2 => self.modes.ambient = !self.modes.ambient,
+            _ => {}
+        }
+    }
+
+    fn next(&mut self, total: usize) {
+        if total > 0 {
+            self.selected = (self.selected + 1) % total;
+        }
+    }
+
+    fn previous(&mut self, total: usize) {
+        if total > 0 {
+            self.selected = (self.selected + total - 1) % total;
+        }
+    }
+}
+
+/// Active view inside the device controls modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceView {
+    List,
+    AncButtonModes(ButtonModesEditor),
 }
 
 /// Inline decimal editor shared by the numeric device rows.
@@ -137,7 +218,14 @@ pub struct DeviceEditor {
     pub rotate_to_mute: bool,
     /// Microphone mute LED brightness displayed in the modal.
     pub mic_mute_led_brightness: u8,
+    /// Idle power-off time in minutes; `0` means never.
+    pub inactive_time: u8,
+    pub bt_when_powered_on: bool,
+    pub bt_call_volume: u8,
+    pub anc_startup_mode: AncStartupMode,
+    pub anc_button_modes: AncButtonModes,
     numeric_edit: Option<NumericEdit>,
+    view: DeviceView,
     editing_light_color: bool,
     light_color_buffer: String,
     /// True when the buffer was prefilled with Enter and the first hex digit
@@ -175,7 +263,13 @@ impl DeviceEditor {
             noise_filter: NoiseFilter::default(),
             rotate_to_mute: false,
             mic_mute_led_brightness: DEFAULT_MIC_MUTE_LED_BRIGHTNESS,
+            inactive_time: 0,
+            bt_when_powered_on: false,
+            bt_call_volume: DEFAULT_BT_CALL_VOLUME,
+            anc_startup_mode: AncStartupMode::default(),
+            anc_button_modes: AncButtonModes::default(),
             numeric_edit: None,
+            view: DeviceView::List,
             editing_light_color: false,
             light_color_buffer: String::new(),
             light_color_fresh: false,
@@ -203,6 +297,19 @@ impl DeviceEditor {
         editor.noise_filter = state.current_noise_filter();
         editor.rotate_to_mute = state.current_rotate_to_mute();
         editor.mic_mute_led_brightness = state.current_mic_mute_led_brightness();
+        editor.inactive_time = state
+            .device_state
+            .inactive_time
+            .unwrap_or(0)
+            .min(INACTIVE_TIME_MAX);
+        editor.bt_when_powered_on = state.device_state.bt_when_powered_on.unwrap_or(false);
+        editor.bt_call_volume = state
+            .device_state
+            .bt_call_volume
+            .unwrap_or(DEFAULT_BT_CALL_VOLUME)
+            .min(BT_CALL_VOLUME_MAX);
+        editor.anc_startup_mode = state.device_state.anc_startup_mode.unwrap_or_default();
+        editor.anc_button_modes = state.device_state.anc_button_modes.unwrap_or_default();
         editor.light_color = state.device_state.light_color;
         editor.notification_sound = state.device_state.notification_sound.unwrap_or(false);
         editor.voice_prompts = state.device_state.voice_prompts.unwrap_or(false);
@@ -266,6 +373,26 @@ impl DeviceEditor {
             rows.push(DeviceRow::MicMuteLedBrightness);
         }
 
+        if self.has_capability("inactive time") {
+            rows.push(DeviceRow::InactiveTime);
+        }
+
+        if self.has_capability("bluetooth when powered on") {
+            rows.push(DeviceRow::BtWhenPoweredOn);
+        }
+
+        if self.has_capability("bluetooth call volume") {
+            rows.push(DeviceRow::BtCallVolume);
+        }
+
+        if self.has_capability("anc startup mode") {
+            rows.push(DeviceRow::AncStartupMode);
+        }
+
+        if self.has_capability("anc button modes") {
+            rows.push(DeviceRow::AncButtonModes);
+        }
+
         if self.mic_muted.is_some() || self.has_capability("microphone mute status") {
             rows.push(DeviceRow::Mic);
         }
@@ -287,12 +414,49 @@ impl DeviceEditor {
         self.rows().get(self.selected).copied()
     }
 
+    /// Active modal view.
+    pub fn view(&self) -> &DeviceView {
+        &self.view
+    }
+
+    /// Draft editor for the ANC button modes subview, when active.
+    #[cfg(test)]
+    pub fn button_modes_editor(&self) -> Option<&ButtonModesEditor> {
+        match &self.view {
+            DeviceView::AncButtonModes(editor) => Some(editor),
+            DeviceView::List => None,
+        }
+    }
+
+    /// Whether any numeric row value is currently being typed.
+    pub fn is_editing_numeric(&self) -> bool {
+        self.numeric_edit.is_some()
+    }
+
     /// Row whose numeric value is currently being typed, if any.
-    pub fn numeric_edit_row(&self) -> Option<DeviceRow> {
+    pub fn editing_row(&self) -> Option<DeviceRow> {
         self.numeric_edit.as_ref().map(|edit| edit.row)
     }
 
-    fn edit_buffer(&self, row: DeviceRow) -> &str {
+    /// Row whose numeric value is currently being typed, if any.
+    pub fn numeric_edit_row(&self) -> Option<DeviceRow> {
+        self.editing_row()
+    }
+
+    /// Current numeric edit buffer, or an empty string when not editing.
+    pub fn edit_buffer(&self) -> &str {
+        self.numeric_edit
+            .as_ref()
+            .map(|edit| edit.buffer.as_str())
+            .unwrap_or("")
+    }
+
+    /// Whether `row` is currently being edited as a number.
+    pub fn is_editing_row(&self, row: DeviceRow) -> bool {
+        self.editing_row() == Some(row)
+    }
+
+    fn row_edit_buffer(&self, row: DeviceRow) -> &str {
         self.numeric_edit
             .as_ref()
             .filter(|edit| edit.row == row)
@@ -302,22 +466,55 @@ impl DeviceEditor {
 
     /// Whether the volume value is currently being typed.
     pub fn is_editing_volume(&self) -> bool {
-        self.numeric_edit_row() == Some(DeviceRow::Volume)
+        self.is_editing_row(DeviceRow::Volume)
     }
 
     /// Current volume edit buffer.
     pub fn volume_buffer(&self) -> &str {
-        self.edit_buffer(DeviceRow::Volume)
+        self.row_edit_buffer(DeviceRow::Volume)
     }
 
     /// Whether the microphone volume value is currently being typed.
     pub fn is_editing_mic_volume(&self) -> bool {
-        self.numeric_edit_row() == Some(DeviceRow::MicVolume)
+        self.is_editing_row(DeviceRow::MicVolume)
     }
 
     /// Current microphone volume edit buffer.
     pub fn mic_volume_buffer(&self) -> &str {
-        self.edit_buffer(DeviceRow::MicVolume)
+        self.row_edit_buffer(DeviceRow::MicVolume)
+    }
+
+    /// Human readable inactive time, with `0` shown as `Never`.
+    pub fn inactive_time_label(&self) -> String {
+        if self.inactive_time == 0 {
+            "Never".to_string()
+        } else {
+            format!("{} min", self.inactive_time)
+        }
+    }
+
+    /// Bluetooth call volume formatted as `level/100`.
+    pub fn bt_call_volume_label(&self) -> String {
+        format!("{}/{}", self.bt_call_volume, BT_CALL_VOLUME_MAX)
+    }
+
+    /// Summary of the active ANC button modes for the list row.
+    pub fn anc_button_modes_label(&self) -> String {
+        let mut labels = Vec::new();
+        if self.anc_button_modes.off {
+            labels.push("Off");
+        }
+        if self.anc_button_modes.anc {
+            labels.push("Noise cancelling");
+        }
+        if self.anc_button_modes.ambient {
+            labels.push("Ambient");
+        }
+        if labels.is_empty() {
+            "Not configured".to_string()
+        } else {
+            labels.join(", ")
+        }
     }
 
     /// Whether the light color value is currently being typed.
@@ -392,7 +589,7 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
-        if self.numeric_edit.is_some() {
+        if self.is_editing_numeric() {
             return self.handle_numeric_edit(key);
         }
 
@@ -400,6 +597,14 @@ impl DeviceEditor {
             return self.handle_light_color_edit(key);
         }
 
+        if matches!(self.view, DeviceView::AncButtonModes(_)) {
+            return self.handle_button_modes_key(key);
+        }
+
+        self.handle_list_key(key)
+    }
+
+    fn handle_list_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         let total = self.rows().len();
 
         match key.code {
@@ -435,6 +640,70 @@ impl DeviceEditor {
         }
     }
 
+    fn handle_button_modes_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+        let total = ButtonModesEditor::LABELS.len();
+
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                if let DeviceView::AncButtonModes(editor) = &mut self.view {
+                    editor.previous(total);
+                }
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let DeviceView::AncButtonModes(editor) = &mut self.view {
+                    editor.next(total);
+                }
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Home => {
+                if let DeviceView::AncButtonModes(editor) = &mut self.view {
+                    editor.selected = 0;
+                }
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::End => {
+                if let DeviceView::AncButtonModes(editor) = &mut self.view {
+                    editor.selected = total.saturating_sub(1);
+                }
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let DeviceView::AncButtonModes(editor) = &mut self.view {
+                    editor.toggle_selected();
+                }
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::F(2) => {
+                let modes = match &self.view {
+                    DeviceView::AncButtonModes(editor) => editor.modes,
+                    DeviceView::List => return DeviceOutcome::Continue,
+                };
+
+                if modes.count() == 0 {
+                    self.message = Some("Select at least one mode".to_string());
+                    DeviceOutcome::Continue
+                } else {
+                    self.view = DeviceView::List;
+                    self.message = None;
+                    DeviceOutcome::SetAncButtonModes(modes)
+                }
+            }
+            KeyCode::Esc => {
+                self.view = DeviceView::List;
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Backspace => DeviceOutcome::Continue,
+            _ => DeviceOutcome::Continue,
+        }
+    }
+
     fn activate(&mut self) -> DeviceOutcome {
         match self.selected_row() {
             Some(DeviceRow::Lights) => DeviceOutcome::SetLights(!self.lights_on),
@@ -466,6 +735,20 @@ impl DeviceEditor {
                 DeviceOutcome::SetRotateToMute(!self.rotate_to_mute)
             }
             Some(DeviceRow::MicMuteLedBrightness) => self.next_mic_mute_led_brightness(),
+            Some(DeviceRow::InactiveTime) => {
+                self.begin_numeric_edit(DeviceRow::InactiveTime);
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::BtWhenPoweredOn) => self.toggle_bt_when_powered_on(),
+            Some(DeviceRow::BtCallVolume) => {
+                self.begin_numeric_edit(DeviceRow::BtCallVolume);
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::AncStartupMode) => self.next_anc_startup_mode(),
+            Some(DeviceRow::AncButtonModes) => {
+                self.open_anc_button_modes();
+                DeviceOutcome::Continue
+            }
             Some(DeviceRow::Mic | DeviceRow::MicAttached) | None => DeviceOutcome::Continue,
         }
     }
@@ -480,12 +763,17 @@ impl DeviceEditor {
                 | DeviceRow::EqualizerPreset
                 | DeviceRow::NoiseFilter
                 | DeviceRow::RotateToMute
-                | DeviceRow::MicMuteLedBrightness,
+                | DeviceRow::MicMuteLedBrightness
+                | DeviceRow::BtWhenPoweredOn
+                | DeviceRow::AncStartupMode
+                | DeviceRow::AncButtonModes,
             ) => self.activate(),
             Some(
                 DeviceRow::LightColor
                 | DeviceRow::Volume
                 | DeviceRow::MicVolume
+                | DeviceRow::InactiveTime
+                | DeviceRow::BtCallVolume
                 | DeviceRow::Mic
                 | DeviceRow::MicAttached,
             )
@@ -525,10 +813,31 @@ impl DeviceEditor {
         DeviceOutcome::SetMicMuteLedBrightness(next)
     }
 
+    fn toggle_bt_when_powered_on(&mut self) -> DeviceOutcome {
+        self.message = None;
+        DeviceOutcome::SetBtWhenPoweredOn(!self.bt_when_powered_on)
+    }
+
+    fn next_anc_startup_mode(&mut self) -> DeviceOutcome {
+        let next = self.anc_startup_mode.next();
+        self.message = None;
+        DeviceOutcome::SetAncStartupMode(next)
+    }
+
+    fn open_anc_button_modes(&mut self) {
+        self.message = None;
+        self.view = DeviceView::AncButtonModes(ButtonModesEditor {
+            modes: self.anc_button_modes,
+            selected: 0,
+        });
+    }
+
     fn numeric_value(&self, row: DeviceRow) -> Option<u8> {
         match row {
             DeviceRow::Volume => Some(self.volume),
             DeviceRow::MicVolume => Some(self.mic_volume),
+            DeviceRow::InactiveTime => Some(self.inactive_time),
+            DeviceRow::BtCallVolume => Some(self.bt_call_volume),
             _ => None,
         }
     }
@@ -537,6 +846,8 @@ impl DeviceEditor {
         match row {
             DeviceRow::Volume => DeviceOutcome::SetVolume(value),
             DeviceRow::MicVolume => DeviceOutcome::SetMicVolume(value),
+            DeviceRow::InactiveTime => DeviceOutcome::SetInactiveTime(value),
+            DeviceRow::BtCallVolume => DeviceOutcome::SetBtCallVolume(value),
             _ => DeviceOutcome::Continue,
         }
     }
@@ -919,6 +1230,15 @@ mod tests {
             }
             DeviceOutcome::SetNotificationSound(on) => editor.notification_sound = on,
             DeviceOutcome::SetVoicePrompts(on) => editor.voice_prompts = on,
+            DeviceOutcome::SetInactiveTime(minutes) => {
+                editor.inactive_time = minutes.min(INACTIVE_TIME_MAX);
+            }
+            DeviceOutcome::SetBtWhenPoweredOn(on) => editor.bt_when_powered_on = on,
+            DeviceOutcome::SetBtCallVolume(level) => {
+                editor.bt_call_volume = level.min(BT_CALL_VOLUME_MAX);
+            }
+            DeviceOutcome::SetAncStartupMode(mode) => editor.anc_startup_mode = mode,
+            DeviceOutcome::SetAncButtonModes(modes) => editor.anc_button_modes = modes,
             DeviceOutcome::Continue | DeviceOutcome::Close => {}
         }
     }
@@ -948,6 +1268,11 @@ mod tests {
                 "microphone noise filter".to_string(),
                 "rotate to mute".to_string(),
                 "microphone mute led brightness".to_string(),
+                "inactive time".to_string(),
+                "bluetooth when powered on".to_string(),
+                "bluetooth call volume".to_string(),
+                "anc startup mode".to_string(),
+                "anc button modes".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -1002,6 +1327,11 @@ mod tests {
                 DeviceRow::NoiseFilter,
                 DeviceRow::RotateToMute,
                 DeviceRow::MicMuteLedBrightness,
+                DeviceRow::InactiveTime,
+                DeviceRow::BtWhenPoweredOn,
+                DeviceRow::BtCallVolume,
+                DeviceRow::AncStartupMode,
+                DeviceRow::AncButtonModes,
                 DeviceRow::Mic,
                 DeviceRow::MicAttached,
             ]
@@ -1879,5 +2209,372 @@ mod tests {
         assert_eq!(defaults.light_color, None);
         assert!(!defaults.notification_sound);
         assert!(!defaults.voice_prompts);
+    }
+    #[test]
+    fn power_and_bluetooth_rows_depend_on_exact_capabilities() {
+        for (capability, expected) in [
+            ("inactive time", DeviceRow::InactiveTime),
+            ("bluetooth when powered on", DeviceRow::BtWhenPoweredOn),
+            ("bluetooth call volume", DeviceRow::BtCallVolume),
+            ("anc startup mode", DeviceRow::AncStartupMode),
+            ("anc button modes", DeviceRow::AncButtonModes),
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+
+            assert_eq!(editor.rows(), vec![expected], "{capability}");
+        }
+
+        for unsupported in [
+            "inactive",
+            "bluetooth",
+            "bluetooth when power",
+            "anc startup",
+            "anc buttons",
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![unsupported.to_string()], None, None, false);
+
+            assert!(editor.rows().is_empty(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn inactive_time_edit_commits_skips_unchanged_and_rejects_out_of_range() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::InactiveTime);
+        assert_eq!(editor.inactive_time_label(), "Never");
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_row(DeviceRow::InactiveTime));
+        assert_eq!(editor.edit_buffer(), "0");
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.edit_buffer(), "0");
+
+        editor.handle_key(press(KeyCode::Char('1')));
+        editor.handle_key(press(KeyCode::Char('5')));
+        assert_eq!(editor.edit_buffer(), "15");
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetInactiveTime(15));
+        apply_outcome(&mut editor, outcome);
+        assert!(!editor.is_editing_numeric());
+        assert_eq!(editor.inactive_time, 15);
+        assert_eq!(editor.inactive_time_label(), "15 min");
+
+        editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(editor.edit_buffer(), "15");
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('9')));
+        editor.handle_key(press(KeyCode::Char('1')));
+        assert_eq!(editor.edit_buffer(), "9");
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Inactive time must be between 0 and 90")
+        );
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_row(DeviceRow::InactiveTime));
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("Inactive time must be between 0 and 90")
+        );
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+        assert_eq!(editor.message, None);
+        assert_eq!(editor.inactive_time, 15);
+
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('9')));
+        editor.handle_key(press(KeyCode::Char('0')));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetInactiveTime(90)
+        );
+    }
+
+    #[test]
+    fn inactive_time_space_does_not_start_editing() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::InactiveTime);
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+    }
+
+    #[test]
+    fn bt_call_volume_edit_commits_skips_unchanged_and_rejects_out_of_range() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::BtCallVolume);
+        assert_eq!(editor.bt_call_volume_label(), "50/100");
+
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(editor.is_editing_row(DeviceRow::BtCallVolume));
+        assert_eq!(editor.edit_buffer(), "50");
+
+        editor.handle_key(press(KeyCode::Char('7')));
+        editor.handle_key(press(KeyCode::Char('5')));
+        assert_eq!(editor.edit_buffer(), "75");
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetBtCallVolume(75));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.bt_call_volume, 75);
+        assert_eq!(editor.bt_call_volume_label(), "75/100");
+
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('7')));
+        editor.handle_key(press(KeyCode::Char('5')));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('1')));
+        editor.handle_key(press(KeyCode::Char('0')));
+        editor.handle_key(press(KeyCode::Char('1')));
+        assert_eq!(editor.edit_buffer(), "10");
+        assert_eq!(
+            editor.message.as_deref(),
+            Some("BT call volume must be between 0 and 100")
+        );
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+        assert_eq!(editor.message, None);
+        assert_eq!(editor.bt_call_volume, 75);
+
+        editor.handle_key(press(KeyCode::Enter));
+        for digit in ['1', '0', '0'] {
+            editor.handle_key(press(KeyCode::Char(digit)));
+        }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetBtCallVolume(100)
+        );
+    }
+
+    #[test]
+    fn bt_call_volume_space_does_not_start_editing() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::BtCallVolume);
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_numeric());
+    }
+
+    #[test]
+    fn bt_when_powered_on_toggles_with_enter_and_space() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::BtWhenPoweredOn);
+        assert!(!editor.bt_when_powered_on);
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetBtWhenPoweredOn(true));
+        apply_outcome(&mut editor, outcome);
+        assert!(editor.bt_when_powered_on);
+
+        let outcome = editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(outcome, DeviceOutcome::SetBtWhenPoweredOn(false));
+        apply_outcome(&mut editor, outcome);
+        assert!(!editor.bt_when_powered_on);
+    }
+
+    #[test]
+    fn anc_startup_mode_cycles_with_enter_and_space() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::AncStartupMode);
+        assert_eq!(editor.anc_startup_mode, AncStartupMode::Off);
+
+        for expected in [
+            AncStartupMode::NoiseCancelling,
+            AncStartupMode::Ambient,
+            AncStartupMode::ModeAtPowerOff,
+            AncStartupMode::Off,
+        ] {
+            let outcome = editor.handle_key(press(KeyCode::Enter));
+            assert_eq!(outcome, DeviceOutcome::SetAncStartupMode(expected));
+            apply_outcome(&mut editor, outcome);
+            assert_eq!(editor.anc_startup_mode, expected);
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::SetAncStartupMode(AncStartupMode::NoiseCancelling)
+        );
+    }
+
+    #[test]
+    fn anc_button_modes_subview_navigates_toggles_saves_and_cancels() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::AncButtonModes);
+        assert_eq!(editor.anc_button_modes_label(), "Not configured");
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.selected_row(), Some(DeviceRow::AncButtonModes));
+        let subview = editor.button_modes_editor().expect("subview open");
+        assert_eq!(subview.selected(), 0);
+        assert_eq!(subview.modes(), AncButtonModes::default());
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.button_modes_editor().unwrap().is_checked(0));
+        assert!(!editor.anc_button_modes.off);
+
+        editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 1);
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(editor.button_modes_editor().unwrap().is_checked(1));
+
+        editor.handle_key(press(KeyCode::Tab));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 2);
+        editor.handle_key(press(KeyCode::BackTab));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 1);
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 0);
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 2);
+        editor.handle_key(press(KeyCode::Home));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 0);
+        editor.handle_key(press(KeyCode::End));
+        assert_eq!(editor.button_modes_editor().unwrap().selected(), 2);
+
+        let outcome = editor.handle_key(press(KeyCode::F(2)));
+        let expected = AncButtonModes {
+            off: true,
+            anc: true,
+            ambient: false,
+        };
+        assert_eq!(outcome, DeviceOutcome::SetAncButtonModes(expected));
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::AncButtonModes));
+        apply_outcome(&mut editor, outcome);
+        assert_eq!(editor.anc_button_modes, expected);
+        assert_eq!(editor.anc_button_modes_label(), "Off, Noise cancelling");
+
+        editor.handle_key(press(KeyCode::Char(' ')));
+        assert!(editor.button_modes_editor().is_some());
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Char(' ')));
+        assert_ne!(editor.button_modes_editor().unwrap().modes(), expected);
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::AncButtonModes));
+        assert_eq!(editor.anc_button_modes, expected);
+        assert_eq!(editor.message, None);
+    }
+
+    #[test]
+    fn anc_button_modes_empty_selection_is_blocked_on_save() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::AncButtonModes);
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.button_modes_editor().is_some());
+        assert_eq!(editor.message.as_deref(), Some("Select at least one mode"));
+
+        editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(editor.message, None);
+        editor.handle_key(press(KeyCode::Char(' ')));
+        assert!(!editor.button_modes_editor().unwrap().is_checked(0));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.button_modes_editor().is_some());
+        assert_eq!(editor.message.as_deref(), Some("Select at least one mode"));
+
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Char(' ')));
+        let outcome = editor.handle_key(press(KeyCode::F(2)));
+        assert_eq!(
+            outcome,
+            DeviceOutcome::SetAncButtonModes(AncButtonModes {
+                off: false,
+                anc: false,
+                ambient: true,
+            })
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+        assert_eq!(editor.selected_row(), Some(DeviceRow::AncButtonModes));
+    }
+
+    #[test]
+    fn from_state_copies_power_bluetooth_values_and_defaults() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.device_state = crate::app::DeviceState {
+            inactive_time: Some(25),
+            bt_when_powered_on: Some(true),
+            bt_call_volume: Some(66),
+            anc_startup_mode: Some(AncStartupMode::Ambient),
+            anc_button_modes: Some(AncButtonModes {
+                off: true,
+                anc: false,
+                ambient: true,
+            }),
+            ..crate::app::DeviceState::default()
+        };
+
+        let editor = DeviceEditor::from_state(&state);
+        assert_eq!(editor.inactive_time, 25);
+        assert_eq!(editor.inactive_time_label(), "25 min");
+        assert!(editor.bt_when_powered_on);
+        assert_eq!(editor.bt_call_volume, 66);
+        assert_eq!(editor.bt_call_volume_label(), "66/100");
+        assert_eq!(editor.anc_startup_mode, AncStartupMode::Ambient);
+        assert_eq!(editor.anc_button_modes_label(), "Off, Ambient");
+
+        let defaults = DeviceEditor::from_state(&UiState::new(10, crate::cli::Mode::Normal));
+        assert_eq!(defaults.inactive_time, 0);
+        assert_eq!(defaults.inactive_time_label(), "Never");
+        assert!(!defaults.bt_when_powered_on);
+        assert_eq!(defaults.bt_call_volume, DEFAULT_BT_CALL_VOLUME);
+        assert_eq!(defaults.bt_call_volume_label(), "50/100");
+        assert_eq!(defaults.anc_startup_mode, AncStartupMode::Off);
+        assert_eq!(defaults.anc_button_modes, AncButtonModes::default());
+        assert_eq!(defaults.anc_button_modes_label(), "Not configured");
     }
 }
