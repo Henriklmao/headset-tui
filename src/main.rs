@@ -223,7 +223,7 @@ fn run_tui(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         app::apply_legacy_lights(&mut device_states, state.device_id, &lights_state_path);
     state.device_state = device_states
         .get(state.device_id)
-        .copied()
+        .cloned()
         .unwrap_or_default();
 
     let paths = CachePaths {
@@ -440,7 +440,7 @@ fn run_app(
                                 state.lights_on = on;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -466,7 +466,7 @@ fn run_app(
                                 state.reported_volume = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -491,7 +491,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -516,7 +516,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -541,7 +541,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -566,7 +566,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -591,7 +591,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -617,7 +617,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -644,7 +644,7 @@ fn run_app(
                                 state.lights_on = true;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -669,7 +669,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -694,7 +694,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -719,7 +719,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -744,7 +744,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -769,7 +769,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -794,7 +794,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -819,7 +819,7 @@ fn run_app(
                                 active.message = None;
                                 state.device_state = device_states
                                     .get(state.device_id)
-                                    .copied()
+                                    .cloned()
                                     .unwrap_or_default();
                                 state.last_error = None;
                             }
@@ -878,7 +878,7 @@ fn run_app(
                         app::apply_legacy_lights(device_states, state.device_id, paths.lights);
                     state.device_state = device_states
                         .get(state.device_id)
-                        .copied()
+                        .cloned()
                         .unwrap_or_default();
                     writer.sync_baseline(state.sidetone);
                     pending_since = None;
