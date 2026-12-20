@@ -1,6 +1,10 @@
 //! HeadsetControl protocol: device status, errors and backends.
 
 use crate::cli::Mode;
+use crate::equalizer::{
+    EqualizerInfo, ParametricBand, equalizer_arg, parametric_arg, parse_equalizer_info,
+    parse_equalizer_preset_curves,
+};
 use serde::Deserialize;
 use std::fmt;
 use std::process::{Command, Stdio};
@@ -529,7 +533,7 @@ impl<'de> serde::Deserialize<'de> for AncButtonModes {
 }
 
 /// Everything the application needs to know about the connected headset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeadsetStatus {
     pub device_name: String,
     /// USB vendor/product ID reported by HeadsetControl, when present.
@@ -563,6 +567,10 @@ pub struct HeadsetStatus {
     pub equalizer_presets: Vec<String>,
     /// Number of built-in equalizer presets, when reported separately from names.
     pub equalizer_presets_count: Option<u8>,
+    /// Equalizer metadata reported by HeadsetControl (bands, step, range).
+    pub equalizer_info: Option<EqualizerInfo>,
+    /// Preset curves in the same order as `equalizer_presets`.
+    pub equalizer_preset_curves: Vec<Vec<f64>>,
 }
 
 impl HeadsetStatus {
@@ -613,6 +621,9 @@ pub trait Headset {
     /// HeadsetControl (`--anc-button-modes ""`) so it rejects the command;
     /// the application blocks empty selections before calling.
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError>;
+    fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError>;
+    fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError>;
+    fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError>;
 }
 
 /// Backend that shells out to the `headsetcontrol` binary.
@@ -749,6 +760,18 @@ impl HeadsetControl {
         self.write_command(&["--anc-button-modes", &arg])
     }
 
+    fn equalizer_command(&self, bands: &[f64]) -> Command {
+        self.write_command(&["-e", &equalizer_arg(bands)])
+    }
+
+    fn parametric_equalizer_command(&self, bands: &[ParametricBand]) -> Command {
+        self.write_command(&["--parametric-equalizer", &parametric_arg(bands)])
+    }
+
+    fn volume_limiter_command(&self, on: bool) -> Command {
+        self.write_command(&["--volume-limiter", if on { "1" } else { "0" }])
+    }
+
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
         let status = command
             .status()
@@ -872,6 +895,7 @@ impl Headset for HeadsetControl {
     fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError> {
         Self::run_write_command(self.voice_prompts_command(on))
     }
+
     fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.inactive_time_command(minutes))
     }
@@ -890,6 +914,18 @@ impl Headset for HeadsetControl {
 
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
         Self::run_write_command(self.anc_button_modes_command(modes))
+    }
+
+    fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.equalizer_command(bands))
+    }
+
+    fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.parametric_equalizer_command(bands))
+    }
+
+    fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError> {
+        Self::run_write_command(self.volume_limiter_command(on))
     }
 }
 
@@ -924,14 +960,16 @@ struct Device {
         deserialize_with = "deserialize_optional_volume"
     )]
     volume: Option<u8>,
-    #[serde(default, deserialize_with = "deserialize_optional_presets")]
-    equalizer_presets: Vec<String>,
+    #[serde(default)]
+    equalizer_presets: Option<serde_json::Value>,
     #[serde(
         default,
         rename = "equalizer_presets_count",
         deserialize_with = "deserialize_optional_level"
     )]
     equalizer_presets_count: Option<u8>,
+    #[serde(default)]
+    equalizer: Option<serde_json::Value>,
 }
 
 /// Keep the valid string entries of `capabilities_str` and ignore malformed
@@ -1020,16 +1058,40 @@ where
 
 /// Equalizer preset names in JSON object order, which matches `-p` indices
 /// because `serde_json` is built with `preserve_order`.
-fn deserialize_optional_presets<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-
-    Ok(match value {
+fn parse_equalizer_preset_names(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
         Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
         _ => Vec::new(),
-    })
+    }
+}
+
+/// Resolve equalizer metadata for a device.
+///
+/// Metadata is only used when the device advertises the `equalizer`
+/// capability. Missing or invalid metadata falls back to conservative defaults
+/// (bands from the first non-empty preset curve, otherwise 10).
+fn resolve_equalizer_info(
+    metadata: Option<&serde_json::Value>,
+    capabilities: &[String],
+    preset_curves: &[Vec<f64>],
+) -> Option<EqualizerInfo> {
+    if !capabilities
+        .iter()
+        .any(|capability| capability == "equalizer")
+    {
+        return None;
+    }
+
+    if let Some(info) = parse_equalizer_info(metadata) {
+        return Some(info);
+    }
+
+    let bands = preset_curves
+        .first()
+        .filter(|curve| !curve.is_empty())
+        .map(|curve| curve.len().min(usize::from(u8::MAX)) as u8)
+        .unwrap_or(10);
+    Some(EqualizerInfo::fallback(bands))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1138,6 +1200,12 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let device_id = device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref());
 
     let capabilities = device.capabilities_str.clone();
+    let equalizer_preset_curves = parse_equalizer_preset_curves(device.equalizer_presets.as_ref());
+    let equalizer_info = resolve_equalizer_info(
+        device.equalizer.as_ref(),
+        &capabilities,
+        &equalizer_preset_curves,
+    );
 
     let mut status = HeadsetStatus {
         device_name: device.product.clone(),
@@ -1166,8 +1234,10 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         mic_attached: device.mic_attached,
         chatmix: device.chatmix,
         volume: device.volume,
-        equalizer_presets: device.equalizer_presets.clone(),
+        equalizer_presets: parse_equalizer_preset_names(device.equalizer_presets.as_ref()),
         equalizer_presets_count: device.equalizer_presets_count,
+        equalizer_info,
+        equalizer_preset_curves,
     };
     status.has_sidetone = status.has_capability("sidetone");
     Ok(status)
@@ -1295,6 +1365,9 @@ pub mod mock {
         pub bt_call_volume_calls: RefCell<Vec<u8>>,
         pub anc_startup_mode_calls: RefCell<Vec<AncStartupMode>>,
         pub anc_button_modes_calls: RefCell<Vec<AncButtonModes>>,
+        pub equalizer_calls: RefCell<Vec<Vec<f64>>>,
+        pub parametric_equalizer_calls: RefCell<Vec<Vec<ParametricBand>>>,
+        pub volume_limiter_calls: RefCell<Vec<bool>>,
         /// Make every write return [`HeadsetError::CommandFailed`]`(1)`.
         pub fail_set: bool,
     }
@@ -1321,6 +1394,9 @@ pub mod mock {
                 bt_call_volume_calls: RefCell::new(Vec::new()),
                 anc_startup_mode_calls: RefCell::new(Vec::new()),
                 anc_button_modes_calls: RefCell::new(Vec::new()),
+                equalizer_calls: RefCell::new(Vec::new()),
+                parametric_equalizer_calls: RefCell::new(Vec::new()),
+                volume_limiter_calls: RefCell::new(Vec::new()),
                 fail_set: false,
             }
         }
@@ -1350,6 +1426,8 @@ pub mod mock {
                 volume: None,
                 equalizer_presets: Vec::new(),
                 equalizer_presets_count: None,
+                equalizer_info: None,
+                equalizer_preset_curves: Vec::new(),
             }))
         }
 
@@ -1372,6 +1450,8 @@ pub mod mock {
                 volume: None,
                 equalizer_presets: Vec::new(),
                 equalizer_presets_count: None,
+                equalizer_info: None,
+                equalizer_preset_curves: Vec::new(),
             }))
         }
 
@@ -1472,8 +1552,30 @@ pub mod mock {
             }
         }
 
+        fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError> {
+            self.equalizer_calls.borrow_mut().push(bands.to_vec());
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
         fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError> {
             self.light_color_calls.borrow_mut().push(color);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError> {
+            self.parametric_equalizer_calls
+                .borrow_mut()
+                .push(bands.to_vec());
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -1574,6 +1676,16 @@ pub mod mock {
 
         fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
             self.anc_button_modes_calls.borrow_mut().push(modes);
+
+            if self.fail_set {
+                Err(HeadsetError::CommandFailed(1))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError> {
+            self.volume_limiter_calls.borrow_mut().push(on);
 
             if self.fail_set {
                 Err(HeadsetError::CommandFailed(1))
@@ -1958,6 +2070,13 @@ mod tests {
             "level": 42,
             "voltage_mv": 3650,
             "time_to_empty_min": 302
+          },
+          "equalizer": {
+            "bands": 10,
+            "baseline": 0,
+            "step": 0.5,
+            "min": -12,
+            "max": 12
           },
           "equalizer_presets_count": 4,
           "equalizer_presets": {
@@ -3355,6 +3474,8 @@ mod tests {
                 volume: None,
                 equalizer_presets: Vec::new(),
                 equalizer_presets_count: None,
+                equalizer_info: None,
+                equalizer_preset_curves: Vec::new(),
             }
         );
         assert!(headset.calls().is_empty());
@@ -3865,6 +3986,229 @@ mod tests {
         );
     }
 
+    // --- equalizer parsing and backend -------------------------------------
+
+    #[test]
+    fn parse_status_reads_equalizer_metadata_and_preset_curves() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "EQ Headset",
+              "capabilities_str": ["equalizer", "equalizer preset"],
+              "equalizer": {
+                "bands": 10,
+                "baseline": 0,
+                "step": 0.5,
+                "min": -12,
+                "max": 12
+              },
+              "equalizer_presets": {
+                "flat": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "bass boost": [6, 4, 2, 0, 0, 0, 0, 0, 0, 0],
+                "bad": "not a curve",
+                "mixed": [1, "oops", 2]
+              },
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+
+        assert_eq!(
+            status.equalizer_info,
+            Some(EqualizerInfo {
+                bands: 10,
+                baseline: 0.0,
+                step: 0.5,
+                min: -12.0,
+                max: 12.0,
+            })
+        );
+        assert_eq!(
+            status.equalizer_presets,
+            vec!["flat", "bass boost", "bad", "mixed"]
+        );
+        assert_eq!(
+            status.equalizer_preset_curves,
+            vec![
+                vec![0.0; 10],
+                vec![6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                Vec::new(),
+                Vec::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_status_falls_back_to_equalizer_metadata_defaults() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Fallback Headset",
+              "capabilities_str": ["equalizer"],
+              "equalizer_presets": {
+                "flat": [0, 0, 0, 0, 0],
+                "bass": [1, 2, 3, 4, 5]
+              },
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, Some(EqualizerInfo::fallback(5)));
+
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "No Curves Headset",
+              "capabilities_str": ["equalizer"],
+              "equalizer_presets": {"empty": []},
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, Some(EqualizerInfo::fallback(10)));
+
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Invalid Metadata Headset",
+              "capabilities_str": ["equalizer"],
+              "equalizer": {"bands": 0, "baseline": 0, "step": 0, "min": 5, "max": 5},
+              "equalizer_presets": {"flat": [0, 0, 0]},
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, Some(EqualizerInfo::fallback(3)));
+
+        // Metadata without the capability is ignored.
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Metadata Without Capability",
+              "equalizer": {"bands": 10, "baseline": 0, "step": 0.5, "min": -12, "max": 12},
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, None);
+    }
+
+    #[test]
+    fn parse_status_without_equalizer_capability_or_metadata_has_no_info() {
+        let status = parse_status(CORSAIR_FIXTURE.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, None);
+        assert!(status.equalizer_preset_curves.is_empty());
+
+        let status = parse_status(REALISTIC_JSON.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, None);
+        assert!(status.equalizer_preset_curves.is_empty());
+    }
+
+    #[test]
+    fn parse_status_reads_equalizer_metadata_from_test_device_fixture() {
+        let status = parse_status(TEST_DEVICE_FIXTURE.as_bytes()).unwrap();
+
+        assert_eq!(
+            status.equalizer_info,
+            Some(EqualizerInfo {
+                bands: 10,
+                baseline: 0.0,
+                step: 0.5,
+                min: -12.0,
+                max: 12.0,
+            })
+        );
+        assert_eq!(
+            status.equalizer_preset_curves,
+            vec![
+                vec![0.0; 10],
+                vec![6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 6.0, 6.0],
+                vec![4.0, 2.0, 0.0, -2.0, -2.0, -2.0, 0.0, 2.0, 4.0, 4.0],
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_status_tolerates_malformed_equalizer_fields() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Bad Equalizer Fields",
+              "capabilities_str": ["equalizer"],
+              "equalizer": "broken",
+              "equalizer_presets": ["not", "an", "object"],
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info, Some(EqualizerInfo::fallback(10)));
+        assert!(status.equalizer_presets.is_empty());
+        assert!(status.equalizer_preset_curves.is_empty());
+    }
+
+    #[test]
+    fn write_commands_cover_equalizer_and_volume_limiter() {
+        let headset = HeadsetControl::new(Mode::Normal);
+
+        assert_eq!(
+            args_of(&headset.equalizer_command(&[0.0, 2.0, 4.0, 2.0, 0.0, -2.0])),
+            vec!["-e", "0,2,4,2,0,-2"]
+        );
+        assert_eq!(
+            args_of(&headset.parametric_equalizer_command(&[
+                ParametricBand {
+                    freq: 1000,
+                    gain: 2.0,
+                    q: 1.0,
+                    kind: crate::equalizer::ParametricKind::Peaking,
+                },
+                ParametricBand {
+                    freq: 100,
+                    gain: 0.5,
+                    q: 0.75,
+                    kind: crate::equalizer::ParametricKind::LowShelf,
+                },
+            ])),
+            vec![
+                "--parametric-equalizer",
+                "1000,2,1,peaking;100,0.5,0.75,lowshelf"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.volume_limiter_command(true)),
+            vec!["--volume-limiter", "1"]
+        );
+        assert_eq!(
+            args_of(&headset.volume_limiter_command(false)),
+            vec!["--volume-limiter", "0"]
+        );
+    }
+
     #[test]
     fn power_and_bluetooth_write_commands_append_test_and_device_flags_first() {
         let device = DeviceId::new(0xf00b, 0xa00c);
@@ -3966,6 +4310,37 @@ mod tests {
     }
 
     #[test]
+    fn new_write_commands_append_test_and_device_flags_first() {
+        let device = DeviceId::new(0xf00b, 0xa00c);
+        let headset = HeadsetControl::with_device(Mode::Test, Some(device));
+        let band = ParametricBand {
+            freq: 1000,
+            gain: 0.0,
+            q: 1.0,
+            kind: crate::equalizer::ParametricKind::Peaking,
+        };
+
+        assert_eq!(
+            args_of(&headset.equalizer_command(&[0.0, 0.5, -0.5])),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "-e", "0,0.5,-0.5"]
+        );
+        assert_eq!(
+            args_of(&headset.parametric_equalizer_command(&[band])),
+            vec![
+                TEST_DEVICE_FLAG,
+                "-d",
+                "f00b:a00c",
+                "--parametric-equalizer",
+                "1000,0,1,peaking"
+            ]
+        );
+        assert_eq!(
+            args_of(&headset.volume_limiter_command(true)),
+            vec![TEST_DEVICE_FLAG, "-d", "f00b:a00c", "--volume-limiter", "1"]
+        );
+    }
+
+    #[test]
     fn mock_can_fail_power_and_bluetooth_writes() {
         let mut headset = mock::MockHeadset::available();
         headset.fail_set = true;
@@ -4002,5 +4377,80 @@ mod tests {
         assert_eq!(*headset.bt_call_volume_calls.borrow(), vec![50]);
         assert_eq!(*headset.anc_startup_mode_calls.borrow(), vec![startup_mode]);
         assert_eq!(*headset.anc_button_modes_calls.borrow(), vec![button_modes]);
+    }
+
+    #[test]
+    fn mock_records_equalizer_volume_limiter_writes() {
+        let headset = mock::MockHeadset::available();
+        let band = ParametricBand {
+            freq: 1000,
+            gain: 2.0,
+            q: 1.0,
+            kind: crate::equalizer::ParametricKind::Peaking,
+        };
+
+        headset.set_equalizer(&[0.0, 2.0, -2.0]).unwrap();
+        headset.set_parametric_equalizer(&[band.clone()]).unwrap();
+        headset.set_volume_limiter(true).unwrap();
+        headset.set_volume_limiter(false).unwrap();
+
+        assert_eq!(
+            *headset.equalizer_calls.borrow(),
+            vec![vec![0.0, 2.0, -2.0]]
+        );
+        assert_eq!(
+            *headset.parametric_equalizer_calls.borrow(),
+            vec![vec![band]]
+        );
+        assert_eq!(*headset.volume_limiter_calls.borrow(), vec![true, false]);
+    }
+
+    #[test]
+    fn mock_failing_new_writes_still_record_calls() {
+        let mut headset = mock::MockHeadset::available();
+        headset.fail_set = true;
+        let band = ParametricBand {
+            freq: 1000,
+            gain: 0.0,
+            q: 1.0,
+            kind: crate::equalizer::ParametricKind::Peaking,
+        };
+
+        assert_eq!(
+            headset.set_equalizer(&[1.0]),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_parametric_equalizer(std::slice::from_ref(&band)),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(
+            headset.set_volume_limiter(true),
+            Err(HeadsetError::CommandFailed(1))
+        );
+        assert_eq!(*headset.equalizer_calls.borrow(), vec![vec![1.0]]);
+        assert_eq!(
+            *headset.parametric_equalizer_calls.borrow(),
+            vec![vec![band]]
+        );
+        assert_eq!(*headset.volume_limiter_calls.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn parse_status_reads_equalizer_level_metadata_from_mock_document() {
+        let json = r#"
+        {
+          "devices": [
+            {
+              "product": "Mock",
+              "capabilities_str": ["equalizer"],
+              "equalizer": {"bands": 10, "baseline": 0, "step": 0.5, "min": -12, "max": 12},
+              "battery": {"status": "BATTERY_AVAILABLE", "level": 50}
+            }
+          ]
+        }
+        "#;
+        let status = parse_status(json.as_bytes()).unwrap();
+        assert_eq!(status.equalizer_info.unwrap().step, 0.5);
     }
 }

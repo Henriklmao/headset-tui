@@ -2,11 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-// These items are consumed by the EQ integration branch. Until it lands, keep
-// the standalone module free of dead-code warnings.
-
 /// Equalizer metadata reported by HeadsetControl.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqualizerInfo {
     pub bands: u8,
@@ -16,7 +12,6 @@ pub struct EqualizerInfo {
     pub max: f64,
 }
 
-#[allow(dead_code)]
 impl EqualizerInfo {
     /// Build metadata after rejecting nonsensical values.
     pub fn new(bands: u8, baseline: f64, step: f64, min: f64, max: f64) -> Option<Self> {
@@ -79,7 +74,6 @@ impl EqualizerInfo {
 }
 
 /// Which equalizer configuration is currently active on the device.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EqualizerMode {
@@ -88,7 +82,6 @@ pub enum EqualizerMode {
     Parametric,
 }
 
-#[allow(dead_code)]
 impl EqualizerMode {
     /// UI label for the mode.
     pub fn label(self) -> &'static str {
@@ -126,7 +119,6 @@ impl FromStr for EqualizerMode {
 }
 
 /// Filter shape for a parametric equalizer band.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParametricKind {
@@ -138,7 +130,6 @@ pub enum ParametricKind {
     Notch,
 }
 
-#[allow(dead_code)]
 impl ParametricKind {
     /// Argument spelling accepted by `headsetcontrol --parametric-equalizer`.
     pub fn as_arg(self) -> &'static str {
@@ -202,7 +193,6 @@ impl FromStr for ParametricKind {
 }
 
 /// One band of a parametric equalizer.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParametricBand {
     pub freq: u16,
@@ -211,7 +201,6 @@ pub struct ParametricBand {
     pub kind: ParametricKind,
 }
 
-#[allow(dead_code)]
 fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     match value? {
         serde_json::Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
@@ -224,7 +213,6 @@ fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     }
 }
 
-#[allow(dead_code)]
 fn json_bands(value: Option<&serde_json::Value>) -> Option<u8> {
     let value = json_f64(value)?;
     if value.fract() != 0.0 || value < 1.0 || value > f64::from(u8::MAX) {
@@ -233,7 +221,6 @@ fn json_bands(value: Option<&serde_json::Value>) -> Option<u8> {
     Some(value as u8)
 }
 
-#[allow(dead_code)]
 /// Parse the `equalizer` metadata object. Missing or malformed fields
 /// invalidate the metadata instead of rejecting the status document.
 pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<EqualizerInfo> {
@@ -246,7 +233,6 @@ pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<Equaliz
     EqualizerInfo::new(bands, baseline, step, min, max)
 }
 
-#[allow(dead_code)]
 /// Parse `equalizer_presets` values in JSON object order. A malformed preset
 /// entry yields an empty curve so preset names and curves stay index-aligned.
 pub fn parse_equalizer_preset_curves(value: Option<&serde_json::Value>) -> Vec<Vec<f64>> {
@@ -257,16 +243,16 @@ pub fn parse_equalizer_preset_curves(value: Option<&serde_json::Value>) -> Vec<V
     presets
         .values()
         .map(|curve| match curve {
-            serde_json::Value::Array(values) => values
-                .iter()
-                .filter_map(|value| json_f64(Some(value)))
-                .collect(),
+            serde_json::Value::Array(values) => {
+                let parsed: Option<Vec<f64>> =
+                    values.iter().map(|value| json_f64(Some(value))).collect();
+                parsed.unwrap_or_default()
+            }
             _ => Vec::new(),
         })
         .collect()
 }
 
-#[allow(dead_code)]
 fn format_number(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
@@ -275,7 +261,6 @@ fn format_number(value: f64) -> String {
     }
 }
 
-#[allow(dead_code)]
 /// Format comma-separated equalizer gains for `headsetcontrol -e`.
 pub fn equalizer_arg(values: &[f64]) -> String {
     values
@@ -285,7 +270,6 @@ pub fn equalizer_arg(values: &[f64]) -> String {
         .join(",")
 }
 
-#[allow(dead_code)]
 /// Format parametric bands for `headsetcontrol --parametric-equalizer`.
 pub fn parametric_arg(bands: &[ParametricBand]) -> String {
     bands
@@ -303,7 +287,6 @@ pub fn parametric_arg(bands: &[ParametricBand]) -> String {
         .join(";")
 }
 
-#[allow(dead_code)]
 /// Validate and normalize a custom equalizer curve against device metadata.
 pub fn validate_equalizer_curve(values: &[f64], info: &EqualizerInfo) -> Result<Vec<f64>, String> {
     if values.iter().any(|value| !value.is_finite()) {
@@ -319,7 +302,6 @@ pub fn validate_equalizer_curve(values: &[f64], info: &EqualizerInfo) -> Result<
     Ok(values.iter().map(|value| info.snap_gain(*value)).collect())
 }
 
-#[allow(dead_code)]
 /// Validate a parametric equalizer band list before invoking HeadsetControl.
 pub fn validate_parametric_bands(
     bands: &[ParametricBand],
@@ -360,7 +342,6 @@ pub fn validate_parametric_bands(
     Ok(())
 }
 
-#[allow(dead_code)]
 /// Validate a single parametric band.
 pub fn validate_parametric_band(
     band: &ParametricBand,
@@ -668,14 +649,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(raw).unwrap();
         assert_eq!(
             parse_equalizer_preset_curves(Some(&value)),
-            vec![
-                vec![0.0, 0.0, 0.0],
-                vec![],
-                vec![],
-                vec![1.0, 2.5],
-                vec![2.0],
-                vec![],
-            ]
+            vec![vec![0.0, 0.0, 0.0], vec![], vec![], vec![], vec![], vec![],]
         );
 
         assert_eq!(
