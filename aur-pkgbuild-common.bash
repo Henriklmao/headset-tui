@@ -47,7 +47,26 @@ aur_git_pkgver() {
     printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
-# SHA-256 of a local source file, used by the VCS package.
+# SHA-256 of a local source file.
 aur_file_sha256() {
     sha256sum "$1" | cut -d' ' -f1
+}
+
+# SHA-256 of a remote source archive or release asset.
+aur_url_sha256() {
+    local url="${1:-}"
+    if [[ -z "$url" ]]; then
+        echo "aur_url_sha256: missing URL" >&2
+        return 1
+    fi
+    local tmp hash
+    tmp=$(mktemp)
+    if ! curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp"; then
+        rm -f "$tmp"
+        echo "failed to download $url" >&2
+        return 1
+    fi
+    hash=$(sha256sum "$tmp" | cut -d' ' -f1)
+    rm -f "$tmp"
+    printf '%s' "$hash"
 }

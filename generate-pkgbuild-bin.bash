@@ -19,6 +19,16 @@ for file in headset-tui.desktop assets/icon.png assets/icon.svg; do
     exit 1
   fi
 done
+asset_path="${ASSET_FILE:-}"
+if [[ -n "$asset_path" ]]; then
+  if [[ ! -f "$asset_path" ]]; then
+    echo "missing asset file $asset_path" >&2
+    exit 1
+  fi
+  asset_sha=$(aur_file_sha256 "$asset_path")
+else
+  asset_sha=$(aur_url_sha256 "${url}/releases/download/${tag}/${asset}")
+fi
 desktop_sha=$(aur_file_sha256 headset-tui.desktop)
 png_sha=$(aur_file_sha256 assets/icon.png)
 svg_sha=$(aur_file_sha256 assets/icon.svg)
@@ -41,7 +51,7 @@ source=(
     "headset-tui.png::${url}/releases/download/${tag}/headset-tui.png"
     "headset-tui.svg::${url}/releases/download/${tag}/headset-tui.svg"
 )
-sha256sums=('SKIP' '${desktop_sha}' '${png_sha}' '${svg_sha}')
+sha256sums=('${asset_sha}' '${desktop_sha}' '${png_sha}' '${svg_sha}')
 
 package() {
     cd "\$srcdir"

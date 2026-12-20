@@ -11,6 +11,10 @@ source ./aur-pkgbuild-common.bash
 tag="${1:-}"
 pkgver=$(aur_tag_pkgver "$tag")
 url=$(aur_repo_url)
+archive_url="${url}/archive/refs/tags/${tag}.tar.gz"
+archive_sha=$(aur_url_sha256 "$archive_url")
+repo_name="${url##*/}"
+archive_dir="${repo_name}-${tag#v}"
 
 cat >PKGBUILD <<EOF
 # Maintainer: Henrik Bernhardt <57109108+Henriklmao@users.noreply.github.com>
@@ -24,17 +28,17 @@ license=('GPL3')
 depends=('headsetcontrol')
 makedepends=('git' 'rust')
 conflicts=('headset-tui-bin' 'headset-tui-git')
-source=("\$pkgname::git+${url}.git#tag=${tag}")
-sha256sums=('SKIP')
+source=("\$pkgname-\$pkgver.tar.gz::${archive_url}")
+sha256sums=('${archive_sha}')
 
 build() {
-    cd "\$srcdir/\$pkgname"
+    cd "\$srcdir/${archive_dir}"
     export CARGO_TARGET_DIR="\$srcdir/target"
     cargo build --release --locked
 }
 
 package() {
-    cd "\$srcdir/\$pkgname"
+    cd "\$srcdir/${archive_dir}"
     install -Dm755 "\$srcdir/target/release/headset-tui" "\$pkgdir/usr/bin/headset-tui"
     install -Dm755 "install-waybar-config.sh" "\$pkgdir/usr/share/headset-tui/install-waybar-config.sh"
     install -Dm644 "headset-tui.desktop" "\$pkgdir/usr/share/applications/headset-tui.desktop"
