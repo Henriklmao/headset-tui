@@ -3,7 +3,8 @@
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
 use crate::headset::{
-    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, SIDETONE_MAX,
+    AncMode, BatteryState, DeviceId, Headset, HeadsetError, HeadsetStatus, NoiseFilter,
+    SIDETONE_MAX,
 };
 use crate::input::Action;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,18 @@ use std::time::{Duration, Instant};
 
 /// Assumed volume used only when neither the device nor the cache reports one.
 pub const DEFAULT_VOLUME: u8 = 77;
+
+/// Maximum microphone volume accepted by HeadsetControl.
+pub const MIC_VOLUME_MAX: u8 = 128;
+
+/// Assumed microphone volume used only when the cache has no value.
+pub const DEFAULT_MIC_VOLUME: u8 = 64;
+
+/// Maximum microphone mute LED brightness accepted by HeadsetControl.
+pub const MIC_MUTE_LED_MAX: u8 = 3;
+
+/// Assumed microphone mute LED brightness used only when the cache has no value.
+pub const DEFAULT_MIC_MUTE_LED_BRIGHTNESS: u8 = 1;
 
 /// Locally remembered device values that cannot always be read back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +40,68 @@ pub struct DeviceState {
     pub equalizer_preset: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lights_on: Option<bool>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_mic_volume"
+    )]
+    pub mic_volume: Option<u8>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_noise_filter"
+    )]
+    pub noise_filter: Option<NoiseFilter>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_rotate_to_mute"
+    )]
+    pub rotate_to_mute: Option<bool>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_mic_mute_led_brightness"
+    )]
+    pub mic_mute_led_brightness: Option<u8>,
+}
+
+/// Deserialize a value tolerantly; invalid values or types become `None`.
+fn deserialize_tolerant<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+fn deserialize_mic_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<u64> = deserialize_tolerant(deserializer)?;
+    Ok(value.map(|value| value.min(u64::from(MIC_VOLUME_MAX)) as u8))
+}
+
+fn deserialize_noise_filter<'de, D>(deserializer: D) -> Result<Option<NoiseFilter>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<NoiseFilter> = deserialize_tolerant(deserializer)?;
+    Ok(value)
+}
+
+fn deserialize_rotate_to_mute<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<bool> = deserialize_tolerant(deserializer)?;
+    Ok(value)
+}
+
+fn deserialize_mic_mute_led_brightness<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<u64> = deserialize_tolerant(deserializer)?;
+    Ok(value.map(|value| value.min(u64::from(MIC_MUTE_LED_MAX)) as u8))
 }
 
 /// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
@@ -223,6 +298,32 @@ impl UiState {
     /// Effective ANC mode shown in the device modal.
     pub fn current_anc(&self) -> AncMode {
         self.device_state.anc.unwrap_or_default()
+    }
+
+    /// Effective microphone volume shown in the device modal.
+    pub fn current_mic_volume(&self) -> u8 {
+        self.device_state
+            .mic_volume
+            .unwrap_or(DEFAULT_MIC_VOLUME)
+            .min(MIC_VOLUME_MAX)
+    }
+
+    /// Effective noise filter shown in the device modal.
+    pub fn current_noise_filter(&self) -> NoiseFilter {
+        self.device_state.noise_filter.unwrap_or_default()
+    }
+
+    /// Effective rotate-to-mute setting shown in the device modal.
+    pub fn current_rotate_to_mute(&self) -> bool {
+        self.device_state.rotate_to_mute.unwrap_or(false)
+    }
+
+    /// Effective microphone mute LED brightness shown in the device modal.
+    pub fn current_mic_mute_led_brightness(&self) -> u8 {
+        self.device_state
+            .mic_mute_led_brightness
+            .unwrap_or(DEFAULT_MIC_MUTE_LED_BRIGHTNESS)
+            .min(MIC_MUTE_LED_MAX)
     }
 }
 
@@ -562,6 +663,12 @@ fn sanitize_device_state(state: &mut DeviceState) {
     if let Some(volume) = state.volume {
         state.volume = Some(volume.min(SIDETONE_MAX));
     }
+    if let Some(mic_volume) = state.mic_volume {
+        state.mic_volume = Some(mic_volume.min(MIC_VOLUME_MAX));
+    }
+    if let Some(brightness) = state.mic_mute_led_brightness {
+        state.mic_mute_led_brightness = Some(brightness.min(MIC_MUTE_LED_MAX));
+    }
 }
 
 /// Read the per-device cache.
@@ -569,7 +676,8 @@ fn sanitize_device_state(state: &mut DeviceState) {
 /// Both the current `[devices."vid:pid"]` format and the old flat
 /// `volume`/`anc`/`equalizer_preset` format are accepted. A flat file is
 /// migrated into `active_device`'s entry at load time. Missing or corrupt
-/// files yield an empty cache. Out-of-range volumes are clamped.
+/// files yield an empty cache. Out-of-range volumes and microphone values are
+/// clamped; invalid microphone fields are ignored per field.
 pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> DeviceStates {
     let Ok(text) = std::fs::read_to_string(path) else {
         return DeviceStates::default();
@@ -649,6 +757,80 @@ pub fn write_volume(
 
     let previous = states.get(device).copied();
     states.entry(device).volume = Some(level);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write a microphone volume level from the device modal and persist it on
+/// success.
+pub fn write_mic_volume(
+    headset: &dyn Headset,
+    level: u8,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    let level = level.min(MIC_VOLUME_MAX);
+    headset
+        .set_mic_volume(level)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).mic_volume = Some(level);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write a microphone noise filter from the device modal and persist it on
+/// success.
+pub fn write_noise_filter(
+    headset: &dyn Headset,
+    filter: NoiseFilter,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_noise_filter(filter)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).noise_filter = Some(filter);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the rotate-to-mute setting from the device modal and persist it on
+/// success.
+pub fn write_rotate_to_mute(
+    headset: &dyn Headset,
+    on: bool,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    headset
+        .set_rotate_to_mute(on)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).rotate_to_mute = Some(on);
+    commit_device_states(path, states, device, previous)
+}
+
+/// Write the microphone mute LED brightness from the device modal and persist
+/// it on success.
+pub fn write_mic_mute_led_brightness(
+    headset: &dyn Headset,
+    brightness: u8,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<(), String> {
+    let brightness = brightness.min(MIC_MUTE_LED_MAX);
+    headset
+        .set_mic_mute_led_brightness(brightness)
+        .map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).copied();
+    states.entry(device).mic_mute_led_brightness = Some(brightness);
     commit_device_states(path, states, device, previous)
 }
 
@@ -1094,6 +1276,7 @@ mod tests {
             anc: Some(AncMode::Ambient),
             equalizer_preset: Some(2),
             lights_on: None,
+            ..DeviceState::default()
         };
         let mut status = status(true);
         status.volume = Some(55);
@@ -1312,6 +1495,7 @@ mod tests {
             "anc = 9",
             "volume = -1",
             "[devices.\"f00b:a00c\"]\nvolume = \"loud\"",
+            "[devices.\"f00b:a00c\"]\nmic_volume = [not valid",
             "[devices.\"f00b:a00c\"\nvolume = 80",
         ] {
             std::fs::write(&path, content).unwrap();
@@ -1337,6 +1521,10 @@ mod tests {
                 anc: Some(AncMode::NoiseCancelling),
                 equalizer_preset: Some(2),
                 lights_on: Some(true),
+                mic_volume: Some(100),
+                noise_filter: Some(NoiseFilter::High),
+                rotate_to_mute: Some(true),
+                mic_mute_led_brightness: Some(2),
             },
         );
         states.devices.insert(
@@ -1357,6 +1545,10 @@ mod tests {
         assert!(text.contains("anc = 1"));
         assert!(text.contains("equalizer_preset = 2"));
         assert!(text.contains("lights_on = true"));
+        assert!(text.contains("mic_volume = 100"));
+        assert!(text.contains("noise_filter = 2"));
+        assert!(text.contains("rotate_to_mute = true"));
+        assert!(text.contains("mic_mute_led_brightness = 2"));
     }
 
     #[test]
@@ -1374,6 +1566,10 @@ mod tests {
         assert!(!text.contains("anc"));
         assert!(!text.contains("equalizer_preset"));
         assert!(!text.contains("lights_on"));
+        assert!(!text.contains("mic_volume"));
+        assert!(!text.contains("noise_filter"));
+        assert!(!text.contains("rotate_to_mute"));
+        assert!(!text.contains("mic_mute_led_brightness"));
     }
 
     #[test]
@@ -1393,6 +1589,7 @@ mod tests {
                 anc: Some(AncMode::NoiseCancelling),
                 equalizer_preset: Some(2),
                 lights_on: None,
+                ..DeviceState::default()
             })
         );
     }
@@ -1588,6 +1785,236 @@ mod tests {
         assert!(write_volume(&headset, 80, &mut states, device, &path).is_err());
         assert!(states.get(device).is_none());
         assert!(states.devices.is_empty());
+    }
+
+    #[test]
+    fn load_device_states_clamps_mic_volume_and_mute_led_in_both_formats() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        std::fs::write(&path, "mic_volume = 255\nmic_mute_led_brightness = 9\n").unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.mic_volume, Some(MIC_VOLUME_MAX));
+        assert_eq!(state.mic_mute_led_brightness, Some(MIC_MUTE_LED_MAX));
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nmic_volume = 300\nmic_mute_led_brightness = 42\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.mic_volume, Some(MIC_VOLUME_MAX));
+        assert_eq!(state.mic_mute_led_brightness, Some(MIC_MUTE_LED_MAX));
+    }
+
+    #[test]
+    fn load_device_states_tolerates_invalid_mic_fields_per_field() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+
+        for (field, value) in [
+            ("mic_volume", "\"loud\""),
+            ("mic_volume", "-1"),
+            ("mic_volume", "true"),
+            ("noise_filter", "9"),
+            ("noise_filter", "\"high\""),
+            ("rotate_to_mute", "\"yes\""),
+            ("rotate_to_mute", "1"),
+            ("mic_mute_led_brightness", "-1"),
+            ("mic_mute_led_brightness", "1.5"),
+            ("mic_mute_led_brightness", "\"bright\""),
+        ] {
+            let content = format!("[devices.\"f00b:a00c\"]\nvolume = 80\n{field} = {value}\n");
+            std::fs::write(&path, &content).unwrap();
+
+            let states = load_device_states(&path, active);
+            let state = states
+                .get(active)
+                .unwrap_or_else(|| panic!("device state missing for {field} = {value}"));
+            assert_eq!(state.volume, Some(80), "{field} = {value}");
+            assert_eq!(state.mic_volume, None, "{field} = {value}");
+            assert_eq!(state.noise_filter, None, "{field} = {value}");
+            assert_eq!(state.rotate_to_mute, None, "{field} = {value}");
+            assert_eq!(state.mic_mute_led_brightness, None, "{field} = {value}");
+        }
+
+        std::fs::write(
+            &path,
+            "[devices.\"f00b:a00c\"]\nvolume = 80\nmic_volume = 64\nnoise_filter = 9\nrotate_to_mute = true\nmic_mute_led_brightness = \"bright\"\n",
+        )
+        .unwrap();
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.volume, Some(80));
+        assert_eq!(state.mic_volume, Some(64));
+        assert_eq!(state.noise_filter, None);
+        assert_eq!(state.rotate_to_mute, Some(true));
+        assert_eq!(state.mic_mute_led_brightness, None);
+    }
+
+    #[test]
+    fn load_device_states_does_not_store_mic_display_defaults() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let active = Some(DeviceId::new(0xf00b, 0xa00c));
+        std::fs::write(&path, "[devices.\"f00b:a00c\"]\nvolume = 80\n").unwrap();
+
+        let states = load_device_states(&path, active);
+        let state = states.get(active).unwrap();
+        assert_eq!(state.mic_volume, None);
+        assert_eq!(state.noise_filter, None);
+        assert_eq!(state.rotate_to_mute, None);
+        assert_eq!(state.mic_mute_led_brightness, None);
+
+        save_device_states(&path, &states).unwrap();
+        let text = read(&path);
+        assert!(!text.contains("mic_volume"));
+        assert!(!text.contains("noise_filter"));
+        assert!(!text.contains("rotate_to_mute"));
+        assert!(!text.contains("mic_mute_led_brightness"));
+    }
+
+    #[test]
+    fn mic_display_defaults_are_only_fallbacks_for_ui_state() {
+        let mut state = ui_state(10);
+        assert_eq!(state.current_mic_volume(), DEFAULT_MIC_VOLUME);
+        assert_eq!(state.current_noise_filter(), NoiseFilter::Off);
+        assert!(!state.current_rotate_to_mute());
+        assert_eq!(
+            state.current_mic_mute_led_brightness(),
+            DEFAULT_MIC_MUTE_LED_BRIGHTNESS
+        );
+
+        state.device_state.mic_volume = Some(200);
+        state.device_state.mic_mute_led_brightness = Some(9);
+        assert_eq!(state.current_mic_volume(), MIC_VOLUME_MAX);
+        assert_eq!(state.current_mic_mute_led_brightness(), MIC_MUTE_LED_MAX);
+
+        state.device_state.mic_volume = Some(90);
+        state.device_state.noise_filter = Some(NoiseFilter::Low);
+        state.device_state.rotate_to_mute = Some(true);
+        state.device_state.mic_mute_led_brightness = Some(3);
+        assert_eq!(state.current_mic_volume(), 90);
+        assert_eq!(state.current_noise_filter(), NoiseFilter::Low);
+        assert!(state.current_rotate_to_mute());
+        assert_eq!(state.current_mic_mute_led_brightness(), 3);
+    }
+
+    #[test]
+    fn write_mic_controls_call_the_backend_and_persist_per_device() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+
+        write_mic_volume(&headset, 200, &mut states, device, &path).unwrap();
+        write_noise_filter(&headset, NoiseFilter::High, &mut states, device, &path).unwrap();
+        write_rotate_to_mute(&headset, true, &mut states, device, &path).unwrap();
+        write_mic_mute_led_brightness(&headset, 9, &mut states, device, &path).unwrap();
+
+        assert_eq!(*headset.mic_volume_calls.borrow(), vec![MIC_VOLUME_MAX]);
+        assert_eq!(
+            *headset.noise_filter_calls.borrow(),
+            vec![NoiseFilter::High]
+        );
+        assert_eq!(*headset.rotate_to_mute_calls.borrow(), vec![true]);
+        assert_eq!(*headset.mic_mute_led_calls.borrow(), vec![MIC_MUTE_LED_MAX]);
+
+        let state = states.get(device).unwrap();
+        assert_eq!(state.mic_volume, Some(MIC_VOLUME_MAX));
+        assert_eq!(state.noise_filter, Some(NoiseFilter::High));
+        assert_eq!(state.rotate_to_mute, Some(true));
+        assert_eq!(state.mic_mute_led_brightness, Some(MIC_MUTE_LED_MAX));
+
+        let cached = load_device_states(&path, device);
+        let cached = cached.get(device).unwrap();
+        assert_eq!(cached.mic_volume, Some(MIC_VOLUME_MAX));
+        assert_eq!(cached.noise_filter, Some(NoiseFilter::High));
+        assert_eq!(cached.rotate_to_mute, Some(true));
+        assert_eq!(cached.mic_mute_led_brightness, Some(MIC_MUTE_LED_MAX));
+    }
+
+    #[test]
+    fn write_mic_controls_backend_failure_leaves_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        let initial = DeviceState {
+            mic_volume: Some(40),
+            noise_filter: Some(NoiseFilter::Low),
+            rotate_to_mute: Some(false),
+            mic_mute_led_brightness: Some(1),
+            ..DeviceState::default()
+        };
+        *states.entry(device) = initial;
+        let before = states.clone();
+
+        for error in [
+            write_mic_volume(&headset, 80, &mut states, device, &path),
+            write_noise_filter(&headset, NoiseFilter::High, &mut states, device, &path),
+            write_rotate_to_mute(&headset, true, &mut states, device, &path),
+            write_mic_mute_led_brightness(&headset, 3, &mut states, device, &path),
+        ] {
+            let error = error.unwrap_err();
+            assert!(
+                error.contains("headsetcontrol exited with status 1"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(states, before);
+        assert!(!path.exists());
+        assert_eq!(*headset.mic_volume_calls.borrow(), vec![80]);
+        assert_eq!(
+            *headset.noise_filter_calls.borrow(),
+            vec![NoiseFilter::High]
+        );
+        assert_eq!(*headset.rotate_to_mute_calls.borrow(), vec![true]);
+        assert_eq!(*headset.mic_mute_led_calls.borrow(), vec![3]);
+    }
+
+    #[test]
+    fn write_mic_controls_save_failure_rolls_back_the_previous_state() {
+        let dir = temp_dir();
+        // A directory at the cache path makes the save fail.
+        let path = dir.path().join("device-state-is-a-directory");
+        std::fs::create_dir(&path).unwrap();
+        let headset = MockHeadset::available();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let mut states = DeviceStates::default();
+        *states.entry(device) = DeviceState {
+            mic_volume: Some(40),
+            noise_filter: Some(NoiseFilter::Low),
+            rotate_to_mute: Some(false),
+            mic_mute_led_brightness: Some(1),
+            ..DeviceState::default()
+        };
+        let before = states.clone();
+
+        for error in [
+            write_mic_volume(&headset, 80, &mut states, device, &path),
+            write_noise_filter(&headset, NoiseFilter::High, &mut states, device, &path),
+            write_rotate_to_mute(&headset, true, &mut states, device, &path),
+            write_mic_mute_led_brightness(&headset, 3, &mut states, device, &path),
+        ] {
+            let error = error.unwrap_err();
+            assert!(error.contains("could not save device state"), "{error}");
+        }
+
+        assert_eq!(states, before);
+
+        let mut empty = DeviceStates::default();
+        assert!(write_mic_volume(&headset, 80, &mut empty, device, &path).is_err());
+        assert!(empty.get(device).is_none());
+        assert!(empty.devices.is_empty());
     }
 
     // -- apply_action: level changes ---------------------------------------

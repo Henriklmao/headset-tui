@@ -526,6 +526,107 @@ fn run_app(
                         }
                     }
                 }
+                DeviceOutcome::SetMicVolume(level) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_mic_volume(
+                            &*headset,
+                            level,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.mic_volume = level.min(app::MIC_VOLUME_MAX);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetNoiseFilter(filter) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_noise_filter(
+                            &*headset,
+                            filter,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.noise_filter = filter;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetRotateToMute(on) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_rotate_to_mute(
+                            &*headset,
+                            on,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.rotate_to_mute = on;
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+                DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
+                    if let Some(active) = device_editor.as_mut() {
+                        match app::write_mic_mute_led_brightness(
+                            &*headset,
+                            brightness,
+                            device_states,
+                            state.device_id,
+                            paths.device_state,
+                        ) {
+                            Ok(()) => {
+                                active.mic_mute_led_brightness =
+                                    brightness.min(app::MIC_MUTE_LED_MAX);
+                                active.message = None;
+                                state.device_state = device_states
+                                    .get(state.device_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                state.last_error = None;
+                            }
+                            Err(message) => {
+                                active.message = Some(message.clone());
+                                state.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
             }
 
             continue;

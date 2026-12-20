@@ -217,7 +217,6 @@ impl<'de> serde::Deserialize<'de> for AncMode {
 }
 
 /// Microphone noise filter passed to `headsetcontrol --noise-filter`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NoiseFilter {
     #[default]
@@ -226,7 +225,6 @@ pub enum NoiseFilter {
     High,
 }
 
-#[allow(dead_code)]
 impl NoiseFilter {
     /// Numeric filter index, also used in the device state cache.
     pub const fn index(self) -> u8 {
@@ -365,13 +363,9 @@ pub trait Headset {
     fn set_volume(&self, level: u8) -> Result<(), HeadsetError>;
     fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError>;
     fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_mic_volume(&self, level: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError>;
-    #[allow(dead_code)]
     fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError>;
 }
 
@@ -460,22 +454,18 @@ impl HeadsetControl {
         self.write_command(&["-p", &preset.to_string()])
     }
 
-    #[allow(dead_code)]
     fn mic_volume_command(&self, level: u8) -> Command {
         self.write_command(&["--microphone-volume", &level.to_string()])
     }
 
-    #[allow(dead_code)]
     fn noise_filter_command(&self, filter: NoiseFilter) -> Command {
         self.write_command(&["--noise-filter", filter.as_arg()])
     }
 
-    #[allow(dead_code)]
     fn rotate_to_mute_command(&self, on: bool) -> Command {
         self.write_command(&["-r", if on { "1" } else { "0" }])
     }
 
-    #[allow(dead_code)]
     fn mic_mute_led_brightness_command(&self, brightness: u8) -> Command {
         self.write_command(&["--microphone-mute-led-brightness", &brightness.to_string()])
     }
