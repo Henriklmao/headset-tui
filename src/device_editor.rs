@@ -1,21 +1,30 @@
 //! In-TUI device controls modal.
 //!
 //! The modal shows only the controls and readings the connected device
-//! supports. Lights, volume, ANC, equalizer presets and microphone controls
-//! are writable; microphone status is read-only. Chatmix is read-only and not
-//! shown here.
+//! supports. Lights, light color, notification sound, voice prompts, volume,
+//! ANC, equalizer presets and microphone controls are writable; microphone
+//! status is read-only. Chatmix is read-only and not shown here.
 
 use crate::app::{
     DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME, MIC_MUTE_LED_MAX,
     MIC_VOLUME_MAX, UiState,
 };
-use crate::headset::{AncMode, NoiseFilter, SIDETONE_MAX};
+use crate::headset::{AncMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+
+/// Fallback light color shown and compared when the cache has none.
+pub const DEFAULT_LIGHT_COLOR: Rgb = Rgb::new(255, 255, 255);
+
+/// Message shown when the hex color input cannot be parsed.
+pub const LIGHT_COLOR_ERROR: &str = "Light color must be 6 hex digits (RRGGBB)";
 
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRow {
     Lights,
+    LightColor,
+    NotificationSound,
+    VoicePrompts,
     Volume,
     Anc,
     EqualizerPreset,
@@ -67,6 +76,12 @@ pub enum DeviceOutcome {
     /// The user asked to write this microphone mute LED brightness to the
     /// device.
     SetMicMuteLedBrightness(u8),
+    /// The user asked to write this RGB light color to the device.
+    SetLightColor(Rgb),
+    /// The user asked to write this notification sound setting to the device.
+    SetNotificationSound(bool),
+    /// The user asked to write this voice prompt setting to the device.
+    SetVoicePrompts(bool),
 }
 
 /// Inline decimal editor shared by the numeric device rows.
@@ -101,6 +116,10 @@ pub struct DeviceEditor {
     pub mic_muted: Option<bool>,
     pub mic_attached: Option<bool>,
     pub lights_on: bool,
+    /// Locally remembered RGB light color; `None` displays as white.
+    pub light_color: Option<Rgb>,
+    pub notification_sound: bool,
+    pub voice_prompts: bool,
     /// Volume displayed in the modal (status read wins over the local cache).
     pub volume: u8,
     /// Volume read reported by the device, when available.
@@ -119,6 +138,11 @@ pub struct DeviceEditor {
     /// Microphone mute LED brightness displayed in the modal.
     pub mic_mute_led_brightness: u8,
     numeric_edit: Option<NumericEdit>,
+    editing_light_color: bool,
+    light_color_buffer: String,
+    /// True when the buffer was prefilled with Enter and the first hex digit
+    /// should replace it instead of appending.
+    light_color_fresh: bool,
     selected: usize,
     pub message: Option<String>,
 }
@@ -138,6 +162,9 @@ impl DeviceEditor {
             mic_muted,
             mic_attached,
             lights_on,
+            light_color: None,
+            notification_sound: false,
+            voice_prompts: false,
             volume: DEFAULT_VOLUME,
             volume_reported: None,
             anc_mode: AncMode::default(),
@@ -149,6 +176,9 @@ impl DeviceEditor {
             rotate_to_mute: false,
             mic_mute_led_brightness: DEFAULT_MIC_MUTE_LED_BRIGHTNESS,
             numeric_edit: None,
+            editing_light_color: false,
+            light_color_buffer: String::new(),
+            light_color_fresh: false,
             selected: 0,
             message: None,
         }
@@ -173,6 +203,9 @@ impl DeviceEditor {
         editor.noise_filter = state.current_noise_filter();
         editor.rotate_to_mute = state.current_rotate_to_mute();
         editor.mic_mute_led_brightness = state.current_mic_mute_led_brightness();
+        editor.light_color = state.device_state.light_color;
+        editor.notification_sound = state.device_state.notification_sound.unwrap_or(false);
+        editor.voice_prompts = state.device_state.voice_prompts.unwrap_or(false);
         editor
     }
 
@@ -191,6 +224,18 @@ impl DeviceEditor {
 
         if self.has_capability("lights") {
             rows.push(DeviceRow::Lights);
+        }
+
+        if self.has_capability("light color") {
+            rows.push(DeviceRow::LightColor);
+        }
+
+        if self.has_capability("notification sound") {
+            rows.push(DeviceRow::NotificationSound);
+        }
+
+        if self.has_capability("voice prompts") {
+            rows.push(DeviceRow::VoicePrompts);
         }
 
         if self.has_capability("headset volume") || self.volume_reported.is_some() {
@@ -275,6 +320,21 @@ impl DeviceEditor {
         self.edit_buffer(DeviceRow::MicVolume)
     }
 
+    /// Whether the light color value is currently being typed.
+    pub fn is_editing_light_color(&self) -> bool {
+        self.editing_light_color
+    }
+
+    /// Current light color edit buffer (hex digits without `#`).
+    pub fn light_color_buffer(&self) -> &str {
+        &self.light_color_buffer
+    }
+
+    /// Effective light color shown and compared, defaulting to white.
+    pub fn current_light_color(&self) -> Rgb {
+        self.light_color.unwrap_or(DEFAULT_LIGHT_COLOR)
+    }
+
     /// Number of selectable equalizer presets.
     pub fn equalizer_preset_count(&self) -> usize {
         if self.equalizer_presets.is_empty() {
@@ -336,6 +396,10 @@ impl DeviceEditor {
             return self.handle_numeric_edit(key);
         }
 
+        if self.editing_light_color {
+            return self.handle_light_color_edit(key);
+        }
+
         let total = self.rows().len();
 
         match key.code {
@@ -374,6 +438,18 @@ impl DeviceEditor {
     fn activate(&mut self) -> DeviceOutcome {
         match self.selected_row() {
             Some(DeviceRow::Lights) => DeviceOutcome::SetLights(!self.lights_on),
+            Some(DeviceRow::LightColor) => {
+                self.begin_light_color_edit();
+                DeviceOutcome::Continue
+            }
+            Some(DeviceRow::NotificationSound) => {
+                self.message = None;
+                DeviceOutcome::SetNotificationSound(!self.notification_sound)
+            }
+            Some(DeviceRow::VoicePrompts) => {
+                self.message = None;
+                DeviceOutcome::SetVoicePrompts(!self.voice_prompts)
+            }
             Some(DeviceRow::Volume) => {
                 self.begin_numeric_edit(DeviceRow::Volume);
                 DeviceOutcome::Continue
@@ -398,6 +474,8 @@ impl DeviceEditor {
         match self.selected_row() {
             Some(
                 DeviceRow::Lights
+                | DeviceRow::NotificationSound
+                | DeviceRow::VoicePrompts
                 | DeviceRow::Anc
                 | DeviceRow::EqualizerPreset
                 | DeviceRow::NoiseFilter
@@ -405,7 +483,11 @@ impl DeviceEditor {
                 | DeviceRow::MicMuteLedBrightness,
             ) => self.activate(),
             Some(
-                DeviceRow::Volume | DeviceRow::MicVolume | DeviceRow::Mic | DeviceRow::MicAttached,
+                DeviceRow::LightColor
+                | DeviceRow::Volume
+                | DeviceRow::MicVolume
+                | DeviceRow::Mic
+                | DeviceRow::MicAttached,
             )
             | None => DeviceOutcome::Continue,
         }
@@ -455,6 +537,67 @@ impl DeviceEditor {
         match row {
             DeviceRow::Volume => DeviceOutcome::SetVolume(value),
             DeviceRow::MicVolume => DeviceOutcome::SetMicVolume(value),
+            _ => DeviceOutcome::Continue,
+        }
+    }
+
+    fn begin_light_color_edit(&mut self) {
+        self.editing_light_color = true;
+        self.light_color_buffer = self.current_light_color().to_hex();
+        // Let the first typed hex digit replace the prefilled color.
+        self.light_color_fresh = true;
+        self.message = None;
+    }
+
+    fn handle_light_color_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
+        match key.code {
+            KeyCode::Char(character) if character.is_ascii_hexdigit() => {
+                let buffer = if self.light_color_fresh {
+                    self.light_color_fresh = false;
+                    String::new()
+                } else {
+                    self.light_color_buffer.clone()
+                };
+
+                if buffer.len() < 6 {
+                    self.light_color_buffer = format!("{buffer}{}", character.to_ascii_lowercase());
+                    self.message = None;
+                }
+                DeviceOutcome::Continue
+            }
+            // An optional leading `#` and non-hex input are ignored while typing.
+            KeyCode::Char(_) => DeviceOutcome::Continue,
+            KeyCode::Backspace => {
+                self.light_color_buffer.pop();
+                self.light_color_fresh = false;
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            KeyCode::Enter => match Rgb::parse(&self.light_color_buffer) {
+                Some(color) => {
+                    self.editing_light_color = false;
+                    self.light_color_fresh = false;
+                    self.light_color_buffer.clear();
+                    self.message = None;
+
+                    if color == self.current_light_color() {
+                        DeviceOutcome::Continue
+                    } else {
+                        DeviceOutcome::SetLightColor(color)
+                    }
+                }
+                None => {
+                    self.message = Some(LIGHT_COLOR_ERROR.to_string());
+                    DeviceOutcome::Continue
+                }
+            },
+            KeyCode::Esc => {
+                self.editing_light_color = false;
+                self.light_color_fresh = false;
+                self.light_color_buffer.clear();
+                self.message = None;
+                DeviceOutcome::Continue
+            }
             _ => DeviceOutcome::Continue,
         }
     }
@@ -770,8 +913,24 @@ mod tests {
             DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
                 editor.mic_mute_led_brightness = brightness;
             }
+            DeviceOutcome::SetLightColor(color) => {
+                editor.light_color = Some(color);
+                editor.lights_on = true;
+            }
+            DeviceOutcome::SetNotificationSound(on) => editor.notification_sound = on,
+            DeviceOutcome::SetVoicePrompts(on) => editor.voice_prompts = on,
             DeviceOutcome::Continue | DeviceOutcome::Close => {}
         }
+    }
+
+    fn select_row(editor: &mut DeviceEditor, row: DeviceRow) {
+        for _ in 0..editor.rows().len() {
+            if editor.selected_row() == Some(row) {
+                return;
+            }
+            editor.handle_key(press(KeyCode::Down));
+        }
+        panic!("row {row:?} not available");
     }
 
     fn all_controls_editor() -> DeviceEditor {
@@ -779,9 +938,16 @@ mod tests {
             "Test Device",
             vec![
                 "lights".to_string(),
+                "light color".to_string(),
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
                 "headset volume".to_string(),
                 "anc".to_string(),
                 "equalizer preset".to_string(),
+                "microphone volume".to_string(),
+                "microphone noise filter".to_string(),
+                "rotate to mute".to_string(),
+                "microphone mute led brightness".to_string(),
                 "microphone mute status".to_string(),
                 "microphone attachment status".to_string(),
             ],
@@ -826,9 +992,16 @@ mod tests {
             all_controls_editor().rows(),
             vec![
                 DeviceRow::Lights,
+                DeviceRow::LightColor,
+                DeviceRow::NotificationSound,
+                DeviceRow::VoicePrompts,
                 DeviceRow::Volume,
                 DeviceRow::Anc,
                 DeviceRow::EqualizerPreset,
+                DeviceRow::MicVolume,
+                DeviceRow::NoiseFilter,
+                DeviceRow::RotateToMute,
+                DeviceRow::MicMuteLedBrightness,
                 DeviceRow::Mic,
                 DeviceRow::MicAttached,
             ]
@@ -836,9 +1009,34 @@ mod tests {
     }
 
     #[test]
+    fn lights_sound_rows_depend_on_exact_capabilities() {
+        for (capability, expected) in [
+            ("light color", DeviceRow::LightColor),
+            ("notification sound", DeviceRow::NotificationSound),
+            ("voice prompts", DeviceRow::VoicePrompts),
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+
+            assert_eq!(editor.rows(), vec![expected], "{capability}");
+        }
+
+        for capability in [
+            "lightcolor",
+            "light colour",
+            "notifications",
+            "voice prompt",
+        ] {
+            let editor =
+                DeviceEditor::new("Device", vec![capability.to_string()], None, None, false);
+            assert!(editor.rows().is_empty(), "{capability}");
+        }
+    }
+
+    #[test]
     fn enter_starts_volume_digit_edit_and_commits_a_new_level() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
 
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
@@ -861,7 +1059,7 @@ mod tests {
     #[test]
     fn committing_the_same_volume_is_a_noop() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
         editor.handle_key(press(KeyCode::Enter));
 
         for digit in ['7', '7'] {
@@ -879,7 +1077,7 @@ mod tests {
     #[test]
     fn volume_digits_above_max_are_rejected_with_a_message() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
         editor.handle_key(press(KeyCode::Enter));
 
         for digit in ['1', '2'] {
@@ -897,7 +1095,7 @@ mod tests {
     #[test]
     fn volume_edit_rejects_an_empty_buffer_and_supports_backspace() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
         editor.handle_key(press(KeyCode::Enter));
         editor.handle_key(press(KeyCode::Backspace));
         editor.handle_key(press(KeyCode::Backspace));
@@ -921,7 +1119,7 @@ mod tests {
     #[test]
     fn escape_cancels_volume_editing_without_closing_the_modal() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
         editor.handle_key(press(KeyCode::Enter));
         editor.handle_key(press(KeyCode::Char('9')));
 
@@ -939,7 +1137,7 @@ mod tests {
     #[test]
     fn space_does_not_start_volume_editing() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
 
         assert_eq!(
             editor.handle_key(press(KeyCode::Char(' '))),
@@ -951,14 +1149,14 @@ mod tests {
     #[test]
     fn arrows_on_volume_row_navigate_instead_of_changing_volume() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Down));
+        select_row(&mut editor, DeviceRow::Volume);
         assert_eq!(editor.selected_row(), Some(DeviceRow::Volume));
         let before = editor.volume;
 
         for (key, expected_row) in [
             (KeyCode::Down, Some(DeviceRow::Anc)),
             (KeyCode::Up, Some(DeviceRow::Volume)),
-            (KeyCode::Up, Some(DeviceRow::Lights)),
+            (KeyCode::Up, Some(DeviceRow::VoicePrompts)),
             (KeyCode::Down, Some(DeviceRow::Volume)),
         ] {
             let outcome = editor.handle_key(press(key));
@@ -977,8 +1175,7 @@ mod tests {
     #[test]
     fn enter_cycles_anc_off_noise_cancelling_and_ambient() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Tab));
-        editor.handle_key(press(KeyCode::Tab));
+        select_row(&mut editor, DeviceRow::Anc);
 
         assert_eq!(editor.selected_row(), Some(DeviceRow::Anc));
         assert_eq!(editor.anc_mode, AncMode::Off);
@@ -994,8 +1191,7 @@ mod tests {
     #[test]
     fn space_also_cycles_anc() {
         let mut editor = all_controls_editor();
-        editor.handle_key(press(KeyCode::Tab));
-        editor.handle_key(press(KeyCode::Tab));
+        select_row(&mut editor, DeviceRow::Anc);
 
         assert_eq!(
             editor.handle_key(press(KeyCode::Char(' '))),
@@ -1007,9 +1203,7 @@ mod tests {
     fn enter_cycles_equalizer_presets_and_wraps_around() {
         let mut editor = all_controls_editor();
         editor.equalizer_preset = 3;
-        editor.handle_key(press(KeyCode::Tab));
-        editor.handle_key(press(KeyCode::Tab));
-        editor.handle_key(press(KeyCode::Tab));
+        select_row(&mut editor, DeviceRow::EqualizerPreset);
 
         assert_eq!(editor.selected_row(), Some(DeviceRow::EqualizerPreset));
         assert_eq!(editor.equalizer_preset_label(), "v-shape (4/4)");
@@ -1426,5 +1620,264 @@ mod tests {
         assert_eq!(editor.noise_filter, NoiseFilter::Off);
         assert!(!editor.rotate_to_mute);
         assert_eq!(editor.mic_mute_led_brightness, 1);
+    }
+
+    // -- lights and sounds --------------------------------------------------
+
+    fn light_color_editor() -> DeviceEditor {
+        DeviceEditor::new("Device", vec!["light color".to_string()], None, None, false)
+    }
+
+    #[test]
+    fn light_color_defaults_to_white_and_enter_prefills_the_hex_edit() {
+        let mut editor = light_color_editor();
+
+        assert_eq!(editor.current_light_color(), Rgb::new(255, 255, 255));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_light_color());
+        assert_eq!(editor.light_color_buffer(), "ffffff");
+    }
+
+    #[test]
+    fn space_does_not_start_light_color_editing() {
+        let mut editor = light_color_editor();
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Char(' '))),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_light_color());
+    }
+
+    #[test]
+    fn light_color_edit_replaces_the_prefill_and_accepts_an_optional_hash() {
+        let mut editor = light_color_editor();
+        editor.light_color = Some(Rgb::new(0, 0, 255));
+        editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(editor.light_color_buffer(), "0000ff");
+
+        for character in ['#', '1', 'A', '2', 'b', '3', 'C'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(editor.light_color_buffer(), "1a2b3c");
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetLightColor(Rgb::new(0x1a, 0x2b, 0x3c))
+        );
+        assert!(!editor.is_editing_light_color());
+    }
+
+    #[test]
+    fn light_color_edit_without_hash_replaces_the_prefill_on_the_first_digit() {
+        let mut editor = light_color_editor();
+        editor.light_color = Some(Rgb::new(0, 0, 255));
+        editor.handle_key(press(KeyCode::Enter));
+
+        for character in ['f', 'f', '0', '0', 'a', 'a'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+
+        assert_eq!(editor.light_color_buffer(), "ff00aa");
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetLightColor(Rgb::new(0xff, 0x00, 0xaa))
+        );
+    }
+
+    #[test]
+    fn light_color_edit_ignores_hash_and_non_hex_input_while_typing() {
+        let mut editor = light_color_editor();
+        editor.handle_key(press(KeyCode::Enter));
+
+        for character in ['#', 'g', 'Z', ' ', '-', '!'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(editor.light_color_buffer(), "ffffff");
+        assert_eq!(editor.message, None);
+
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+        assert_eq!(editor.light_color_buffer(), "");
+
+        for character in ['a', 'b', 'c', 'd', 'e', 'f', '9'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(editor.light_color_buffer(), "abcdef");
+    }
+
+    #[test]
+    fn light_color_edit_rejects_incomplete_input_with_a_message() {
+        let mut editor = light_color_editor();
+        editor.handle_key(press(KeyCode::Enter));
+
+        for character in ['f', 'f', 'f'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_light_color());
+        assert_eq!(editor.message.as_deref(), Some(LIGHT_COLOR_ERROR));
+        assert_eq!(editor.light_color_buffer(), "fff");
+
+        for character in ['0', '0', '0'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::SetLightColor(Rgb::new(0xff, 0xf0, 0x00))
+        );
+        assert_eq!(editor.message, None);
+    }
+
+    #[test]
+    fn light_color_edit_rejects_an_empty_buffer() {
+        let mut editor = light_color_editor();
+        editor.handle_key(press(KeyCode::Enter));
+        for _ in 0..6 {
+            editor.handle_key(press(KeyCode::Backspace));
+        }
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_editing_light_color());
+        assert_eq!(editor.message.as_deref(), Some(LIGHT_COLOR_ERROR));
+    }
+
+    #[test]
+    fn committing_the_same_light_color_is_a_noop() {
+        let mut editor = light_color_editor();
+        editor.light_color = Some(Rgb::new(0x1a, 0x2b, 0x3c));
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_light_color());
+
+        // The white fallback is also unchanged when the cache has no color.
+        let mut white = light_color_editor();
+        white.handle_key(press(KeyCode::Enter));
+        for character in ['f', 'f', 'f', 'f', 'f', 'f'] {
+            white.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            white.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+    }
+
+    #[test]
+    fn escape_cancels_light_color_editing_without_closing_the_modal() {
+        let mut editor = light_color_editor();
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('1')));
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(editor.message.is_some());
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_editing_light_color());
+        assert_eq!(editor.light_color_buffer(), "");
+        assert_eq!(editor.message, None);
+
+        assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn applying_the_light_color_outcome_turns_lights_on_in_the_modal() {
+        let mut editor = light_color_editor();
+        assert!(!editor.lights_on);
+        editor.handle_key(press(KeyCode::Enter));
+        for character in ['f', 'f', '0', '0', 'a', 'a'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(
+            outcome,
+            DeviceOutcome::SetLightColor(Rgb::new(0xff, 0x00, 0xaa))
+        );
+        apply_outcome(&mut editor, outcome);
+
+        assert_eq!(editor.light_color, Some(Rgb::new(0xff, 0x00, 0xaa)));
+        assert!(editor.lights_on);
+    }
+
+    #[test]
+    fn notification_sound_and_voice_prompts_toggle_with_enter_and_space() {
+        let mut editor = DeviceEditor::new(
+            "Device",
+            vec![
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        assert!(!editor.notification_sound);
+        assert!(!editor.voice_prompts);
+
+        select_row(&mut editor, DeviceRow::NotificationSound);
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetNotificationSound(true));
+        apply_outcome(&mut editor, outcome);
+        assert!(editor.notification_sound);
+        let outcome = editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(outcome, DeviceOutcome::SetNotificationSound(false));
+        apply_outcome(&mut editor, outcome);
+        assert!(!editor.notification_sound);
+
+        select_row(&mut editor, DeviceRow::VoicePrompts);
+        let outcome = editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(outcome, DeviceOutcome::SetVoicePrompts(true));
+        apply_outcome(&mut editor, outcome);
+        assert!(editor.voice_prompts);
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetVoicePrompts(false));
+        apply_outcome(&mut editor, outcome);
+        assert!(!editor.voice_prompts);
+    }
+
+    #[test]
+    fn from_state_copies_light_color_and_sound_settings() {
+        let mut state = UiState::new(10, crate::cli::Mode::Normal);
+        state.capabilities = vec![
+            "light color".to_string(),
+            "notification sound".to_string(),
+            "voice prompts".to_string(),
+        ];
+        state.device_state = crate::app::DeviceState {
+            light_color: Some(Rgb::new(0x12, 0x34, 0x56)),
+            notification_sound: Some(true),
+            voice_prompts: Some(false),
+            ..crate::app::DeviceState::default()
+        };
+
+        let editor = DeviceEditor::from_state(&state);
+
+        assert_eq!(editor.light_color, Some(Rgb::new(0x12, 0x34, 0x56)));
+        assert!(editor.notification_sound);
+        assert!(!editor.voice_prompts);
+
+        state.device_state = crate::app::DeviceState::default();
+        let defaults = DeviceEditor::from_state(&state);
+        assert_eq!(defaults.light_color, None);
+        assert!(!defaults.notification_sound);
+        assert!(!defaults.voice_prompts);
     }
 }

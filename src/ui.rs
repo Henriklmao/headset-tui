@@ -679,6 +679,25 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
                 DeviceRow::Lights => {
                     format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
                 }
+                DeviceRow::LightColor => {
+                    if editor.is_editing_light_color() {
+                        format!("Light color: #[{}_]", editor.light_color_buffer())
+                    } else {
+                        format!("Light color: #{}", editor.current_light_color())
+                    }
+                }
+                DeviceRow::NotificationSound => format!(
+                    "Notification sound: {}",
+                    if editor.notification_sound {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                ),
+                DeviceRow::VoicePrompts => format!(
+                    "Voice prompts: {}",
+                    if editor.voice_prompts { "On" } else { "Off" }
+                ),
                 DeviceRow::Volume => {
                     if editor.is_editing_volume() {
                         format!("Volume: [{}_]/128", editor.volume_buffer())
@@ -751,6 +770,10 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
         ),
         Some(DeviceRow::MicVolume) => (
             "Mic volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        ),
+        _ if editor.is_editing_light_color() => (
+            "Light color edit • hex digits RRGGBB",
             "Enter confirm • Esc cancel edit",
         ),
         _ => (
@@ -1981,6 +2004,159 @@ mod tests {
         assert!(rendered.contains("Volume: [64_]/128"));
         assert!(rendered.contains("Enter confirm"));
         assert!(rendered.contains("Esc cancel edit"));
+    }
+
+    #[test]
+    fn device_modal_renders_light_color_and_sound_rows() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "light color".to_string(),
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        editor.light_color = Some(crate::headset::Rgb::new(0x1a, 0x2b, 0x3c));
+        editor.notification_sound = true;
+        editor.voice_prompts = false;
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        for expected in [
+            "Lights: Off",
+            "Light color: #1a2b3c",
+            "Notification sound: On",
+            "Voice prompts: Off",
+            "Enter edit/toggle",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_falls_back_to_white_for_unset_light_color() {
+        let editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Light color: #ffffff"));
+    }
+
+    #[test]
+    fn device_modal_shows_the_light_color_edit_buffer_and_footer() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        for character in ['f', 'f', '0', '0', 'a', 'a'] {
+            editor.handle_key(key(KeyCode::Char(character)));
+        }
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+
+        assert!(rendered.contains("Light color: #[ff00aa_]"), "{rendered}");
+        assert!(rendered.contains("Light color edit"));
+        assert!(rendered.contains("Enter confirm"));
+        assert!(rendered.contains("Esc cancel edit"));
+    }
+
+    #[test]
+    fn device_modal_renders_all_rows_and_edit_state_in_a_small_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "light color".to_string(),
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            false,
+        );
+        editor.equalizer_presets_count = Some(2);
+        editor.light_color = Some(crate::headset::Rgb::new(0x00, 0x00, 0xff));
+        editor.notification_sound = true;
+        editor.voice_prompts = true;
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+
+        for expected in [
+            "Device controls",
+            "Lights: Off",
+            "Light color: #0000ff",
+            "Notification sound: On",
+            "Voice prompts: On",
+            "Mic attached: yes",
+            "Esc close",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::Home));
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(rendered.contains("Light color: #[0000ff_]"), "{rendered}");
+        assert!(rendered.contains("Esc cancel edit"));
+    }
+
+    #[test]
+    fn device_modal_scrolls_all_lights_and_sound_rows_in_a_tiny_terminal() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "light color".to_string(),
+                "notification sound".to_string(),
+                "voice prompts".to_string(),
+                "headset volume".to_string(),
+                "anc".to_string(),
+                "equalizer preset".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
+            Some(false),
+            Some(true),
+            false,
+        );
+        editor.equalizer_presets_count = Some(1);
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 9);
+
+        assert!(rendered.contains("Mic attached: yes"), "{rendered}");
+        assert!(rendered.contains("more up"), "{rendered}");
+        assert!(!rendered.contains("Lights: Off"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::Home));
+        let rendered = render_with_device(&state(), &editor, 40, 9);
+        assert!(rendered.contains("Lights: Off"), "{rendered}");
+        assert!(rendered.contains("more down"), "{rendered}");
+        assert!(!rendered.contains("Mic attached: yes"), "{rendered}");
     }
 
     #[test]

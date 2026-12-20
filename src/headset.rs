@@ -298,14 +298,12 @@ impl<'de> serde::Deserialize<'de> for NoiseFilter {
 /// [`Display`](fmt::Display) and [`to_hex`](Self::to_hex) produce the CLI
 /// form `rrggbb` without a leading `#`; the UI may display it with `#`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by the modal/cache integration.
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
     pub b: u8,
 }
 
-#[allow(dead_code)] // Consumed by the modal/cache integration.
 impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
@@ -433,11 +431,8 @@ pub trait Headset {
     fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError>;
     fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError>;
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError>;
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError>;
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError>;
 }
 
@@ -542,17 +537,14 @@ impl HeadsetControl {
         self.write_command(&["--microphone-mute-led-brightness", &brightness.to_string()])
     }
 
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn light_color_command(&self, color: Rgb) -> Command {
         self.write_command(&["--light-color", &color.to_hex()])
     }
 
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn notification_sound_command(&self, on: bool) -> Command {
         self.write_command(&["-n", if on { "1" } else { "0" }])
     }
 
-    #[allow(dead_code)] // Consumed by the modal/cache integration.
     fn voice_prompts_command(&self, on: bool) -> Command {
         self.write_command(&["-v", if on { "1" } else { "0" }])
     }
