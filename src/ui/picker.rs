@@ -13,16 +13,26 @@ use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
     let area = f.area();
     let content_rows = picker.entries.len().max(1);
-    let desired_height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
+    let message = picker.message.as_ref().or(state.last_error.as_ref());
+    let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
+    let hint = "↑/↓/Tab select • Home/End jump • Enter select";
+    let message_rows = message
+        .map(|message| wrap_message(message, estimated_inner_width).len())
+        .unwrap_or(0);
+    let footer_rows = wrap_message(hint, estimated_inner_width).len()
+        + wrap_message("Esc close", estimated_inner_width).len();
+    let desired_height = (content_rows as u16)
+        .saturating_add(message_rows as u16)
+        .saturating_add(footer_rows as u16)
+        .saturating_add(5)
+        .min(area.height.saturating_sub(2));
     let modal = ModalFrame::new(area, 78, desired_height, " Select headset ");
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
 
-    let message = picker.message.as_ref().or(state.last_error.as_ref());
     let message_lines = message
         .map(|message| wrap_message(message, inner_width))
         .unwrap_or_default();
-    let hint = "↑/↓/Tab select • Home/End jump • Enter select";
     let hint_style = Style::default().fg(Color::DarkGray);
     let reserved = message_lines.len()
         + wrap_message(hint, inner_width).len()
@@ -123,7 +133,8 @@ mod tests {
     use crate::cli::Mode;
     use crate::headset::{BatteryState, DeviceId, DeviceSummary};
     use crate::ui::tests::{
-        HEIGHT, LONG_ERROR, WIDTH, assert_wrapped_text, render_with_picker, state, summary,
+        HEIGHT, LONG_ERROR, WIDTH, assert_wrapped_text, compact_text, render_with_picker, state,
+        summary,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -285,5 +296,28 @@ mod tests {
 
         assert_wrapped_text(&rendered, LONG_ERROR);
         assert!(rendered.contains("Esc close"), "{rendered}");
+    }
+
+    #[test]
+    fn picker_keeps_entry_and_footer_visible_with_long_error_at_narrow_heights() {
+        for (width, height) in [(40, 24), (50, 24)] {
+            let state = state();
+            let mut picker =
+                DevicePicker::new(vec![summary(None, "Mystery Headset", "", None, None)], None);
+            picker.message = Some(LONG_ERROR.to_string());
+
+            let rendered = render_with_picker(&state, &picker, width, height);
+            let context = format!("{width}x{height}:\n{rendered}");
+
+            assert!(rendered.contains("Mystery Headset"), "{context}");
+            assert!(rendered.contains("Esc close"), "{context}");
+            assert!(
+                compact_text(&rendered).contains(&compact_text(
+                    "↑/↓/Tab select • Home/End jump • Enter select"
+                )),
+                "{context}"
+            );
+            assert_wrapped_text(&rendered, LONG_ERROR);
+        }
     }
 }

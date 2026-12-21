@@ -17,7 +17,18 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     let message = editor.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
     let desired_height = match editor.view() {
-        DeviceView::List => rows.len().max(1) as u16 + 7,
+        DeviceView::List => {
+            let (help_line, footer_line) = device_list_hints(editor);
+            let message_rows = message
+                .map(|message| wrap_message(message, estimated_inner_width).len())
+                .unwrap_or(0);
+            let hint_rows = wrap_message(help_line, estimated_inner_width).len()
+                + wrap_message(footer_line, estimated_inner_width).len();
+            (rows.len().max(1) as u16)
+                .saturating_add(message_rows as u16)
+                .saturating_add(hint_rows as u16)
+                .saturating_add(5)
+        }
         DeviceView::AncButtonModes(_) => {
             let message_rows = message
                 .map(|message| wrap_message(message, estimated_inner_width).len())
@@ -96,14 +107,8 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn device_list_lines(
-    inner: Rect,
-    editor: &DeviceEditor,
-    rows: &[DeviceRow],
-    message_lines: &[String],
-) -> Vec<Line<'static>> {
-    let inner_width = usize::from(inner.width);
-    let (help_line, footer_line) = match editor.numeric_edit_row() {
+fn device_list_hints(editor: &DeviceEditor) -> (&'static str, &'static str) {
+    match editor.numeric_edit_row() {
         Some(DeviceRow::Volume) => (
             "Volume edit • digits 0-128",
             "Enter confirm • Esc cancel edit",
@@ -128,7 +133,17 @@ fn device_list_lines(
             "↑/↓/Tab select • Home/End jump • Enter/Space activate",
             "Esc close • Enter edit/toggle",
         ),
-    };
+    }
+}
+
+fn device_list_lines(
+    inner: Rect,
+    editor: &DeviceEditor,
+    rows: &[DeviceRow],
+    message_lines: &[String],
+) -> Vec<Line<'static>> {
+    let inner_width = usize::from(inner.width);
+    let (help_line, footer_line) = device_list_hints(editor);
     let hint_rows =
         wrap_message(help_line, inner_width).len() + wrap_message(footer_line, inner_width).len();
     let list_height = usize::from(inner.height).saturating_sub(message_lines.len() + hint_rows);
@@ -1132,6 +1147,22 @@ mod tests {
         let rendered = render_with_device(&state(), &subview, WIDTH, HEIGHT);
         assert_wrapped_text(&rendered, LONG_ERROR);
         assert!(rendered.contains("F2 save"), "{rendered}");
+    }
+
+    #[test]
+    fn device_modal_keeps_list_row_and_footer_visible_with_long_error_at_narrow_heights() {
+        for (width, height) in [(40, 24), (50, 24)] {
+            let mut editor =
+                DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+            editor.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_device(&state(), &editor, width, height);
+            let context = format!("{width}x{height}:\n{rendered}");
+
+            assert!(rendered.contains("Lights: Off"), "{context}");
+            assert!(rendered.contains("Esc close"), "{context}");
+            assert!(rendered.contains("Enter edit/toggle"), "{context}");
+            assert_wrapped_text(&rendered, LONG_ERROR);
+        }
     }
 
     #[test]
