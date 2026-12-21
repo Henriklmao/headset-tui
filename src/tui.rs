@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 const STATUS_REFRESH: Duration = Duration::from_secs(2);
 
 pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::error::Error>> {
-    let config = config::load(mode);
+    let config_path = config::config_path(mode);
+    let config = config::load_or_create(&config_path);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
     let lights_state_path = config::lights_state_path(mode);
@@ -57,6 +58,7 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         .unwrap_or_default();
 
     let paths = CachePaths {
+        config: &config_path,
         level: &level_path,
         state: &state_path,
         lights: &lights_state_path,
@@ -96,6 +98,7 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
 
 /// Cache file paths used by the interactive event loop.
 struct CachePaths<'a> {
+    config: &'a Path,
     level: &'a Path,
     state: &'a Path,
     /// Legacy lights file, read only as a fallback for older caches.
@@ -465,19 +468,6 @@ fn draw_overlay(frame: &mut Frame, state: &UiState, keys: &KeyConfig, overlay: &
     }
 }
 
-/// Flush queued sidetone changes before a modal takes over the keyboard.
-fn flush_before_overlay(
-    writer: &mut app::SidetoneWriter,
-    state: &mut UiState,
-    headset: &dyn Headset,
-    pending_since: &mut Option<Instant>,
-    last_change: &mut Option<Instant>,
-) {
-    writer.flush(state, headset);
-    *pending_since = None;
-    *last_change = None;
-}
-
 /// Headset backend that can be replaced when the picker selects another device.
 trait Backend: Headset {
     fn reconnect(&mut self, mode: Mode, device: Option<DeviceId>);
@@ -509,6 +499,17 @@ impl EventLoop {
         }
     }
 
+    /// Flush queued sidetone changes and clear the debounce bookkeeping.
+    ///
+    /// Called before overlays take over the keyboard, after applying a saved
+    /// default sidetone, on idle status refreshes, when a debounced write is
+    /// due, and before quitting.
+    fn flush_pending(&mut self, state: &mut UiState, headset: &dyn Headset) {
+        self.writer.flush(state, headset);
+        self.pending_since = None;
+        self.last_change = None;
+    }
+
     fn draw(&self, frame: &mut Frame, state: &UiState, keys: &KeyConfig) {
         draw_overlay(frame, state, keys, &self.overlay);
     }
@@ -537,11 +538,10 @@ impl EventLoop {
                         self.last_refresh = Instant::now();
                     }
                     EditorOutcome::Save(config) => {
-                        let path = config::config_path(state.mode);
                         let default_changed =
                             active.original.default_sidetone != config.default_sidetone;
 
-                        match config::save_to_path(&path, &config) {
+                        match config::save_to_path(paths.config, &config) {
                             Ok(()) => {
                                 *keys = config.keys.clone();
                                 app::apply_saved_config(state, &config);
@@ -556,13 +556,7 @@ impl EventLoop {
                                         &mut self.writer,
                                         config.default_sidetone,
                                     );
-                                    flush_before_overlay(
-                                        &mut self.writer,
-                                        state,
-                                        &*headset,
-                                        &mut self.pending_since,
-                                        &mut self.last_change,
-                                    );
+                                    self.flush_pending(state, &*headset);
 
                                     if let Err(err) = app::save_sidetone_state(
                                         paths.level,
@@ -613,9 +607,8 @@ impl EventLoop {
                         self.last_refresh = Instant::now();
                     }
                     PickerOutcome::Select(id) => {
-                        let config_path = config::config_path(state.mode);
                         let (new_config, config_error) =
-                            config::persist_device_selection(&config_path, id);
+                            config::persist_device_selection(paths.config, id);
 
                         headset.reconnect(state.mode, Some(id));
 
@@ -709,13 +702,7 @@ impl EventLoop {
         if action == Action::None && self.last_refresh.elapsed() >= STATUS_REFRESH {
             // A pending write must reach the device before a read could
             // overwrite the level shown locally.
-            flush_before_overlay(
-                &mut self.writer,
-                state,
-                &*headset,
-                &mut self.pending_since,
-                &mut self.last_change,
-            );
+            self.flush_pending(state, &*headset);
 
             let before = state.sidetone;
             app::apply_status(state, headset.status());
@@ -734,7 +721,7 @@ impl EventLoop {
 
         match app::apply_action(action, state, &mut self.writer) {
             Outcome::Quit => {
-                self.writer.flush(state, &*headset);
+                self.flush_pending(state, &*headset);
 
                 if state.sidetone != before {
                     remember_sidetone(state, paths);
@@ -745,33 +732,16 @@ impl EventLoop {
             Outcome::OpenConfig => {
                 // Make queued changes visible before the modal opens; nothing
                 // can flush while the modal owns the keyboard.
-                flush_before_overlay(
-                    &mut self.writer,
-                    state,
-                    &*headset,
-                    &mut self.pending_since,
-                    &mut self.last_change,
-                );
-                self.overlay = Overlay::Config(ConfigEditor::new(config::load(state.mode)));
+                self.flush_pending(state, &*headset);
+                self.overlay =
+                    Overlay::Config(ConfigEditor::new(config::load_or_create(paths.config)));
             }
             Outcome::OpenDevice => {
-                flush_before_overlay(
-                    &mut self.writer,
-                    state,
-                    &*headset,
-                    &mut self.pending_since,
-                    &mut self.last_change,
-                );
+                self.flush_pending(state, &*headset);
                 self.overlay = Overlay::Device(DeviceEditor::from_state(state));
             }
             Outcome::OpenPicker => {
-                flush_before_overlay(
-                    &mut self.writer,
-                    state,
-                    &*headset,
-                    &mut self.pending_since,
-                    &mut self.last_change,
-                );
+                self.flush_pending(state, &*headset);
                 let mut new_picker = DevicePicker::new(Vec::new(), state.device_id);
                 match headset.devices() {
                     Ok(entries) => new_picker.entries = entries,
@@ -780,13 +750,7 @@ impl EventLoop {
                 self.overlay = Overlay::Picker(new_picker);
             }
             Outcome::OpenHelp => {
-                flush_before_overlay(
-                    &mut self.writer,
-                    state,
-                    &*headset,
-                    &mut self.pending_since,
-                    &mut self.last_change,
-                );
+                self.flush_pending(state, &*headset);
                 self.overlay = Overlay::Help;
             }
         }
@@ -806,9 +770,7 @@ impl EventLoop {
             let first = self.pending_since.unwrap_or(now);
             let last = self.last_change.unwrap_or(now);
             if app::write_due(first, last, now) {
-                self.writer.flush(state, &*headset);
-                self.pending_since = None;
-                self.last_change = None;
+                self.flush_pending(state, &*headset);
             }
         }
 
@@ -865,6 +827,7 @@ mod tests {
     }
 
     struct TestPaths {
+        config: PathBuf,
         level: PathBuf,
         state: PathBuf,
         lights: PathBuf,
@@ -874,6 +837,7 @@ mod tests {
     impl TestPaths {
         fn new(dir: &Path) -> Self {
             Self {
+                config: config::config_path_in(dir, Mode::Normal),
                 level: config::level_path_in(dir, Mode::Normal),
                 state: config::state_path_in(dir, Mode::Normal),
                 lights: config::lights_state_path_in(dir, Mode::Normal),
@@ -883,6 +847,7 @@ mod tests {
 
         fn cache(&self) -> CachePaths<'_> {
             CachePaths {
+                config: &self.config,
                 level: &self.level,
                 state: &self.state,
                 lights: &self.lights,
