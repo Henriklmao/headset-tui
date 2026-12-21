@@ -133,11 +133,12 @@ pub fn draw_with_modal(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, None, None);
+    draw_with_overlays(f, state, keys, editor, None, None, None);
 }
 
 /// Draw the main screen with the optional configuration modal and help
 /// overlay.
+#[allow(dead_code)]
 pub fn draw_with_help(
     f: &mut Frame,
     state: &UiState,
@@ -145,7 +146,18 @@ pub fn draw_with_help(
     editor: Option<&ConfigEditor>,
     show_help: bool,
 ) {
-    draw_with_overlays(f, state, keys, editor, show_help, None, None);
+    draw_with_overlays(f, state, keys, editor, show_help.then_some(0), None, None);
+}
+
+/// Draw the main screen with the help overlay at a saved scroll offset.
+pub fn draw_with_help_scroll(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    scroll: usize,
+) {
+    draw_with_overlays(f, state, keys, editor, Some(scroll), None, None);
 }
 
 /// Draw the main screen with the optional device controls modal.
@@ -156,7 +168,7 @@ pub fn draw_with_device(
     editor: Option<&ConfigEditor>,
     device: Option<&DeviceEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, device, None);
+    draw_with_overlays(f, state, keys, editor, None, device, None);
 }
 
 /// Draw the main screen with the headset picker modal.
@@ -166,7 +178,7 @@ pub fn draw_with_picker(
     keys: &KeyConfig,
     picker: Option<&DevicePicker>,
 ) {
-    draw_with_overlays(f, state, keys, None, false, None, picker);
+    draw_with_overlays(f, state, keys, None, None, None, picker);
 }
 
 fn draw_with_overlays(
@@ -174,7 +186,7 @@ fn draw_with_overlays(
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
-    show_help: bool,
+    help_scroll: Option<usize>,
     device: Option<&DeviceEditor>,
     picker: Option<&DevicePicker>,
 ) {
@@ -385,8 +397,8 @@ fn draw_with_overlays(
 
     footer::draw_footer(f, chunks[3], &footer_lines);
 
-    if show_help {
-        help::draw_help_overlay(f, keys, &state.presets);
+    if let Some(scroll) = help_scroll {
+        help::draw_help_overlay(f, keys, &state.presets, scroll);
     }
 
     if let Some(editor) = editor {
@@ -405,6 +417,11 @@ fn draw_with_overlays(
 /// Lines rendered inside the key help overlay.
 pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
     help::help_overlay_lines(keys, presets)
+}
+
+/// Number of help overlay lines visible at `terminal_height`.
+pub fn help_visible_lines(total: usize, terminal_height: u16) -> usize {
+    help::visible_help_lines(total, terminal_height)
 }
 
 #[cfg(test)]
@@ -506,10 +523,20 @@ pub(crate) mod tests {
         width: u16,
         height: u16,
     ) -> String {
+        render_with_help_scroll(state, keys, width, height, 0)
+    }
+
+    pub(crate) fn render_with_help_scroll(
+        state: &UiState,
+        keys: &KeyConfig,
+        width: u16,
+        height: u16,
+        scroll: usize,
+    ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
-            .draw(|frame| draw_with_help(frame, state, keys, None, true))
+            .draw(|frame| draw_with_help_scroll(frame, state, keys, None, scroll))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())

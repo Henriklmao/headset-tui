@@ -449,10 +449,16 @@ fn handle_device_outcome(
     }
 }
 
+/// Scroll position of the open help overlay.
+#[derive(Default)]
+struct HelpState {
+    scroll: usize,
+}
+
 /// Active modal or overlay above the main screen.
 enum Overlay {
     None,
-    Help,
+    Help(HelpState),
     Config(ConfigEditor),
     Device(DeviceEditor),
     Picker(DevicePicker),
@@ -461,7 +467,9 @@ enum Overlay {
 fn draw_overlay(frame: &mut Frame, state: &UiState, keys: &KeyConfig, overlay: &Overlay) {
     match overlay {
         Overlay::None => ui::draw_with_modal(frame, state, keys, None),
-        Overlay::Help => ui::draw_with_help(frame, state, keys, None, true),
+        Overlay::Help(help) => {
+            ui::draw_with_help_scroll(frame, state, keys, None, help.scroll);
+        }
         Overlay::Config(editor) => ui::draw_with_modal(frame, state, keys, Some(editor)),
         Overlay::Device(editor) => ui::draw_with_device(frame, state, keys, None, Some(editor)),
         Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker)),
@@ -486,6 +494,7 @@ struct EventLoop {
     pending_since: Option<Instant>,
     last_change: Option<Instant>,
     last_refresh: Instant,
+    terminal_size: (u16, u16),
 }
 
 impl EventLoop {
@@ -496,6 +505,7 @@ impl EventLoop {
             pending_since: None,
             last_change: None,
             last_refresh: Instant::now(),
+            terminal_size: (120, 24),
         }
     }
 
@@ -510,7 +520,9 @@ impl EventLoop {
         self.last_change = None;
     }
 
-    fn draw(&self, frame: &mut Frame, state: &UiState, keys: &KeyConfig) {
+    fn draw(&mut self, frame: &mut Frame, state: &UiState, keys: &KeyConfig) {
+        let area = frame.area();
+        self.terminal_size = (area.width, area.height);
         draw_overlay(frame, state, keys, &self.overlay);
     }
 
@@ -524,6 +536,7 @@ impl EventLoop {
         paths: &CachePaths<'_>,
         device_states: &mut app::DeviceStates,
     ) -> bool {
+        let terminal_height = self.terminal_size.1;
         match &mut self.overlay {
             Overlay::Config(active) => {
                 let outcome = match key {
@@ -679,14 +692,29 @@ impl EventLoop {
 
                 return false;
             }
-            Overlay::Help => {
-                // The help overlay owns the keyboard while open: only the
-                // closing keys have an effect, everything else is ignored.
-                if let Some(key) = key
-                    && input::help_overlay_closes(key, keys)
-                {
-                    self.overlay = Overlay::None;
-                    self.last_refresh = Instant::now();
+            Overlay::Help(help) => {
+                // The help overlay owns the keyboard while open: closing
+                // keys and scrolling have an effect, everything else is
+                // ignored.
+                if let Some(key) = key {
+                    if input::help_overlay_closes(key, keys) {
+                        self.overlay = Overlay::None;
+                        self.last_refresh = Instant::now();
+                    } else if let Some(action) = input::help_overlay_scroll(key) {
+                        let total = ui::help_overlay_lines(keys, &state.presets).len();
+                        let visible = ui::help_visible_lines(total, terminal_height).max(1);
+                        let max_scroll = total.saturating_sub(visible);
+                        help.scroll = match action {
+                            input::HelpScrollAction::Up => help.scroll.saturating_sub(1),
+                            input::HelpScrollAction::Down => {
+                                (help.scroll.saturating_add(1)).min(max_scroll)
+                            }
+                            input::HelpScrollAction::PageUp => help.scroll.saturating_sub(visible),
+                            input::HelpScrollAction::PageDown => {
+                                (help.scroll.saturating_add(visible)).min(max_scroll)
+                            }
+                        };
+                    }
                 }
                 return false;
             }
@@ -751,7 +779,7 @@ impl EventLoop {
             }
             Outcome::OpenHelp => {
                 self.flush_pending(state, &*headset);
-                self.overlay = Overlay::Help;
+                self.overlay = Overlay::Help(HelpState::default());
             }
         }
 
@@ -1047,7 +1075,7 @@ mod tests {
         assert_eq!(state.sidetone, 50);
         assert!(matches!(events.overlay, Overlay::Picker(_)));
 
-        events.overlay = Overlay::Help;
+        events.overlay = Overlay::Help(HelpState::default());
         assert!(!events.handle_key(
             Some(key(KeyCode::Char('a'))),
             &mut keys,
@@ -1057,7 +1085,7 @@ mod tests {
             &mut device_states,
         ));
         assert_eq!(state.sidetone, 50);
-        assert!(matches!(events.overlay, Overlay::Help));
+        assert!(matches!(events.overlay, Overlay::Help(_)));
     }
 
     #[test]
@@ -1104,7 +1132,7 @@ mod tests {
         );
         assert!(matches!(events.overlay, Overlay::None));
 
-        events.overlay = Overlay::Help;
+        events.overlay = Overlay::Help(HelpState::default());
         events.handle_key(
             Some(key(KeyCode::Esc)),
             &mut keys,
@@ -1136,7 +1164,7 @@ mod tests {
             &paths,
             &mut device_states,
         );
-        assert!(matches!(events.overlay, Overlay::Help));
+        assert!(matches!(events.overlay, Overlay::Help(_)));
 
         events.handle_key(
             Some(key(KeyCode::Char('m'))),
@@ -1146,7 +1174,7 @@ mod tests {
             &paths,
             &mut device_states,
         );
-        assert!(matches!(events.overlay, Overlay::Help));
+        assert!(matches!(events.overlay, Overlay::Help(_)));
 
         events.handle_key(
             Some(key(KeyCode::Esc)),
@@ -1168,6 +1196,158 @@ mod tests {
         );
         assert_eq!(state.sidetone, 49);
     }
+    #[test]
+    fn help_overlay_scrolls_clamps_and_resets_when_reopened() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+        events.terminal_size = (80, 16);
+
+        let press = |events: &mut EventLoop,
+                     key: KeyEvent,
+                     keys: &mut KeyConfig,
+                     state: &mut UiState,
+                     headset: &mut MockHeadset,
+                     device_states: &mut app::DeviceStates|
+         -> bool {
+            events.handle_key(Some(key), keys, state, headset, &paths, device_states)
+        };
+        let scroll = |events: &EventLoop| match &events.overlay {
+            Overlay::Help(help) => help.scroll,
+            _ => panic!("expected help overlay"),
+        };
+
+        assert!(!press(
+            &mut events,
+            key(KeyCode::Char('?')),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states
+        ));
+        assert_eq!(scroll(&events), 0);
+
+        press(
+            &mut events,
+            key(KeyCode::Down),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 1);
+        press(
+            &mut events,
+            key(KeyCode::Up),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 0);
+        press(
+            &mut events,
+            key(KeyCode::Up),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 0);
+
+        press(
+            &mut events,
+            key(KeyCode::PageDown),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 9);
+        press(
+            &mut events,
+            key(KeyCode::Down),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 9);
+        press(
+            &mut events,
+            key(KeyCode::PageUp),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 0);
+
+        // Scrolling and ignored keys must not quit or change the sidetone.
+        let before = state.sidetone;
+        for ignored in [
+            key(KeyCode::Char('q')),
+            key(KeyCode::Char('a')),
+            key(KeyCode::Left),
+        ] {
+            assert!(!press(
+                &mut events,
+                ignored,
+                &mut keys,
+                &mut state,
+                &mut headset,
+                &mut device_states
+            ));
+            assert_eq!(state.sidetone, before);
+            assert!(matches!(events.overlay, Overlay::Help(_)));
+        }
+
+        press(
+            &mut events,
+            key(KeyCode::Down),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 1);
+        assert!(!press(
+            &mut events,
+            key(KeyCode::Esc),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states
+        ));
+        assert!(matches!(events.overlay, Overlay::None));
+
+        press(
+            &mut events,
+            key(KeyCode::Char('?')),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::Help(_)));
+        assert_eq!(scroll(&events), 0);
+
+        assert!(!press(
+            &mut events,
+            key(KeyCode::Enter),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states
+        ));
+        assert!(matches!(events.overlay, Overlay::None));
+    }
+
     #[test]
     fn main_keys_open_device_and_config_overlays() {
         let mut keys = KeyConfig::default();
