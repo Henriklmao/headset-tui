@@ -850,3 +850,157 @@ fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
         state.last_error = Some(format!("could not save sidetone state: {err}"));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headset::mock::MockHeadset;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    impl Backend for MockHeadset {
+        fn reconnect(&mut self, _mode: Mode, _device: Option<DeviceId>) {}
+    }
+
+    struct TestPaths {
+        level: PathBuf,
+        state: PathBuf,
+        lights: PathBuf,
+        device_state: PathBuf,
+    }
+
+    impl TestPaths {
+        fn new(dir: &Path) -> Self {
+            Self {
+                level: config::level_path_in(dir, Mode::Normal),
+                state: config::state_path_in(dir, Mode::Normal),
+                lights: config::lights_state_path_in(dir, Mode::Normal),
+                device_state: config::device_state_path_in(dir, Mode::Normal),
+            }
+        }
+
+        fn cache(&self) -> CachePaths<'_> {
+            CachePaths {
+                level: &self.level,
+                state: &self.state,
+                lights: &self.lights,
+                device_state: &self.device_state,
+            }
+        }
+    }
+
+    fn state() -> UiState {
+        let mut state = UiState::new(50, Mode::Normal);
+        state.device_id = Some(DeviceId::new(0xf00b, 0xa00c));
+        state.has_sidetone = true;
+        state
+    }
+
+    #[test]
+    fn device_write_success_updates_editor_state_and_cache() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let headset = MockHeadset::available();
+        let mut state = state();
+        state.last_error = Some("old error".to_string());
+        let mut device_states = app::DeviceStates::default();
+        let mut editor = DeviceEditor::from_state(&state);
+        editor.lights_on = false;
+        editor.message = Some("old message".to_string());
+
+        let close = handle_device_outcome(
+            DeviceOutcome::SetLights(true),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(!close);
+        assert!(editor.lights_on);
+        assert!(state.lights_on);
+        assert_eq!(state.device_state.lights_on, Some(true));
+        assert_eq!(editor.message, None);
+        assert_eq!(state.last_error, None);
+        assert_eq!(*headset.lights_calls.borrow(), vec![true]);
+        assert_eq!(
+            device_states.get(state.device_id).and_then(|s| s.lights_on),
+            Some(true)
+        );
+        assert!(paths.device_state.exists());
+    }
+
+    #[test]
+    fn device_volume_write_updates_editor_and_clears_reported_volume() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let headset = MockHeadset::available();
+        let mut state = state();
+        state.reported_volume = Some(30);
+        let mut device_states = app::DeviceStates::default();
+        let mut editor = DeviceEditor::from_state(&state);
+
+        let close = handle_device_outcome(
+            DeviceOutcome::SetVolume(80),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(!close);
+        assert_eq!(editor.volume, 80);
+        assert_eq!(state.reported_volume, None);
+        assert_eq!(state.device_state.volume, Some(80));
+        assert_eq!(*headset.volume_calls.borrow(), vec![80]);
+    }
+
+    #[test]
+    fn device_write_failure_keeps_editor_and_cache_and_sets_messages() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut headset = MockHeadset::available();
+        headset.fail_set = true;
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        device_states.entry(state.device_id).volume = Some(40);
+        state.device_state = device_states
+            .get(state.device_id)
+            .cloned()
+            .unwrap_or_default();
+        app::save_device_states(paths.device_state, &device_states).unwrap();
+        let cache_before = std::fs::read(paths.device_state).unwrap();
+        let mut editor = DeviceEditor::from_state(&state);
+
+        let close = handle_device_outcome(
+            DeviceOutcome::SetVolume(80),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(!close);
+        assert_eq!(editor.volume, 40);
+        assert_eq!(state.device_state.volume, Some(40));
+        assert_eq!(
+            device_states.get(state.device_id).and_then(|s| s.volume),
+            Some(40)
+        );
+        assert_eq!(std::fs::read(paths.device_state).unwrap(), cache_before);
+        assert_eq!(editor.message, state.last_error);
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("headsetcontrol"))
+        );
+        assert_eq!(*headset.volume_calls.borrow(), vec![80]);
+    }
+}
