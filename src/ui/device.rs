@@ -74,11 +74,15 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     let lines = match editor.view() {
         DeviceView::List => device_list_lines(inner, editor, &rows, message, message_lines),
         DeviceView::EqualizerCurve(custom) => {
-            super::custom_equalizer_lines(inner, editor, custom, message, message_lines)
+            super::equalizer::custom_equalizer_lines(inner, editor, custom, message, message_lines)
         }
-        DeviceView::Parametric(param) => {
-            super::parametric_equalizer_lines(inner, editor, param, message, message_lines)
-        }
+        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(
+            inner,
+            editor,
+            param,
+            message,
+            message_lines,
+        ),
         DeviceView::AncButtonModes(_) => unreachable!("handled above"),
     };
 
