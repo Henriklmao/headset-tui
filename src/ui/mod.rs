@@ -414,9 +414,14 @@ fn draw_with_overlays(
     }
 }
 
-/// Lines rendered inside the key help overlay.
+/// Logical lines of the key help overlay before width-aware wrapping.
 pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
     help::help_overlay_lines(keys, presets)
+}
+
+/// Number of wrapped help overlay lines at `terminal_width`.
+pub fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize {
+    help::wrapped_help_line_count(keys, presets, terminal_width)
 }
 
 /// Number of help overlay lines visible at `terminal_height`.

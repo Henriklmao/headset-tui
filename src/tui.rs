@@ -536,7 +536,7 @@ impl EventLoop {
         paths: &CachePaths<'_>,
         device_states: &mut app::DeviceStates,
     ) -> bool {
-        let terminal_height = self.terminal_size.1;
+        let (terminal_width, terminal_height) = self.terminal_size;
         match &mut self.overlay {
             Overlay::Config(active) => {
                 let outcome = match key {
@@ -701,7 +701,8 @@ impl EventLoop {
                         self.overlay = Overlay::None;
                         self.last_refresh = Instant::now();
                     } else if let Some(action) = input::help_overlay_scroll(key) {
-                        let total = ui::help_overlay_lines(keys, &state.presets).len();
+                        let total =
+                            ui::help_overlay_line_count(keys, &state.presets, terminal_width);
                         let visible = ui::help_visible_lines(total, terminal_height).max(1);
                         let max_scroll = total.saturating_sub(visible);
                         help.scroll = match action {

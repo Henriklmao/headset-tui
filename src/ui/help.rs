@@ -7,9 +7,9 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::modal::ModalFrame;
+use super::modal::{ModalFrame, wrap_message};
 
-/// Lines rendered inside the key help overlay.
+/// Logical lines inside the key help overlay before width-aware wrapping.
 pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
     let preset_values = format_presets(&presets.map(|value| value.min(SIDETONE_MAX)));
     let mut lines = vec![
@@ -29,11 +29,51 @@ pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<Str
     lines
         .push("Footer shows primary/configured keys only. Fixed aliases: h/j/k/l, -/+".to_string());
     lines.push("Config: Enter captures a key, Esc cancels, duplicates swap.".to_string());
-    lines.push(
-        "Esc quits main screen. Esc / ? / Enter close overlay. Alt/Super unsupported.".to_string(),
-    );
+    lines.push("Esc quits main screen. Esc/?/Enter closes. Alt/Super unsupported.".to_string());
 
     lines
+}
+
+fn is_help_heading(line: &str) -> bool {
+    line.starts_with("Fixed shortcuts") || line.starts_with("Configured bindings")
+}
+
+struct HelpLayout {
+    max_width: u16,
+    entries: Vec<(String, bool)>,
+}
+
+fn help_layout(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> HelpLayout {
+    let logical = super::help_overlay_lines(keys, presets);
+    let content_width = logical
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let content_width = u16::try_from(content_width).unwrap_or(u16::MAX);
+    let max_width = content_width.saturating_add(4).max(44);
+    let modal_width = terminal_width.saturating_sub(4).min(max_width);
+    let inner_width = usize::from(modal_width.saturating_sub(2)).max(1);
+
+    let entries = logical
+        .into_iter()
+        .flat_map(|line| {
+            let heading = is_help_heading(&line);
+            wrap_message(&line, inner_width)
+                .into_iter()
+                .map(move |text| (text, heading))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    HelpLayout { max_width, entries }
+}
+
+pub(super) fn wrapped_help_line_count(
+    keys: &KeyConfig,
+    presets: &[u8; 5],
+    terminal_width: u16,
+) -> usize {
+    help_layout(keys, presets, terminal_width).entries.len()
 }
 
 /// Number of help lines visible at `terminal_height`.
@@ -52,21 +92,16 @@ pub(super) fn visible_help_lines(total: usize, terminal_height: u16) -> usize {
 /// Draw the key help overlay centered over the main screen.
 pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5], scroll: usize) {
     let area = f.area();
-    let lines = super::help_overlay_lines(keys, presets);
-    let total = lines.len();
-    let content_width = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0) as u16;
-    let max_width = (content_width + 4).max(44);
+    let layout = help_layout(keys, presets, area.width);
+    let entries = layout.entries;
+    let total = entries.len();
     let scrollable = total > usize::from(area.height.saturating_sub(2));
     let desired_height = if scrollable {
         area.height
     } else {
         (total as u16).saturating_add(2)
     };
-    let modal = ModalFrame::new(area, max_width, desired_height, " Key help ");
+    let modal = ModalFrame::new(area, layout.max_width, desired_height, " Key help ");
     let inner = modal.render(f);
 
     let visible = visible_help_lines(total, area.height).max(1);
@@ -77,10 +112,10 @@ pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 
     let heading = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
-    let mut text: Vec<Line> = lines[scroll..end]
+    let mut text: Vec<Line> = entries[scroll..end]
         .iter()
-        .map(|line| {
-            if line.starts_with("Fixed shortcuts") || line.starts_with("Configured bindings") {
+        .map(|(line, is_heading)| {
+            if *is_heading {
                 Line::from(Span::styled(line.clone(), heading))
             } else {
                 Line::from(line.clone())
@@ -102,6 +137,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 
 mod tests {
     use super::*;
     use crate::config::DEFAULT_PRESETS;
+    use crate::ui::help_overlay_line_count;
     use crate::ui::tests::{HEIGHT, WIDTH, ch, render_with_help, render_with_help_scroll, state};
 
     #[test]
@@ -129,7 +165,8 @@ mod tests {
             "captures a key",
             "duplicates swap",
             "Esc quits main screen",
-            "Esc / ? / Enter close overlay",
+            "Esc/?/Enter closes",
+            "Alt/Super unsupported",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -165,6 +202,7 @@ mod tests {
     #[test]
     fn help_overlay_scrolls_and_clamps_at_short_heights() {
         let keys = KeyConfig::default();
+        assert_eq!(help_overlay_line_count(&keys, &DEFAULT_PRESETS, 80), 22);
         let first_page = render_with_help_scroll(&state(), &keys, 80, 16, 0);
         assert!(first_page.contains("Fixed shortcuts"), "{first_page}");
         assert!(first_page.contains("1–13/22"), "{first_page}");
@@ -177,6 +215,8 @@ mod tests {
         assert!(last_page.contains("Quit the application"), "{last_page}");
         assert!(last_page.contains("10–22/22"), "{last_page}");
         assert!(last_page.contains("Esc quits main screen"), "{last_page}");
+        assert!(last_page.contains("Esc/?/Enter closes"), "{last_page}");
+        assert!(last_page.contains("Alt/Super unsupported."), "{last_page}");
         assert!(!last_page.contains("Fixed shortcuts"), "{last_page}");
         assert!(!last_page.contains("Configured bindings"), "{last_page}");
 
@@ -190,6 +230,39 @@ mod tests {
 
         let middle = render_with_help_scroll(&state(), &keys, 80, 16, 3);
         assert!(middle.contains("4–16/22"), "{middle}");
+    }
+
+    #[test]
+    fn help_overlay_wraps_long_lines_at_narrow_widths() {
+        let keys = KeyConfig::default();
+        let logical = help_overlay_lines(&keys, &DEFAULT_PRESETS);
+
+        for width in [40, 60] {
+            let layout = help_layout(&keys, &DEFAULT_PRESETS, width);
+            let modal_width = width.saturating_sub(4).min(layout.max_width);
+            let inner_width = usize::from(modal_width.saturating_sub(2)).max(1);
+            assert!(
+                layout.entries.len() > logical.len(),
+                "expected extra wrapped rows at width {width}"
+            );
+            for (line, _) in &layout.entries {
+                assert!(
+                    line.chars().count() <= inner_width,
+                    "width {width}, inner {inner_width}, line {line:?}"
+                );
+            }
+            let wrapped: String = layout
+                .entries
+                .iter()
+                .map(|(line, _)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("")
+                .replace(' ', "");
+            let original = logical.join("").replace(' ', "");
+            assert_eq!(wrapped, original, "width {width}");
+        }
+        assert_eq!(help_overlay_line_count(&keys, &DEFAULT_PRESETS, 80), 22);
+        assert_eq!(help_overlay_line_count(&keys, &DEFAULT_PRESETS, 120), 22);
     }
 
     #[test]
@@ -245,10 +318,25 @@ mod tests {
 
     #[test]
     fn help_overlay_renders_in_a_small_terminal() {
-        let rendered = render_with_help(&state(), &KeyConfig::default(), 40, 16);
+        let keys = KeyConfig::default();
+        let total = help_overlay_line_count(&keys, &DEFAULT_PRESETS, 40);
+        let visible = visible_help_lines(total, 16);
+        let max_scroll = total.saturating_sub(visible);
+        assert!(total > 22, "narrow help should wrap to extra rows");
 
-        assert!(rendered.contains("Key help"));
-        assert!(rendered.contains("Fixed shortcuts"));
-        assert!(rendered.contains("1–13/22"));
+        let first = render_with_help(&state(), &keys, 40, 16);
+        assert!(first.contains("Key help"));
+        assert!(first.contains("Fixed shortcuts"));
+        assert!(first.contains(&format!("1–{visible}/{total}")), "{first}");
+
+        let last = render_with_help_scroll(&state(), &keys, 40, 16, max_scroll);
+        assert!(
+            last.contains(&format!("{}–{total}/{total}", max_scroll + 1)),
+            "{last}"
+        );
+        assert!(last.contains("Esc/?/Enter"), "{last}");
+        assert!(last.contains("closes."), "{last}");
+        assert!(last.contains("Alt/Super"), "{last}");
+        assert!(last.contains("unsupported."), "{last}");
     }
 }
