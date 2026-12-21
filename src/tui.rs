@@ -14,8 +14,8 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -445,6 +445,38 @@ fn handle_device_outcome(
     }
 }
 
+/// Active modal or overlay above the main screen.
+enum Overlay {
+    None,
+    Help,
+    Config(ConfigEditor),
+    Device(DeviceEditor),
+    Picker(DevicePicker),
+}
+
+fn draw_overlay(frame: &mut Frame, state: &UiState, keys: &KeyConfig, overlay: &Overlay) {
+    match overlay {
+        Overlay::None => ui::draw_with_modal(frame, state, keys, None),
+        Overlay::Help => ui::draw_with_help(frame, state, keys, None, true),
+        Overlay::Config(editor) => ui::draw_with_modal(frame, state, keys, Some(editor)),
+        Overlay::Device(editor) => ui::draw_with_device(frame, state, keys, None, Some(editor)),
+        Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker)),
+    }
+}
+
+/// Flush queued sidetone changes before a modal takes over the keyboard.
+fn flush_before_overlay(
+    writer: &mut app::SidetoneWriter,
+    state: &mut UiState,
+    headset: &dyn Headset,
+    pending_since: &mut Option<Instant>,
+    last_change: &mut Option<Instant>,
+) {
+    writer.flush(state, headset);
+    *pending_since = None;
+    *last_change = None;
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     keys: &mut KeyConfig,
@@ -454,26 +486,13 @@ fn run_app(
     device_states: &mut app::DeviceStates,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_refresh = Instant::now();
-    let mut editor: Option<ConfigEditor> = None;
-    let mut device_editor: Option<DeviceEditor> = None;
-    let mut picker: Option<DevicePicker> = None;
-    let mut help_open = false;
+    let mut overlay = Overlay::None;
     let mut writer = app::SidetoneWriter::new(state.sidetone);
     let mut pending_since: Option<Instant> = None;
     let mut last_change: Option<Instant> = None;
 
     loop {
-        terminal.draw(|frame| {
-            if help_open {
-                ui::draw_with_help(frame, state, keys, editor.as_ref(), true);
-            } else if device_editor.is_some() {
-                ui::draw_with_device(frame, state, keys, editor.as_ref(), device_editor.as_ref());
-            } else if picker.is_some() {
-                ui::draw_with_picker(frame, state, keys, picker.as_ref());
-            } else {
-                ui::draw_with_modal(frame, state, keys, editor.as_ref());
-            }
-        })?;
+        terminal.draw(|frame| draw_overlay(frame, state, keys, &overlay))?;
 
         let poll_timeout = if writer.has_pending() {
             Duration::from_millis(25)
@@ -482,181 +501,181 @@ fn run_app(
         };
         let key = input::poll_key(poll_timeout);
 
-        // While the modal is open it owns the keyboard.
-        if editor.is_some() {
-            let outcome = match (editor.as_mut(), key) {
-                (Some(active), Some(key)) => active.handle_key(key),
-                _ => EditorOutcome::Continue,
-            };
+        match &mut overlay {
+            Overlay::Config(active) => {
+                let outcome = match key {
+                    Some(key) => active.handle_key(key),
+                    None => EditorOutcome::Continue,
+                };
 
-            match outcome {
-                EditorOutcome::Continue => {}
-                EditorOutcome::Cancel => {
-                    editor = None;
-                    last_refresh = Instant::now();
-                }
-                EditorOutcome::Save(config) => {
-                    let path = config::config_path(state.mode);
+                match outcome {
+                    EditorOutcome::Continue => {}
+                    EditorOutcome::Cancel => {
+                        overlay = Overlay::None;
+                        last_refresh = Instant::now();
+                    }
+                    EditorOutcome::Save(config) => {
+                        let path = config::config_path(state.mode);
+                        let default_changed =
+                            active.original.default_sidetone != config.default_sidetone;
 
-                    match config::save_to_path(&path, &config) {
-                        Ok(()) => {
-                            let default_changed = editor
-                                .as_ref()
-                                .map(|active| {
-                                    active.original.default_sidetone != config.default_sidetone
-                                })
-                                .unwrap_or(false);
+                        match config::save_to_path(&path, &config) {
+                            Ok(()) => {
+                                *keys = config.keys.clone();
+                                app::apply_saved_config(state, &config);
+                                overlay = Overlay::None;
 
-                            *keys = config.keys.clone();
-                            app::apply_saved_config(state, &config);
-                            editor = None;
+                                // A changed default is an explicit choice, so make
+                                // it visible immediately instead of only on the
+                                // next start. This includes 0 (sidetone off).
+                                if default_changed && state.has_sidetone {
+                                    app::set_sidetone_level(
+                                        state,
+                                        &mut writer,
+                                        config.default_sidetone,
+                                    );
+                                    flush_before_overlay(
+                                        &mut writer,
+                                        state,
+                                        &*headset,
+                                        &mut pending_since,
+                                        &mut last_change,
+                                    );
 
-                            // A changed default is an explicit choice, so make
-                            // it visible immediately instead of only on the
-                            // next start. This includes 0 (sidetone off).
-                            if default_changed && state.has_sidetone {
-                                app::set_sidetone_level(
-                                    state,
-                                    &mut writer,
-                                    config.default_sidetone,
-                                );
-                                writer.flush(state, &*headset);
-                                pending_since = None;
-                                last_change = None;
-
-                                if let Err(err) = app::save_sidetone_state(
-                                    paths.level,
-                                    paths.state,
-                                    state.sidetone,
-                                ) {
-                                    state.last_error =
-                                        Some(format!("could not save sidetone state: {err}"));
+                                    if let Err(err) = app::save_sidetone_state(
+                                        paths.level,
+                                        paths.state,
+                                        state.sidetone,
+                                    ) {
+                                        state.last_error =
+                                            Some(format!("could not save sidetone state: {err}"));
+                                    }
                                 }
-                            }
 
-                            last_refresh = Instant::now();
-                        }
-                        Err(err) => {
-                            if let Some(active) = editor.as_mut() {
+                                last_refresh = Instant::now();
+                            }
+                            Err(err) => {
                                 active.message = Some(format!("Could not save: {err}"));
                             }
                         }
                     }
                 }
+
+                continue;
             }
-
-            continue;
-        }
-
-        // The device controls modal owns the keyboard like the config modal.
-        // Status refreshes are paused until it closes.
-        if device_editor.is_some() {
-            let outcome = match (device_editor.as_mut(), key) {
-                (Some(active), Some(key)) => active.handle_key(key),
-                _ => DeviceOutcome::Continue,
-            };
-
-            let mut close = false;
-            if let Some(active) = device_editor.as_mut() {
-                close =
+            Overlay::Device(active) => {
+                let outcome = match key {
+                    Some(key) => active.handle_key(key),
+                    None => DeviceOutcome::Continue,
+                };
+                let close =
                     handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
-            }
 
-            if close {
-                device_editor = None;
-                last_refresh = Instant::now();
-            }
-
-            continue;
-        }
-
-        // The headset picker owns the keyboard and pauses status refreshes.
-        if picker.is_some() {
-            let outcome = match (picker.as_mut(), key) {
-                (Some(active), Some(key)) => active.handle_key(key),
-                _ => PickerOutcome::Continue,
-            };
-
-            match outcome {
-                PickerOutcome::Continue => {}
-                PickerOutcome::Cancel => {
-                    picker = None;
+                if close {
+                    overlay = Overlay::None;
                     last_refresh = Instant::now();
                 }
-                PickerOutcome::Select(id) => {
-                    let config_path = config::config_path(state.mode);
-                    let (new_config, config_error) =
-                        config::persist_device_selection(&config_path, id);
 
-                    *headset = HeadsetControl::with_device(state.mode, Some(id));
+                continue;
+            }
+            Overlay::Picker(active) => {
+                let outcome = match key {
+                    Some(key) => active.handle_key(key),
+                    None => PickerOutcome::Continue,
+                };
 
-                    let saved = app::saved_level(paths.level);
-                    let status = headset.status();
-                    let reported = status
-                        .as_ref()
-                        .ok()
-                        .and_then(|status| status.sidetone_level);
-                    let initial = app::initial_level(reported, saved, new_config.default_sidetone);
-                    state.sidetone = initial;
-                    match &status {
-                        Ok(_) => state.last_error = None,
-                        Err(err) => state.last_error = Some(err.to_string()),
+                match outcome {
+                    PickerOutcome::Continue => {}
+                    PickerOutcome::Cancel => {
+                        overlay = Overlay::None;
+                        last_refresh = Instant::now();
                     }
-                    app::apply_status(state, status);
-                    apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
+                    PickerOutcome::Select(id) => {
+                        let config_path = config::config_path(state.mode);
+                        let (new_config, config_error) =
+                            config::persist_device_selection(&config_path, id);
 
-                    let (mut loaded_states, migrated) =
-                        app::load_device_states_migrating(paths.device_state, state.device_id);
-                    state.lights_on =
-                        app::apply_legacy_lights(&mut loaded_states, state.device_id, paths.lights);
-                    state.device_state = loaded_states
-                        .get(state.device_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let cache_error = if migrated {
-                        match app::save_device_states(paths.device_state, &loaded_states) {
-                            Ok(()) => None,
-                            Err(err) => Some(format!("could not save device state: {err}")),
+                        *headset = HeadsetControl::with_device(state.mode, Some(id));
+
+                        let saved = app::saved_level(paths.level);
+                        let status = headset.status();
+                        let reported = status
+                            .as_ref()
+                            .ok()
+                            .and_then(|status| status.sidetone_level);
+                        let initial =
+                            app::initial_level(reported, saved, new_config.default_sidetone);
+                        state.sidetone = initial;
+                        match &status {
+                            Ok(_) => state.last_error = None,
+                            Err(err) => state.last_error = Some(err.to_string()),
                         }
-                    } else {
-                        None
-                    };
-                    *device_states = loaded_states;
-                    writer.sync_baseline(state.sidetone);
-                    pending_since = None;
-                    last_change = None;
-                    last_refresh = Instant::now();
+                        app::apply_status(state, status);
+                        apply_startup_sidetone(
+                            &*headset,
+                            state,
+                            &new_config,
+                            paths,
+                            reported,
+                            saved,
+                        );
 
-                    let mut errors = Vec::new();
-                    if let Some(err) = config_error {
-                        errors.push(err);
-                    }
-                    if let Some(err) = cache_error {
-                        state.last_error = Some(err.clone());
-                        errors.push(err);
-                    }
-                    if errors.is_empty() {
-                        picker = None;
-                    } else if let Some(active) = picker.as_mut() {
-                        active.active = Some(id);
-                        active.message = Some(errors.join("; "));
+                        let (mut loaded_states, migrated) =
+                            app::load_device_states_migrating(paths.device_state, state.device_id);
+                        state.lights_on = app::apply_legacy_lights(
+                            &mut loaded_states,
+                            state.device_id,
+                            paths.lights,
+                        );
+                        state.device_state = loaded_states
+                            .get(state.device_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let cache_error = if migrated {
+                            match app::save_device_states(paths.device_state, &loaded_states) {
+                                Ok(()) => None,
+                                Err(err) => Some(format!("could not save device state: {err}")),
+                            }
+                        } else {
+                            None
+                        };
+                        *device_states = loaded_states;
+                        writer.sync_baseline(state.sidetone);
+                        pending_since = None;
+                        last_change = None;
+                        last_refresh = Instant::now();
+
+                        let mut errors = Vec::new();
+                        if let Some(err) = config_error {
+                            errors.push(err);
+                        }
+                        if let Some(err) = cache_error {
+                            state.last_error = Some(err.clone());
+                            errors.push(err);
+                        }
+                        if errors.is_empty() {
+                            overlay = Overlay::None;
+                        } else {
+                            active.active = Some(id);
+                            active.message = Some(errors.join("; "));
+                        }
                     }
                 }
-            }
 
-            continue;
-        }
-
-        // The help overlay owns the keyboard while open: only the closing
-        // keys have an effect, everything else is ignored.
-        if help_open {
-            if let Some(key) = key
-                && input::help_overlay_closes(key, keys)
-            {
-                help_open = false;
-                last_refresh = Instant::now();
+                continue;
             }
-            continue;
+            Overlay::Help => {
+                // The help overlay owns the keyboard while open: only the
+                // closing keys have an effect, everything else is ignored.
+                if let Some(key) = key
+                    && input::help_overlay_closes(key, keys)
+                {
+                    overlay = Overlay::None;
+                    last_refresh = Instant::now();
+                }
+                continue;
+            }
+            Overlay::None => {}
         }
 
         let action = key
@@ -668,9 +687,13 @@ fn run_app(
         if action == Action::None && last_refresh.elapsed() >= STATUS_REFRESH {
             // A pending write must reach the device before a read could
             // overwrite the level shown locally.
-            writer.flush(state, &*headset);
-            pending_since = None;
-            last_change = None;
+            flush_before_overlay(
+                &mut writer,
+                state,
+                &*headset,
+                &mut pending_since,
+                &mut last_change,
+            );
 
             let before = state.sidetone;
             app::apply_status(state, headset.status());
@@ -700,33 +723,49 @@ fn run_app(
             Outcome::OpenConfig => {
                 // Make queued changes visible before the modal opens; nothing
                 // can flush while the modal owns the keyboard.
-                writer.flush(state, &*headset);
-                pending_since = None;
-                last_change = None;
-                editor = Some(ConfigEditor::new(config::load(state.mode)));
+                flush_before_overlay(
+                    &mut writer,
+                    state,
+                    &*headset,
+                    &mut pending_since,
+                    &mut last_change,
+                );
+                overlay = Overlay::Config(ConfigEditor::new(config::load(state.mode)));
             }
             Outcome::OpenDevice => {
-                writer.flush(state, &*headset);
-                pending_since = None;
-                last_change = None;
-                device_editor = Some(DeviceEditor::from_state(state));
+                flush_before_overlay(
+                    &mut writer,
+                    state,
+                    &*headset,
+                    &mut pending_since,
+                    &mut last_change,
+                );
+                overlay = Overlay::Device(DeviceEditor::from_state(state));
             }
             Outcome::OpenPicker => {
-                writer.flush(state, &*headset);
-                pending_since = None;
-                last_change = None;
+                flush_before_overlay(
+                    &mut writer,
+                    state,
+                    &*headset,
+                    &mut pending_since,
+                    &mut last_change,
+                );
                 let mut new_picker = DevicePicker::new(Vec::new(), state.device_id);
                 match headset.devices() {
                     Ok(entries) => new_picker.entries = entries,
                     Err(err) => new_picker.message = Some(err.to_string()),
                 }
-                picker = Some(new_picker);
+                overlay = Overlay::Picker(new_picker);
             }
             Outcome::OpenHelp => {
-                writer.flush(state, &*headset);
-                pending_since = None;
-                last_change = None;
-                help_open = true;
+                flush_before_overlay(
+                    &mut writer,
+                    state,
+                    &*headset,
+                    &mut pending_since,
+                    &mut last_change,
+                );
+                overlay = Overlay::Help;
             }
         }
 
