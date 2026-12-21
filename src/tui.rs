@@ -523,6 +523,12 @@ impl EventLoop {
     fn draw(&mut self, frame: &mut Frame, state: &UiState, keys: &KeyConfig) {
         let area = frame.area();
         self.terminal_size = (area.width, area.height);
+        if let Overlay::Help(help) = &mut self.overlay {
+            let total = ui::help_overlay_line_count(keys, &state.presets, area.width);
+            let visible = ui::help_visible_lines(total, area.height).max(1);
+            let max_scroll = total.saturating_sub(visible);
+            help.scroll = help.scroll.min(max_scroll);
+        }
         draw_overlay(frame, state, keys, &self.overlay);
     }
 
@@ -705,14 +711,15 @@ impl EventLoop {
                             ui::help_overlay_line_count(keys, &state.presets, terminal_width);
                         let visible = ui::help_visible_lines(total, terminal_height).max(1);
                         let max_scroll = total.saturating_sub(visible);
+                        let current = help.scroll.min(max_scroll);
                         help.scroll = match action {
-                            input::HelpScrollAction::Up => help.scroll.saturating_sub(1),
+                            input::HelpScrollAction::Up => current.saturating_sub(1),
                             input::HelpScrollAction::Down => {
-                                (help.scroll.saturating_add(1)).min(max_scroll)
+                                current.saturating_add(1).min(max_scroll)
                             }
-                            input::HelpScrollAction::PageUp => help.scroll.saturating_sub(visible),
+                            input::HelpScrollAction::PageUp => current.saturating_sub(visible),
                             input::HelpScrollAction::PageDown => {
-                                (help.scroll.saturating_add(visible)).min(max_scroll)
+                                current.saturating_add(visible).min(max_scroll)
                             }
                         };
                     }
@@ -1347,6 +1354,109 @@ mod tests {
             &mut device_states
         ));
         assert!(matches!(events.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn help_scroll_clamps_before_moving_after_terminal_resize() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+        events.terminal_size = (80, 16);
+
+        let press = |events: &mut EventLoop,
+                     key: KeyEvent,
+                     keys: &mut KeyConfig,
+                     state: &mut UiState,
+                     headset: &mut MockHeadset,
+                     device_states: &mut app::DeviceStates|
+         -> bool {
+            events.handle_key(Some(key), keys, state, headset, &paths, device_states)
+        };
+        let scroll = |events: &EventLoop| match &events.overlay {
+            Overlay::Help(help) => help.scroll,
+            _ => panic!("expected help overlay"),
+        };
+
+        press(
+            &mut events,
+            key(KeyCode::Char('?')),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        press(
+            &mut events,
+            key(KeyCode::PageDown),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 9);
+
+        // At 18 rows the maximum scroll offset is 7; Up must clamp the stale
+        // offset first and move the visible position immediately.
+        events.terminal_size = (80, 18);
+        press(
+            &mut events,
+            key(KeyCode::Up),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 6);
+
+        press(
+            &mut events,
+            key(KeyCode::PageDown),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 7);
+
+        // When every line fits there is no scroll offset left.
+        events.terminal_size = (120, 24);
+        press(
+            &mut events,
+            key(KeyCode::PageUp),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 0);
+
+        // PageUp from a stale bottom offset also moves to the top immediately.
+        events.terminal_size = (80, 16);
+        press(
+            &mut events,
+            key(KeyCode::PageDown),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 9);
+        events.terminal_size = (80, 18);
+        press(
+            &mut events,
+            key(KeyCode::PageUp),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &mut device_states,
+        );
+        assert_eq!(scroll(&events), 0);
+        assert_eq!(state.sidetone, 50);
     }
 
     #[test]
