@@ -115,19 +115,32 @@ impl ScrollWindow {
 
 /// Split `text` into lines of at most `width` terminal columns.
 ///
-/// Wrapping prefers whitespace boundaries and falls back to hard splits for
-/// words wider than the available width.
+/// Explicit newlines are preserved, wrapping prefers whitespace boundaries,
+/// and words wider than the available width are hard-split.
 pub(super) fn wrap_message(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if text.is_empty() {
         return vec![String::new()];
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width {
-        return vec![text.to_string()];
-    }
 
     let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        wrap_paragraph(paragraph, width, &mut lines);
+    }
+    lines
+}
+
+fn wrap_paragraph(paragraph: &str, width: usize, lines: &mut Vec<String>) {
+    if paragraph.is_empty() {
+        lines.push(String::new());
+        return;
+    }
+    let chars: Vec<char> = paragraph.chars().collect();
+    if chars.len() <= width {
+        lines.push(paragraph.to_string());
+        return;
+    }
+
     let mut start = 0usize;
     while start < chars.len() {
         let remaining = chars.len() - start;
@@ -137,9 +150,9 @@ pub(super) fn wrap_message(text: &str, width: usize) -> Vec<String> {
         }
         let limit = start + width;
         let search_end = (limit + 1).min(chars.len());
-        let break_at = (start + 1..search_end)
-            .rev()
-            .find(|&index| chars[index].is_whitespace());
+        let break_at = (start + 1..search_end).rev().find(|&index| {
+            chars[index].is_whitespace() && chars[start..index].iter().any(|c| !c.is_whitespace())
+        });
         if let Some(space) = break_at {
             let line: String = chars[start..space].iter().collect();
             lines.push(line.trim_end().to_string());
@@ -147,16 +160,26 @@ pub(super) fn wrap_message(text: &str, width: usize) -> Vec<String> {
             while start < chars.len() && chars[start].is_whitespace() {
                 start += 1;
             }
+            continue;
+        }
+
+        // Drop leading whitespace before an overlong word instead of emitting a
+        // blank line made of indentation only.
+        if let Some(offset) = chars[start..].iter().position(|c| !c.is_whitespace()) {
+            if offset > 0 {
+                start += offset;
+                continue;
+            }
         } else {
+            let limit = start + width;
             lines.push(chars[start..limit].iter().collect());
             start = limit;
+            continue;
         }
-    }
 
-    if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
+        let limit = start + width;
+        lines.push(chars[start..limit].iter().collect());
+        start = limit;
     }
 }
 
@@ -183,6 +206,40 @@ mod tests {
         );
         assert_eq!(wrap_message("short", 10), vec!["short".to_string()]);
         assert_eq!(wrap_message("", 10), vec![String::new()]);
+    }
+
+    #[test]
+    fn wrap_message_honors_explicit_newlines() {
+        assert_eq!(
+            wrap_message("first line\nsecond line", 40),
+            vec!["first line".to_string(), "second line".to_string()]
+        );
+        assert_eq!(
+            wrap_message("first\n\nthird", 40),
+            vec!["first".to_string(), String::new(), "third".to_string()]
+        );
+        assert_eq!(
+            wrap_message("alpha\nbeta gamma", 8),
+            vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_message_skips_leading_whitespace_before_an_overlong_word() {
+        assert_eq!(
+            wrap_message("   abcdefghij", 4),
+            vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()]
+        );
+        assert_eq!(
+            wrap_message("     abcdef", 4),
+            vec!["abcd".to_string(), "ef".to_string()]
+        );
+        assert_eq!(wrap_message("   ab", 4), vec!["ab".to_string()]);
+        assert!(
+            wrap_message("   abcdefghij", 4)
+                .iter()
+                .all(|line| !line.trim().is_empty())
+        );
     }
 
     #[test]
