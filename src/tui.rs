@@ -817,13 +817,18 @@ fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::device_editor::DeviceView;
+    use crate::equalizer::{ParametricBand, ParametricKind};
     use crate::headset::mock::MockHeadset;
+    use crate::headset::{BatteryState, DeviceSummary};
     use crossterm::event::{KeyCode, KeyModifiers};
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     impl Backend for MockHeadset {
-        fn reconnect(&mut self, _mode: Mode, _device: Option<DeviceId>) {}
+        fn reconnect(&mut self, mode: Mode, device: Option<DeviceId>) {
+            self.reconnect_calls.borrow_mut().push((mode, device));
+        }
     }
 
     struct TestPaths {
@@ -865,6 +870,26 @@ mod tests {
         state.device_id = Some(DeviceId::new(0xf00b, 0xa00c));
         state.has_sidetone = true;
         state
+    }
+
+    fn summary(device_id: DeviceId, product: &str) -> DeviceSummary {
+        DeviceSummary {
+            device_id: Some(device_id),
+            product: product.to_string(),
+            vendor: "Vendor".to_string(),
+            status: "success".to_string(),
+            battery_level: Some(42),
+            battery_state: Some(BatteryState::Medium),
+        }
+    }
+
+    fn band(freq: u16, gain: f64, q: f64) -> ParametricBand {
+        ParametricBand {
+            freq,
+            gain,
+            q,
+            kind: ParametricKind::Peaking,
+        }
     }
 
     #[test]
@@ -1142,5 +1167,336 @@ mod tests {
             &mut device_states,
         );
         assert_eq!(state.sidetone, 49);
+    }
+    #[test]
+    fn main_keys_open_device_and_config_overlays() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('m'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(events.overlay, Overlay::Device(_)));
+
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        events.handle_key(
+            Some(key(KeyCode::Char('c'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::Config(_)));
+        assert!(paths.config.exists());
+    }
+
+    #[test]
+    fn picker_shows_devices_success_and_error() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let first = DeviceId::new(0x1038, 0x12ad);
+        let second = DeviceId::new(0x046d, 0x0a38);
+        let mut headset = MockHeadset::available()
+            .with_devices(vec![summary(first, "Arctis"), summary(second, "Nova")]);
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('p'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        let Overlay::Picker(picker) = &events.overlay else {
+            panic!("expected picker overlay");
+        };
+        assert_eq!(picker.entries.len(), 2);
+        assert_eq!(picker.entries[0].product, "Arctis");
+        assert_eq!(picker.entries[1].product, "Nova");
+        assert_eq!(picker.message, None);
+
+        let mut missing = MockHeadset::missing();
+        let mut events = EventLoop::new(&state);
+        events.handle_key(
+            Some(key(KeyCode::Char('p'))),
+            &mut keys,
+            &mut state,
+            &mut missing,
+            &paths,
+            &mut device_states,
+        );
+        let Overlay::Picker(picker) = &events.overlay else {
+            panic!("expected picker overlay");
+        };
+        assert!(picker.entries.is_empty());
+        assert_eq!(
+            picker.message.as_deref(),
+            Some("no supported headset found")
+        );
+    }
+
+    #[test]
+    fn picker_selection_reconnects_and_persists_to_injected_config() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let selected = DeviceId::new(0x1038, 0x12ad);
+        let mut headset = MockHeadset::available().with_devices(vec![summary(selected, "Arctis")]);
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('p'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::Picker(_)));
+
+        events.handle_key(
+            Some(key(KeyCode::Enter)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(matches!(events.overlay, Overlay::None));
+        assert_eq!(
+            *headset.reconnect_calls.borrow(),
+            vec![(Mode::Normal, Some(selected))]
+        );
+        assert_eq!(
+            config::read(paths.config).and_then(|config| config.device),
+            Some(selected)
+        );
+    }
+
+    #[test]
+    fn custom_equalizer_write_finishes_subview_and_stays_open_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        let mut headset = MockHeadset::available();
+        let old = vec![0.0, 1.0, 2.0];
+        let new = vec![2.0, 1.0, 0.0];
+        let mut editor = DeviceEditor::new(
+            "EQ Device",
+            vec!["equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_curve = Some(old.clone());
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+
+        assert!(!handle_device_outcome(
+            DeviceOutcome::SetEqualizerCurve(new.clone()),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(editor.view(), DeviceView::List));
+        assert_eq!(editor.equalizer_curve, Some(new.clone()));
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Custom));
+        assert_eq!(*headset.equalizer_calls.borrow(), vec![new.clone()]);
+        assert_eq!(state.device_state.equalizer_curve, Some(new));
+
+        editor.equalizer_curve = Some(old.clone());
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        headset.fail_set = true;
+        let attempted = vec![3.0, 2.0, 1.0];
+        assert!(!handle_device_outcome(
+            DeviceOutcome::SetEqualizerCurve(attempted.clone()),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        assert_eq!(editor.equalizer_curve, Some(old));
+        assert_eq!(editor.message, state.last_error);
+        assert!(editor.message.is_some());
+    }
+
+    #[test]
+    fn parametric_equalizer_write_finishes_subview_and_stays_open_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        let mut headset = MockHeadset::available();
+        let old = vec![band(250, -2.0, 1.0)];
+        let new = vec![band(1000, 3.0, 1.5)];
+        let mut editor = DeviceEditor::new(
+            "EQ Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.parametric_equalizer = Some(old.clone());
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+
+        assert!(!handle_device_outcome(
+            DeviceOutcome::SetParametricEqualizer(new.clone()),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(editor.view(), DeviceView::List));
+        assert_eq!(editor.parametric_equalizer, Some(new.clone()));
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Parametric));
+        assert_eq!(
+            *headset.parametric_equalizer_calls.borrow(),
+            vec![new.clone()]
+        );
+        assert_eq!(state.device_state.parametric_equalizer, Some(new.clone()));
+
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        headset.fail_set = true;
+        let attempted = vec![band(500, 1.0, 2.0)];
+        assert!(!handle_device_outcome(
+            DeviceOutcome::SetParametricEqualizer(attempted.clone()),
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        assert_eq!(editor.parametric_equalizer, Some(new));
+        assert_eq!(editor.message, state.last_error);
+        assert!(editor.message.is_some());
+    }
+
+    #[test]
+    fn pending_sidetone_write_is_flushed_before_opening_overlay() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('d'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert_eq!(state.sidetone, 51);
+        assert!(events.writer.has_pending());
+        assert!(events.pending_since.is_some());
+
+        events.handle_key(
+            Some(key(KeyCode::Char('m'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(matches!(events.overlay, Overlay::Device(_)));
+        assert_eq!(headset.calls(), vec![51]);
+        assert!(!events.writer.has_pending());
+        assert!(events.pending_since.is_none());
+        assert!(events.last_change.is_none());
+        assert_eq!(state.last_error, None);
+    }
+
+    #[test]
+    fn pending_sidetone_write_is_flushed_on_quit() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('d'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(events.writer.has_pending());
+
+        let quit = events.handle_key(
+            Some(key(KeyCode::Char('q'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+
+        assert!(quit);
+        assert_eq!(headset.calls(), vec![51]);
+        assert!(!events.writer.has_pending());
+        assert!(events.pending_since.is_none());
+        assert!(events.last_change.is_none());
     }
 }
