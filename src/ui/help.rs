@@ -18,8 +18,7 @@ pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<Str
         "  →/l/+   Increase sidetone by 1".to_string(),
         "  ↓/j     Decrease sidetone by 10".to_string(),
         "  ↑/k     Increase sidetone by 10".to_string(),
-        format!("  1-5     Sidetone presets: {preset_values}"),
-        "  Esc     Quit".to_string(),
+        format!("  1-5     Sidetone presets: {preset_values}   Esc Quit"),
         "Configured bindings".to_string(),
     ];
 
@@ -27,6 +26,8 @@ pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<Str
         lines.push(format!("  {:<8} {}", field.get(keys), field.label()));
     }
 
+    lines
+        .push("Footer shows primary/configured keys only. Fixed aliases: h/j/k/l, -/+".to_string());
     lines.push("Config: Enter captures a key, Esc cancels, duplicates swap.".to_string());
     lines.push("Alt/Super combinations are unsupported. Esc / ? / Enter close.".to_string());
 
@@ -100,6 +101,14 @@ mod tests {
                 "{expected:?} missing from help overlay:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn help_overlay_notes_that_footer_shows_primary_and_configured_keys() {
+        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, HEIGHT);
+
+        assert!(rendered.contains("Footer shows primary/configured keys only"));
+        assert!(rendered.contains("Fixed aliases: h/j/k/l, -/+"));
     }
 
     #[test]
