@@ -40,3 +40,149 @@ pub(super) fn draw_footer(f: &mut Frame, area: Rect, state: &UiState, keys: &Key
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(help, area);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{
+        HEIGHT, WIDE_WIDTH, buffer_to_string, ch, custom_keys, render, render_buffer, state,
+    };
+
+    #[test]
+    fn help_footer_lists_default_keys_in_uppercase() {
+        let rendered = buffer_to_string(&render_buffer(
+            &state(),
+            &KeyConfig::default(),
+            WIDE_WIDTH,
+            HEIGHT,
+        ));
+
+        for expected in [
+            "[A] Dec-1",
+            "[S] Dec-10",
+            "[D] Inc-1",
+            "[W] Inc-10",
+            "[F] Full",
+            "[E] None",
+            "[V] Verbose",
+            "[C] Config",
+            "[M] Device",
+            "[P] Select headset",
+            "[?] Help",
+            "[Q] Quit",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "{expected:?} missing from help footer:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_footer_lists_arrow_and_hjkl_shortcuts() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        for expected in ["←/h/- -1", "→/l/+ +1", "↓/j -10", "↑/k +10"] {
+            assert!(
+                rendered.contains(expected),
+                "{expected:?} missing from help footer:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_footer_mentions_plus_and_minus() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        assert!(rendered.contains("←/h/- -1"), "{rendered}");
+        assert!(rendered.contains("→/l/+ +1"), "{rendered}");
+    }
+
+    #[test]
+    fn help_footer_shows_preset_keys_and_values() {
+        let rendered = render(&state(), &KeyConfig::default());
+
+        assert!(
+            rendered.contains("1-5 Presets: 0,32,64,96,128"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn help_footer_follows_configured_presets_and_clamps_them() {
+        let mut state = state();
+        state.presets = [200, 129, 128, 0, 255];
+        let rendered = render(&state, &KeyConfig::default());
+
+        assert!(
+            rendered.contains("1-5 Presets: 128,128,128,0,128"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn help_footer_shortcuts_fit_at_the_documented_width() {
+        let rendered = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 100, 24));
+
+        for expected in [
+            "[A] Dec-1",
+            "[S] Dec-10",
+            "[D] Inc-1",
+            "[W] Inc-10",
+            "[F] Full",
+            "[E] None",
+            "[V] Verbose",
+            "[C] Config",
+            "[M] Device",
+            "[P] Select headset",
+            "[?] Help",
+            "[Q] Quit",
+            "↑/k +10",
+            "1-5 Presets: 0,32,64,96,128",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "{expected:?} clipped at 100 columns:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_footer_follows_rebound_keys() {
+        let rendered =
+            buffer_to_string(&render_buffer(&state(), &custom_keys(), WIDE_WIDTH, HEIGHT));
+
+        for expected in [
+            "[J] Dec-1",
+            "[K] Dec-10",
+            "[L] Inc-1",
+            "[I] Inc-10",
+            "[O] Full",
+            "[U] None",
+            "[H] Verbose",
+            "[Y] Config",
+            "[S] Select headset",
+            "[?] Help",
+            "[X] Quit",
+        ] {
+            assert!(rendered.contains(expected), "{expected:?} missing");
+        }
+
+        // The default letters are no longer advertised.
+        for stale in ["[A] Dec-1", "[S] Dec-10", "[Q] Quit"] {
+            assert!(!rendered.contains(stale), "{stale:?} should be gone");
+        }
+    }
+
+    #[test]
+    fn help_footer_shows_a_rebound_help_key() {
+        let keys = KeyConfig {
+            help: ch('g'),
+            ..KeyConfig::default()
+        };
+        let rendered = buffer_to_string(&render_buffer(&state(), &keys, WIDE_WIDTH, HEIGHT));
+
+        assert!(rendered.contains("[G] Help"), "{rendered}");
+        assert!(!rendered.contains("[?] Help"), "{rendered}");
+    }
+}
