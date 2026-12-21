@@ -854,7 +854,9 @@ fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::headset::mock::MockHeadset;
+    use crossterm::event::{KeyCode, KeyModifiers};
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
@@ -887,6 +889,10 @@ mod tests {
                 device_state: &self.device_state,
             }
         }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     fn state() -> UiState {
@@ -1002,5 +1008,174 @@ mod tests {
                 .is_some_and(|message| message.contains("headsetcontrol"))
         );
         assert_eq!(*headset.volume_calls.borrow(), vec![80]);
+    }
+
+    #[test]
+    fn modals_block_main_keys() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        events.overlay = Overlay::Config(ConfigEditor::new(Config::default()));
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('a'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 50);
+        assert!(matches!(events.overlay, Overlay::Config(_)));
+
+        events.overlay = Overlay::Device(DeviceEditor::from_state(&state));
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('a'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 50);
+        assert!(matches!(events.overlay, Overlay::Device(_)));
+
+        events.overlay = Overlay::Picker(DevicePicker::new(Vec::new(), state.device_id));
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('a'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 50);
+        assert!(matches!(events.overlay, Overlay::Picker(_)));
+
+        events.overlay = Overlay::Help;
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('a'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 50);
+        assert!(matches!(events.overlay, Overlay::Help));
+    }
+
+    #[test]
+    fn escape_closes_the_active_overlay() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        events.overlay = Overlay::Config(ConfigEditor::new(Config::default()));
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::None));
+
+        events.overlay = Overlay::Device(DeviceEditor::from_state(&state));
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::None));
+
+        events.overlay = Overlay::Picker(DevicePicker::new(Vec::new(), state.device_id));
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::None));
+
+        events.overlay = Overlay::Help;
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::None));
+        assert_eq!(state.sidetone, 50);
+    }
+
+    #[test]
+    fn main_keys_open_overlays_and_work_again_after_closing() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('?'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::Help));
+
+        events.handle_key(
+            Some(key(KeyCode::Char('m'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::Help));
+
+        events.handle_key(
+            Some(key(KeyCode::Esc)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert!(matches!(events.overlay, Overlay::None));
+
+        events.handle_key(
+            Some(key(KeyCode::Char('a'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+        assert_eq!(state.sidetone, 49);
     }
 }
