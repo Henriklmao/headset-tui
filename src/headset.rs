@@ -1348,6 +1348,7 @@ pub mod mock {
         status: RefCell<Result<HeadsetStatus, HeadsetError>>,
         /// Optional device list returned by [`Headset::devices`].
         devices: Option<Vec<DeviceSummary>>,
+        pub reconnect_calls: RefCell<Vec<(Mode, Option<DeviceId>)>>,
         pub sidetone_calls: RefCell<Vec<u8>>,
         pub lights_calls: RefCell<Vec<bool>>,
         pub volume_calls: RefCell<Vec<u8>>,
@@ -1377,6 +1378,7 @@ pub mod mock {
             Self {
                 status: RefCell::new(status),
                 devices: None,
+                reconnect_calls: RefCell::new(Vec::new()),
                 sidetone_calls: RefCell::new(Vec::new()),
                 lights_calls: RefCell::new(Vec::new()),
                 volume_calls: RefCell::new(Vec::new()),
