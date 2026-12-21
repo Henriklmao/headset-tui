@@ -12,8 +12,12 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, Paragraph},
+    widgets::{Block, Borders, Gauge, Paragraph},
 };
+
+mod modal;
+
+use modal::ModalFrame;
 
 /// Wrap the verbose capabilities summary to `width` terminal columns.
 ///
@@ -432,22 +436,10 @@ fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5]) {
         .map(|line| line.chars().count())
         .max()
         .unwrap_or(0) as u16;
-    let width = (content_width + 4)
-        .max(44)
-        .min(area.width.saturating_sub(4));
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect::new(x, y, width, height);
-
-    f.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Key help ")
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
+    let max_width = (content_width + 4).max(44);
+    let desired_height = (lines.len() as u16 + 2).min(area.height);
+    let modal = ModalFrame::new(area, max_width, desired_height, " Key help ");
+    let inner = modal.render(f);
 
     let heading = Style::default()
         .fg(Color::Cyan)
@@ -469,25 +461,14 @@ fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5]) {
 fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     let area = f.area();
     let rows = ConfigEditor::rows();
-    let width = area.width.saturating_sub(4).min(78);
-    let height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect::new(x, y, width, height);
-
-    f.render_widget(Clear, popup);
-
+    let desired_height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
     let title = if editor.is_dirty() {
         " Configuration — unsaved changes "
     } else {
         " Configuration "
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
+    let modal = ModalFrame::new(area, 78, desired_height, title);
+    let inner = modal.render(f);
 
     let message_lines = usize::from(editor.message.is_some());
     let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
@@ -608,26 +589,15 @@ fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
         DeviceView::AncButtonModes(_) => (ButtonModesEditor::LABELS.len() + 1) as u16 + 7,
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
     };
-    let width = area.width.saturating_sub(4).min(78);
-    let height = desired_height.min(area.height.saturating_sub(2));
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect::new(x, y, width, height);
-
-    f.render_widget(Clear, popup);
-
+    let desired_height = desired_height.min(area.height.saturating_sub(2));
     let device_name = if editor.device_name.is_empty() {
         "Unknown Device"
     } else {
         editor.device_name.as_str()
     };
     let title = format!(" Device controls — {device_name} ");
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
+    let modal = ModalFrame::new(area, 78, desired_height, title);
+    let inner = modal.render(f);
 
     let message = editor.message.as_ref().or(state.last_error.as_ref());
 
@@ -1471,21 +1441,10 @@ fn parametric_field_cell(
 /// Draw the headset picker modal centered over the main screen.
 fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
     let area = f.area();
-    let width = area.width.saturating_sub(4).min(78);
     let content_rows = picker.entries.len().max(1);
-    let height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let popup = Rect::new(x, y, width, height);
-
-    f.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Select headset ")
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
+    let desired_height = (content_rows as u16 + 7).min(area.height.saturating_sub(2));
+    let modal = ModalFrame::new(area, 78, desired_height, " Select headset ");
+    let inner = modal.render(f);
 
     let message = picker.message.as_ref().or(state.last_error.as_ref());
     let message_lines = usize::from(message.is_some());
