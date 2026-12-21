@@ -558,3 +558,385 @@ fn parametric_field_cell(
     };
     Span::styled(padded, style)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_editor::DeviceView;
+    use crate::ui::tests::{
+        HEIGHT, WIDTH, buffer_to_string, eq_band, eq_info, key, render_with_device,
+        render_with_device_buffer, state,
+    };
+    use crossterm::event::KeyCode;
+
+    fn custom_editor_with_curve(
+        bands: Vec<f64>,
+        info: Option<crate::equalizer::EqualizerInfo>,
+    ) -> DeviceEditor {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_info = info;
+        editor.equalizer_curve = Some(bands);
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
+        editor.handle_key(key(KeyCode::Enter));
+        editor
+    }
+
+    #[test]
+    fn custom_equalizer_editor_renders_header_bars_and_values() {
+        let info = crate::equalizer::EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let mut editor = custom_editor_with_curve(vec![0.0, 2.0, -2.0], Some(info));
+        editor.handle_key(key(KeyCode::Up));
+        editor.handle_key(key(KeyCode::Left));
+        editor.handle_key(key(KeyCode::Down));
+
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "3 bands · step 0.5 dB · range -12..12",
+            "Band 3/3",
+            "+0.5 dB",
+            "+2.0 dB",
+            "-2.5 dB",
+            "F2 apply",
+            "Esc discard",
+            "█",
+            "│",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        // All bands are drawn side by side with their gain labels on one row.
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("+0.5 dB")
+                && row.contains("+2.0 dB")
+                && row.contains("-2.5 dB")),
+            "gain labels should share one row:\n{rendered}"
+        );
+
+        // Each band uses its own color for bar and labels.
+        let mut bar_colors = Vec::new();
+        for cell in buffer.content() {
+            if cell.symbol() == "█" && !bar_colors.contains(&cell.fg) {
+                bar_colors.push(cell.fg);
+            }
+        }
+        assert!(
+            bar_colors.len() >= 3,
+            "expected a distinct color per band, got {bar_colors:?}"
+        );
+    }
+
+    #[test]
+    fn custom_equalizer_editor_keeps_bands_side_by_side_in_small_terminal() {
+        let info = crate::equalizer::EqualizerInfo::new(10, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let curve: Vec<f64> = (0..10).map(|index| index as f64).collect();
+        let mut editor = custom_editor_with_curve(curve, Some(info));
+        // Wrap left to the last band.
+        editor.handle_key(key(KeyCode::Left));
+
+        let buffer = render_with_device_buffer(&state(), &editor, 40, 16);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "10 bands · -12..12 dB · step 0.5",
+            "Band 10/10  +9.0 dB",
+            "█",
+            "F2 apply",
+            "Esc discard",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("more up"));
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('1') && row.contains('2') && row.contains("10")),
+            "band labels should share one row:\n{rendered}"
+        );
+
+        let narrow = render_with_device(&state(), &editor, 30, 16);
+        assert!(narrow.contains("10 bands"), "{narrow}");
+        assert!(narrow.contains("Band 10/10"), "{narrow}");
+        assert!(narrow.contains("F2 apply"), "{narrow}");
+
+        let tiny = render_with_device(&state(), &editor, 40, 9);
+        assert!(tiny.contains("Band 10/10"), "{tiny}");
+        assert!(tiny.contains("F2 apply"), "{tiny}");
+    }
+
+    #[test]
+    fn custom_equalizer_editor_shows_validation_errors_in_the_subview() {
+        let mut editor = custom_editor_with_curve(vec![0.0, 0.0, 0.0], Some(eq_info(3)));
+        if let DeviceView::EqualizerCurve(custom) = editor.view_mut() {
+            custom.bands[1] = f64::NAN;
+        }
+        editor.handle_key(key(KeyCode::F(2)));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("finite"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+    }
+
+    #[test]
+    fn equalizer_subviews_show_write_errors_in_a_small_terminal() {
+        let info = eq_info(3);
+        let mut custom = custom_editor_with_curve(vec![0.0, 0.0, 0.0], Some(info));
+        custom.message = Some("write failed".to_string());
+        let rendered = render_with_device(&state(), &custom, 40, 16);
+        assert!(rendered.contains("write failed"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(info);
+        param.handle_key(key(KeyCode::Enter));
+        param.message = Some("write failed".to_string());
+        let rendered = render_with_device(&state(), &param, 40, 16);
+        assert!(rendered.contains("write failed"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+    }
+
+    #[test]
+    fn parametric_editor_renders_fields_highlight_and_numeric_edit() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_info = Some(eq_info(3));
+        editor.parametric_equalizer = Some(vec![
+            eq_band(100, 2.0, 1.5, crate::equalizer::ParametricKind::LowShelf),
+            eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+        ]);
+        editor.handle_key(key(KeyCode::Enter));
+
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "2 bands · gain -12..12 dB",
+            "Band 1/2 · lowshelf",
+            "100Hz",
+            "1000Hz",
+            "Freq: 100 Hz",
+            "Gain: +2.0 dB",
+            "Q: 1.50",
+            "Type: lowshelf",
+            "F2 apply",
+            "a add",
+            "Esc",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("peaking"), "{rendered}");
+
+        // The selected field uses its field color as background while the
+        // other field on the same row keeps its own foreground color.
+        let width = buffer.area().width as usize;
+        let field_row = buffer
+            .content()
+            .chunks(width)
+            .find(|row| {
+                let text: String = row.iter().map(|cell| cell.symbol()).collect();
+                text.contains("Freq: 100 Hz")
+            })
+            .expect("field row");
+        assert!(
+            field_row
+                .iter()
+                .any(|cell| cell.style().bg == Some(Color::Cyan))
+        );
+        assert!(
+            field_row
+                .iter()
+                .any(|cell| cell.style().fg == Some(Color::LightGreen))
+        );
+
+        // Bands are displayed side by side in a colored chart, with their
+        // reported frequencies sharing one label row.
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("100Hz") && row.contains("1000Hz")),
+            "frequency labels should share one row:\n{rendered}"
+        );
+        let mut bar_colors = Vec::new();
+        for cell in buffer.content() {
+            if matches!(cell.symbol(), "█" | "│")
+                && cell.fg != Color::DarkGray
+                && !bar_colors.contains(&cell.fg)
+            {
+                bar_colors.push(cell.fg);
+            }
+        }
+        assert!(
+            bar_colors.len() >= 2,
+            "expected a distinct color per band, got {bar_colors:?}"
+        );
+
+        // Selecting another band swaps the detail fields below the chart.
+        editor.handle_key(key(KeyCode::Down));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Band 2/2 · peaking",
+            "Freq: 1000 Hz",
+            "Gain: +0.0 dB",
+            "Q: 1.00",
+            "Type: peaking",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Up));
+
+        // Move to gain, start numeric input and type a negative decimal.
+        editor.handle_key(key(KeyCode::Right));
+        editor.handle_key(key(KeyCode::Enter));
+        for character in ['-', '1', '.', '5'] {
+            editor.handle_key(key(KeyCode::Char(character)));
+        }
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Gain: [-1.5_]",
+            "Numeric edit",
+            "Enter confirm",
+            "Esc cancel input",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Gain: -1.5 dB"), "{rendered}");
+    }
+
+    #[test]
+    fn parametric_editor_shows_validation_errors_and_side_by_side_bands_narrow() {
+        let mut bad = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        bad.parametric_equalizer = Some(vec![eq_band(
+            10,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        bad.handle_key(key(KeyCode::Enter));
+        bad.handle_key(key(KeyCode::F(2)));
+        let rendered = render_with_device(&state(), &bad, WIDTH, HEIGHT);
+        assert!(rendered.contains("frequency"), "{rendered}");
+
+        let bands: Vec<_> = (0..10)
+            .map(|index| {
+                eq_band(
+                    1000 + index as u16 * 100,
+                    index as f64,
+                    1.0,
+                    crate::equalizer::ParametricKind::Peaking,
+                )
+            })
+            .collect();
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_info = Some(eq_info(10));
+        editor.parametric_equalizer = Some(bands);
+        editor.handle_key(key(KeyCode::Enter));
+        // Wrap up to the last band.
+        editor.handle_key(key(KeyCode::Up));
+
+        let buffer = render_with_device_buffer(&state(), &editor, 40, 16);
+        let rendered = buffer_to_string(&buffer);
+        for expected in [
+            "Band 10/10 · peaking",
+            "Freq: 1900 Hz",
+            "Gain: +9.0 dB",
+            "Q: 1.00",
+            "Type: peaking",
+            "F2 apply",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("more up"));
+        let width = buffer.area().width as usize;
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('█') && row.chars().filter(|c| *c == '█').count() >= 2),
+            "expected side-by-side colored bars:\n{rendered}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('1') && row.contains('2') && row.contains("10")),
+            "band labels should share one row:\n{rendered}"
+        );
+
+        let wide = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(wide.contains("1000Hz"), "{wide}");
+        assert!(wide.contains("1900Hz"), "{wide}");
+    }
+
+    #[test]
+    fn format_eq_frequency_prefers_exact_hz_and_falls_back_to_khz() {
+        assert_eq!(format_eq_frequency(100, 6).as_deref(), Some("100Hz"));
+        assert_eq!(format_eq_frequency(1000, 7).as_deref(), Some("1000Hz"));
+        assert_eq!(format_eq_frequency(1000, 5).as_deref(), Some("1kHz"));
+        assert_eq!(format_eq_frequency(20000, 6).as_deref(), Some("20kHz"));
+        assert_eq!(format_eq_frequency(1250, 6).as_deref(), Some("1250Hz"));
+        assert_eq!(format_eq_frequency(1250, 5), None);
+        assert_eq!(format_eq_frequency(20, 3), None);
+    }
+}
