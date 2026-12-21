@@ -8,15 +8,26 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::modal::{ModalFrame, ScrollWindow};
+use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
 /// Draw the device controls modal centered over the main screen.
 pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     let area = f.area();
     let rows = editor.rows();
+    let message = editor.message.as_ref().or(state.last_error.as_ref());
+    let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
     let desired_height = match editor.view() {
         DeviceView::List => rows.len().max(1) as u16 + 7,
-        DeviceView::AncButtonModes(_) => (ButtonModesEditor::LABELS.len() + 1) as u16 + 7,
+        DeviceView::AncButtonModes(_) => {
+            let message_rows = message
+                .map(|message| wrap_message(message, estimated_inner_width).len())
+                .unwrap_or(0);
+            let hint_rows =
+                wrap_message("↑/↓/Tab select • Enter/Space toggle", estimated_inner_width).len()
+                    + wrap_message("F2 save • Esc cancel", estimated_inner_width).len();
+            let content_rows = 1 + ButtonModesEditor::LABELS.len() + message_rows + hint_rows;
+            (content_rows as u16).saturating_add(5)
+        }
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
     };
     let desired_height = desired_height.min(area.height.saturating_sub(2));
@@ -28,8 +39,10 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     let title = format!(" Device controls — {device_name} ");
     let modal = ModalFrame::new(area, 78, desired_height, title);
     let inner = modal.render(f);
-
-    let message = editor.message.as_ref().or(state.last_error.as_ref());
+    let inner_width = usize::from(inner.width);
+    let message_lines = message
+        .map(|message| wrap_message(message, inner_width))
+        .unwrap_or_default();
 
     if let DeviceView::AncButtonModes(subview) = editor.view() {
         let mut lines = Vec::new();
@@ -48,41 +61,35 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
             };
             let checkbox = if subview.is_checked(index) { "x" } else { " " };
             let text = format!("[{checkbox}] {label}");
-            let padded = format!("{text:<width$}", width = inner.width as usize);
+            let padded = format!("{text:<width$}", width = inner_width);
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
-        if let Some(message) = message {
+        for message in &message_lines {
             lines.push(Line::from(Span::styled(
                 message.clone(),
                 Style::default().fg(Color::Red),
             )));
         }
-        lines.push(Line::from(Span::styled(
+        let hint_style = Style::default().fg(Color::DarkGray);
+        push_wrapped(
+            &mut lines,
             "↑/↓/Tab select • Enter/Space toggle",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "F2 save • Esc cancel",
-            Style::default().fg(Color::DarkGray),
-        )));
+            inner_width,
+            hint_style,
+        );
+        push_wrapped(&mut lines, "F2 save • Esc cancel", inner_width, hint_style);
         f.render_widget(Paragraph::new(lines), inner);
         return;
     }
 
-    let message_lines = usize::from(message.is_some());
-
     let lines = match editor.view() {
-        DeviceView::List => device_list_lines(inner, editor, &rows, message, message_lines),
+        DeviceView::List => device_list_lines(inner, editor, &rows, &message_lines),
         DeviceView::EqualizerCurve(custom) => {
-            super::equalizer::custom_equalizer_lines(inner, editor, custom, message, message_lines)
+            super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines)
         }
-        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(
-            inner,
-            editor,
-            param,
-            message,
-            message_lines,
-        ),
+        DeviceView::Parametric(param) => {
+            super::equalizer::parametric_equalizer_lines(inner, editor, param, &message_lines)
+        }
         DeviceView::AncButtonModes(_) => unreachable!("handled above"),
     };
 
@@ -93,10 +100,38 @@ fn device_list_lines(
     inner: Rect,
     editor: &DeviceEditor,
     rows: &[DeviceRow],
-    message: Option<&String>,
-    message_lines: usize,
+    message_lines: &[String],
 ) -> Vec<Line<'static>> {
-    let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
+    let inner_width = usize::from(inner.width);
+    let (help_line, footer_line) = match editor.numeric_edit_row() {
+        Some(DeviceRow::Volume) => (
+            "Volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        ),
+        Some(DeviceRow::MicVolume) => (
+            "Mic volume edit • digits 0-128",
+            "Enter confirm • Esc cancel edit",
+        ),
+        Some(DeviceRow::InactiveTime) => (
+            "Inactive time edit • digits 0-90",
+            "Enter confirm • Esc cancel edit",
+        ),
+        Some(DeviceRow::BtCallVolume) => (
+            "BT call volume edit • digits 0-100",
+            "Enter confirm • Esc cancel edit",
+        ),
+        _ if editor.is_editing_light_color() => (
+            "Light color edit • hex digits RRGGBB",
+            "Enter confirm • Esc cancel edit",
+        ),
+        _ => (
+            "↑/↓/Tab select • Home/End jump • Enter/Space activate",
+            "Esc close • Enter edit/toggle",
+        ),
+    };
+    let hint_rows =
+        wrap_message(help_line, inner_width).len() + wrap_message(footer_line, inner_width).len();
+    let list_height = usize::from(inner.height).saturating_sub(message_lines.len() + hint_rows);
     let total = rows.len();
     let selected = if total == 0 {
         0
@@ -108,9 +143,8 @@ fn device_list_lines(
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if scroll.draw_indicators {
-        let top = if scroll.show_up { "▲ more up" } else { "" };
-        lines.push(Line::from(Span::styled(top, indicator_style)));
+    if scroll.draw_indicators && scroll.show_up {
+        lines.push(Line::from(Span::styled("▲ more up", indicator_style)));
     }
 
     if rows.is_empty() {
@@ -254,56 +288,20 @@ fn device_list_lines(
         }
     }
 
-    if scroll.draw_indicators {
-        let bottom = if scroll.show_down {
-            "▼ more down"
-        } else {
-            ""
-        };
-        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+    if scroll.draw_indicators && scroll.show_down {
+        lines.push(Line::from(Span::styled("▼ more down", indicator_style)));
     }
 
-    if let Some(message) = message {
+    for message in message_lines {
         lines.push(Line::from(Span::styled(
             message.clone(),
             Style::default().fg(Color::Red),
         )));
     }
 
-    let (help_line, footer_line) = match editor.numeric_edit_row() {
-        Some(DeviceRow::Volume) => (
-            "Volume edit • digits 0-128",
-            "Enter confirm • Esc cancel edit",
-        ),
-        Some(DeviceRow::MicVolume) => (
-            "Mic volume edit • digits 0-128",
-            "Enter confirm • Esc cancel edit",
-        ),
-        Some(DeviceRow::InactiveTime) => (
-            "Inactive time edit • digits 0-90",
-            "Enter confirm • Esc cancel edit",
-        ),
-        Some(DeviceRow::BtCallVolume) => (
-            "BT call volume edit • digits 0-100",
-            "Enter confirm • Esc cancel edit",
-        ),
-        _ if editor.is_editing_light_color() => (
-            "Light color edit • hex digits RRGGBB",
-            "Enter confirm • Esc cancel edit",
-        ),
-        _ => (
-            "↑/↓/Tab select • Home/End jump • Enter/Space activate",
-            "Esc close • Enter edit/toggle",
-        ),
-    };
-    lines.push(Line::from(Span::styled(
-        help_line,
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        footer_line,
-        Style::default().fg(Color::DarkGray),
-    )));
+    let hint_style = Style::default().fg(Color::DarkGray);
+    push_wrapped(&mut lines, help_line, inner_width, hint_style);
+    push_wrapped(&mut lines, footer_line, inner_width, hint_style);
     lines
 }
 
@@ -311,7 +309,8 @@ fn device_list_lines(
 mod tests {
     use super::*;
     use crate::ui::tests::{
-        HEIGHT, WIDE_WIDTH, WIDTH, eq_band, eq_info, key, render_with_device, state,
+        HEIGHT, LONG_ERROR, WIDE_WIDTH, WIDTH, assert_wrapped_text, compact_text, eq_band, eq_info,
+        key, render_with_device, state,
     };
     use crossterm::event::KeyCode;
 
@@ -429,7 +428,7 @@ mod tests {
         );
         editor.equalizer_presets = vec!["flat".to_string()];
         editor.handle_key(key(KeyCode::End));
-        let rendered = render_with_device(&state(), &editor, 40, 9);
+        let rendered = render_with_device(&state(), &editor, 40, 12);
 
         assert!(rendered.contains("Mic attached: yes"));
         assert!(rendered.contains("more up"));
@@ -686,14 +685,14 @@ mod tests {
         );
         editor.equalizer_presets_count = Some(1);
         editor.handle_key(key(KeyCode::End));
-        let rendered = render_with_device(&state(), &editor, 40, 9);
+        let rendered = render_with_device(&state(), &editor, 40, 12);
 
         assert!(rendered.contains("Mic attached: yes"), "{rendered}");
         assert!(rendered.contains("more up"), "{rendered}");
         assert!(!rendered.contains("Lights: Off"), "{rendered}");
 
         editor.handle_key(key(KeyCode::Home));
-        let rendered = render_with_device(&state(), &editor, 40, 9);
+        let rendered = render_with_device(&state(), &editor, 40, 12);
         assert!(rendered.contains("Lights: Off"), "{rendered}");
         assert!(rendered.contains("more down"), "{rendered}");
         assert!(!rendered.contains("Mic attached: yes"), "{rendered}");
@@ -717,7 +716,7 @@ mod tests {
         );
         editor.equalizer_presets = vec!["flat".to_string()];
         editor.handle_key(key(KeyCode::End));
-        let rendered = render_with_device(&state(), &editor, 40, 9);
+        let rendered = render_with_device(&state(), &editor, 40, 12);
 
         assert!(rendered.contains("Mic attached: yes"));
         assert!(!rendered.contains("Chatmix:"));
@@ -895,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn device_modal_combined_rows_stay_stable_at_40x16_and_40x9() {
+    fn device_modal_combined_rows_stay_stable_at_40x16_and_40x12() {
         let capabilities = vec![
             "lights".to_string(),
             "light color".to_string(),
@@ -960,11 +959,11 @@ mod tests {
             );
         }
 
-        for height in [9, 16] {
+        for height in [12, 16] {
             let rendered = render_with_device(&state(), &editor, 40, height);
             assert_eq!(rendered.lines().count(), usize::from(height));
         }
-        let rendered = render_with_device(&state(), &editor, 40, 9);
+        let rendered = render_with_device(&state(), &editor, 40, 12);
         assert!(rendered.contains("Mic attached"), "{rendered}");
         assert!(rendered.contains("more up"), "{rendered}");
     }
@@ -1114,6 +1113,55 @@ mod tests {
     }
 
     #[test]
+    fn device_modal_wraps_long_messages_in_list_and_subview() {
+        let mut editor =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+        editor.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
+
+        let mut subview = DeviceEditor::new(
+            "Test Device",
+            vec!["anc button modes".to_string()],
+            None,
+            None,
+            false,
+        );
+        subview.handle_key(key(KeyCode::Enter));
+        subview.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &subview, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert!(rendered.contains("F2 save"), "{rendered}");
+    }
+
+    #[test]
+    fn device_subview_and_list_hints_wrap_to_the_modal_width() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["anc button modes".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(
+            compact_text(&rendered).contains(&compact_text("↑/↓/Tab select • Enter/Space toggle")),
+            "{rendered}"
+        );
+
+        let editor =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(
+            compact_text(&rendered).contains(&compact_text(
+                "↑/↓/Tab select • Home/End jump • Enter/Space activate"
+            )),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn device_modal_button_modes_subview_renders_message_in_small_terminal() {
         let mut editor = DeviceEditor::new(
             "Test Device",
@@ -1146,7 +1194,7 @@ mod tests {
     #[test]
     fn device_modal_power_rows_and_subview_render_at_narrow_width() {
         let mut editor = power_rows_editor();
-        let rendered = render_with_device(&state(), &editor, 32, 20);
+        let rendered = render_with_device(&state(), &editor, 40, 20);
 
         for expected in [
             "Inactive time: Never",
@@ -1164,7 +1212,7 @@ mod tests {
         editor.handle_key(key(KeyCode::Char(' ')));
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
-        let rendered = render_with_device(&state(), &editor, 32, 16);
+        let rendered = render_with_device(&state(), &editor, 40, 16);
 
         for expected in [
             "ANC button modes",

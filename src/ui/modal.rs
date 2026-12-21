@@ -2,7 +2,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, Clear},
 };
 
@@ -50,29 +50,59 @@ pub(super) struct ScrollWindow {
     pub(super) draw_indicators: bool,
 }
 
+fn window_start(total: usize, selected: usize, content_height: usize) -> usize {
+    let mut start = 0usize;
+    if selected >= content_height {
+        start = selected + 1 - content_height;
+    }
+    start = start.min(total.saturating_sub(content_height));
+    if selected < start {
+        start = selected;
+    }
+    start
+}
+
 impl ScrollWindow {
     pub(super) fn new(total: usize, selected: usize, height: usize) -> Self {
+        if height == 0 {
+            return Self {
+                start: 0,
+                end: 0,
+                show_up: false,
+                show_down: false,
+                draw_indicators: false,
+            };
+        }
         let scrolling = total > height;
-        let content_height = if scrolling {
-            height.saturating_sub(2).max(1)
-        } else {
-            total.max(1)
-        };
+        if !scrolling {
+            return Self {
+                start: 0,
+                end: total,
+                show_up: false,
+                show_down: false,
+                draw_indicators: false,
+            };
+        }
 
-        let mut start = 0usize;
-        if scrolling && selected >= content_height {
-            start = selected + 1 - content_height;
+        // Indicator rows only consume space when they are actually drawn, so
+        // lists gain a row at the top and bottom of a scroll range.
+        let mut content_height = height.saturating_sub(2).max(1);
+        for _ in 0..4 {
+            let start = window_start(total, selected, content_height);
+            let end = (start + content_height).min(total);
+            let indicators = usize::from(start > 0) + usize::from(end < total);
+            let next = height.saturating_sub(indicators).max(1);
+            if next == content_height {
+                break;
+            }
+            content_height = next;
         }
-        if scrolling {
-            start = start.min(total.saturating_sub(content_height));
-        }
-        if scrolling && selected < start {
-            start = selected;
-        }
+
+        let start = window_start(total, selected, content_height);
         let end = (start + content_height).min(total);
-        let show_up = scrolling && start > 0;
-        let show_down = scrolling && end < total;
-        let draw_indicators = scrolling && height >= 3;
+        let show_up = start > 0;
+        let show_down = end < total;
+        let draw_indicators = height >= 3 && (show_up || show_down);
         Self {
             start,
             end,
@@ -84,14 +114,92 @@ impl ScrollWindow {
 }
 
 /// Split `text` into lines of at most `width` terminal columns.
+///
+/// Wrapping prefers whitespace boundaries and falls back to hard splits for
+/// words wider than the available width.
 pub(super) fn wrap_message(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if text.is_empty() {
         return vec![String::new()];
     }
-    text.chars()
-        .collect::<Vec<_>>()
-        .chunks(width)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return vec![text.to_string()];
+    }
+
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let remaining = chars.len() - start;
+        if remaining <= width {
+            lines.push(chars[start..].iter().collect());
+            break;
+        }
+        let limit = start + width;
+        let search_end = (limit + 1).min(chars.len());
+        let break_at = (start + 1..search_end)
+            .rev()
+            .find(|&index| chars[index].is_whitespace());
+        if let Some(space) = break_at {
+            let line: String = chars[start..space].iter().collect();
+            lines.push(line.trim_end().to_string());
+            start = space + 1;
+            while start < chars.len() && chars[start].is_whitespace() {
+                start += 1;
+            }
+        } else {
+            lines.push(chars[start..limit].iter().collect());
+            start = limit;
+        }
+    }
+
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
+}
+
+/// Append `text` wrapped to `width`, styled with `style`.
+pub(super) fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+    for line in wrap_message(text, width) {
+        lines.push(Line::from(Span::styled(line, style)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_message_prefers_word_boundaries_and_splits_long_words() {
+        assert_eq!(
+            wrap_message("alpha beta gamma", 11),
+            vec!["alpha beta".to_string(), "gamma".to_string()]
+        );
+        assert_eq!(
+            wrap_message("abcdefghij", 4),
+            vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()]
+        );
+        assert_eq!(wrap_message("short", 10), vec!["short".to_string()]);
+        assert_eq!(wrap_message("", 10), vec![String::new()]);
+    }
+
+    #[test]
+    fn scroll_window_uses_the_row_of_hidden_empty_indicator() {
+        let end = ScrollWindow::new(20, 19, 5);
+        assert!(end.show_up);
+        assert!(!end.show_down);
+        assert!(end.draw_indicators);
+        assert_eq!(end.end - end.start, 4);
+
+        let start = ScrollWindow::new(20, 0, 5);
+        assert!(!start.show_up);
+        assert!(start.show_down);
+        assert_eq!(start.end - start.start, 4);
+
+        let empty = ScrollWindow::new(20, 0, 0);
+        assert_eq!(empty.end - empty.start, 0);
+        assert!(!empty.draw_indicators);
+    }
 }

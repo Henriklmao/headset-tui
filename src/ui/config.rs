@@ -1,3 +1,4 @@
+use crate::app::UiState;
 use crate::config::format_presets;
 use crate::config_editor::{ConfigEditor, Row};
 use ratatui::{
@@ -7,10 +8,10 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::modal::{ModalFrame, ScrollWindow};
+use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
 /// Draw the configuration form centered over the main screen.
-pub(super) fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
+pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigEditor) {
     let area = f.area();
     let rows = ConfigEditor::rows();
     let desired_height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
@@ -21,18 +22,33 @@ pub(super) fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     };
     let modal = ModalFrame::new(area, 78, desired_height, title);
     let inner = modal.render(f);
+    let inner_width = usize::from(inner.width);
 
-    let message_lines = usize::from(editor.message.is_some());
-    let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
+    let message = editor.message.as_ref().or(state.last_error.as_ref());
+    let message_lines = message
+        .map(|message| wrap_message(message, inner_width))
+        .unwrap_or_default();
+    let hint = "↑/↓ select • type a key to bind • Enter captures a key";
+    let footer = if editor.capturing_key().is_some() {
+        "Press key • Esc cancel • Alt/Super unsupported"
+    } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
+        "Enter confirm • Esc cancel edit • F2 save"
+    } else {
+        "Enter confirm • F2 save • Esc cancel"
+    };
+    let hint_style = Style::default().fg(Color::DarkGray);
+    let reserved = message_lines.len()
+        + wrap_message(hint, inner_width).len()
+        + wrap_message(footer, inner_width).len();
+    let list_height = usize::from(inner.height).saturating_sub(reserved);
     let total = rows.len();
     let scroll = ScrollWindow::new(total, editor.selected(), list_height);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if scroll.draw_indicators {
-        let top = if scroll.show_up { "▲ more up" } else { "" };
-        lines.push(Line::from(Span::styled(top, indicator_style)));
+    if scroll.draw_indicators && scroll.show_up {
+        lines.push(Line::from(Span::styled("▲ more up", indicator_style)));
     }
 
     for (index, row) in rows
@@ -86,37 +102,19 @@ pub(super) fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
         lines.push(Line::from(Span::styled(padded, line_style)));
     }
 
-    if scroll.draw_indicators {
-        let bottom = if scroll.show_down {
-            "▼ more down"
-        } else {
-            ""
-        };
-        lines.push(Line::from(Span::styled(bottom, indicator_style)));
+    if scroll.draw_indicators && scroll.show_down {
+        lines.push(Line::from(Span::styled("▼ more down", indicator_style)));
     }
 
-    if let Some(message) = &editor.message {
+    for message in &message_lines {
         lines.push(Line::from(Span::styled(
             message.clone(),
             Style::default().fg(Color::Red),
         )));
     }
 
-    lines.push(Line::from(Span::styled(
-        "↑/↓ select • type a key to bind • Enter captures a key",
-        Style::default().fg(Color::DarkGray),
-    )));
-    let footer = if editor.capturing_key().is_some() {
-        "Press key • Esc cancel • Alt/Super unsupported"
-    } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
-        "Enter confirm • Esc cancel edit • F2 save"
-    } else {
-        "Enter confirm • F2 save • Esc cancel"
-    };
-    lines.push(Line::from(Span::styled(
-        footer,
-        Style::default().fg(Color::DarkGray),
-    )));
+    push_wrapped(&mut lines, hint, inner_width, hint_style);
+    push_wrapped(&mut lines, footer, inner_width, hint_style);
 
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -124,7 +122,9 @@ pub(super) fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
 #[cfg(test)]
 mod tests {
     use crate::config::KeyConfig;
-    use crate::ui::tests::{HEIGHT, WIDTH, ch, editor, key, render_with_editor, state};
+    use crate::ui::tests::{
+        HEIGHT, LONG_ERROR, WIDTH, assert_wrapped_text, ch, editor, key, render_with_editor, state,
+    };
     use crossterm::event::KeyCode;
 
     #[test]
@@ -235,5 +235,20 @@ mod tests {
         assert!(rendered.contains("Cancel"));
         assert!(rendered.contains("more up"));
         assert!(!rendered.contains("Default sidetone level"));
+    }
+
+    #[test]
+    fn config_modal_wraps_long_editor_and_state_messages() {
+        let mut editor = editor();
+        editor.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert!(rendered.contains("F2 save"), "{rendered}");
+
+        let mut state = state();
+        state.last_error = Some(LONG_ERROR.to_string());
+        editor.message = None;
+        let rendered = render_with_editor(&state, &KeyConfig::default(), &editor, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
     }
 }
