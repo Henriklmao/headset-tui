@@ -310,7 +310,9 @@ fn device_list_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::tests::{HEIGHT, WIDE_WIDTH, WIDTH, key, render_with_device, state};
+    use crate::ui::tests::{
+        HEIGHT, WIDE_WIDTH, WIDTH, eq_band, eq_info, key, render_with_device, state,
+    };
     use crossterm::event::KeyCode;
 
     #[test]
@@ -1175,5 +1177,61 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn device_modal_renders_volume_limiter_and_equalizer_rows() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "volume limiter".to_string(),
+                "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string(), "bass".to_string()];
+        editor.equalizer_presets_count = Some(2);
+        editor.equalizer_info = Some(eq_info(3));
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Volume limiter: Off",
+            "EQ preset: flat (1/2)",
+            "Equalizer: flat",
+            "Parametric EQ: not configured",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.volume_limiter = true;
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
+        editor.equalizer_curve = Some(vec![0.0; 3]);
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
+        editor.parametric_equalizer = Some(vec![
+            eq_band(100, 2.0, 1.0, crate::equalizer::ParametricKind::LowShelf),
+            eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+        ]);
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Volume limiter: On",
+            "Equalizer: custom (3 bands)",
+            "Parametric EQ: 2 bands",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Parametric);
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Equalizer: parametric"));
     }
 }
