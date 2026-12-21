@@ -141,6 +141,310 @@ fn apply_startup_sidetone(
     }
 }
 
+/// Apply a device write result to the modal and UI state.
+///
+/// On failure the editor and state messages show the error while the editor
+/// value and cache stay untouched. On success `on_success` applies the
+/// outcome-specific updates before the shared cache refresh and message reset.
+fn apply_device_write<F>(
+    editor: &mut DeviceEditor,
+    state: &mut UiState,
+    device_states: &app::DeviceStates,
+    result: Result<(), String>,
+    on_success: F,
+) where
+    F: FnOnce(&mut DeviceEditor, &mut UiState),
+{
+    match result {
+        Ok(()) => {
+            on_success(editor, state);
+            state.device_state = device_states
+                .get(state.device_id)
+                .cloned()
+                .unwrap_or_default();
+            editor.message = None;
+            state.last_error = None;
+        }
+        Err(message) => {
+            editor.message = Some(message.clone());
+            state.last_error = Some(message);
+        }
+    }
+}
+
+/// Handle a device modal outcome, writing to the headset when requested.
+///
+/// Returns `true` when the modal should close.
+fn handle_device_outcome(
+    outcome: DeviceOutcome,
+    editor: &mut DeviceEditor,
+    state: &mut UiState,
+    headset: &dyn Headset,
+    paths: &CachePaths<'_>,
+    device_states: &mut app::DeviceStates,
+) -> bool {
+    match outcome {
+        DeviceOutcome::Continue => false,
+        DeviceOutcome::Close => true,
+        DeviceOutcome::SetLights(on) => {
+            let result = app::write_lights(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, state| {
+                editor.lights_on = on;
+                state.lights_on = on;
+            });
+            false
+        }
+        DeviceOutcome::SetVolume(level) => {
+            let result = app::write_volume(
+                headset,
+                level,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, state| {
+                editor.volume = level.min(headset::SIDETONE_MAX);
+                state.reported_volume = None;
+            });
+            false
+        }
+        DeviceOutcome::SetVolumeLimiter(on) => {
+            let result = app::write_volume_limiter(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.volume_limiter = on;
+            });
+            false
+        }
+        DeviceOutcome::SetAnc(mode) => {
+            let result = app::write_anc(
+                headset,
+                mode,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.anc_mode = mode;
+            });
+            false
+        }
+        DeviceOutcome::SetEqualizerPreset(index) => {
+            let result = app::write_equalizer_preset(
+                headset,
+                index,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.equalizer_preset = index;
+                editor.equalizer_mode = Some(EqualizerMode::Preset);
+            });
+            false
+        }
+        DeviceOutcome::SetEqualizerCurve(bands) => {
+            let result = app::write_equalizer_curve(
+                headset,
+                &bands,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.equalizer_curve = Some(bands);
+                editor.equalizer_mode = Some(EqualizerMode::Custom);
+                editor.finish_write();
+            });
+            false
+        }
+        DeviceOutcome::SetParametricEqualizer(bands) => {
+            let result = app::write_parametric_equalizer(
+                headset,
+                &bands,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.parametric_equalizer = Some(bands);
+                editor.equalizer_mode = Some(EqualizerMode::Parametric);
+                editor.finish_write();
+            });
+            false
+        }
+        DeviceOutcome::SetMicVolume(level) => {
+            let result = app::write_mic_volume(
+                headset,
+                level,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.mic_volume = level.min(app::MIC_VOLUME_MAX);
+            });
+            false
+        }
+        DeviceOutcome::SetNoiseFilter(filter) => {
+            let result = app::write_noise_filter(
+                headset,
+                filter,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.noise_filter = filter;
+            });
+            false
+        }
+        DeviceOutcome::SetRotateToMute(on) => {
+            let result = app::write_rotate_to_mute(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.rotate_to_mute = on;
+            });
+            false
+        }
+        DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
+            let result = app::write_mic_mute_led_brightness(
+                headset,
+                brightness,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.mic_mute_led_brightness = brightness.min(app::MIC_MUTE_LED_MAX);
+            });
+            false
+        }
+        DeviceOutcome::SetLightColor(color) => {
+            let result = app::write_light_color(
+                headset,
+                color,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, state| {
+                editor.light_color = Some(color);
+                editor.lights_on = true;
+                state.lights_on = true;
+            });
+            false
+        }
+        DeviceOutcome::SetNotificationSound(on) => {
+            let result = app::write_notification_sound(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.notification_sound = on;
+            });
+            false
+        }
+        DeviceOutcome::SetVoicePrompts(on) => {
+            let result = app::write_voice_prompts(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.voice_prompts = on;
+            });
+            false
+        }
+        DeviceOutcome::SetInactiveTime(minutes) => {
+            let result = app::write_inactive_time(
+                headset,
+                minutes,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.inactive_time = minutes.min(app::INACTIVE_TIME_MAX);
+            });
+            false
+        }
+        DeviceOutcome::SetBtWhenPoweredOn(on) => {
+            let result = app::write_bt_when_powered_on(
+                headset,
+                on,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.bt_when_powered_on = on;
+            });
+            false
+        }
+        DeviceOutcome::SetBtCallVolume(level) => {
+            let result = app::write_bt_call_volume(
+                headset,
+                level,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.bt_call_volume = level.min(app::BT_CALL_VOLUME_MAX);
+            });
+            false
+        }
+        DeviceOutcome::SetAncStartupMode(mode) => {
+            let result = app::write_anc_startup_mode(
+                headset,
+                mode,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.anc_startup_mode = mode;
+            });
+            false
+        }
+        DeviceOutcome::SetAncButtonModes(modes) => {
+            let result = app::write_anc_button_modes(
+                headset,
+                modes,
+                device_states,
+                state.device_id,
+                paths.device_state,
+            );
+            apply_device_write(editor, state, device_states, result, |editor, _| {
+                editor.anc_button_modes = modes;
+            });
+            false
+        }
+    }
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     keys: &mut KeyConfig,
@@ -252,497 +556,15 @@ fn run_app(
                 _ => DeviceOutcome::Continue,
             };
 
-            match outcome {
-                DeviceOutcome::Continue => {}
-                DeviceOutcome::Close => {
-                    device_editor = None;
-                    last_refresh = Instant::now();
-                }
-                DeviceOutcome::SetLights(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_lights(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.lights_on = on;
-                                active.message = None;
-                                state.lights_on = on;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetVolume(level) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_volume(
-                            &*headset,
-                            level,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.volume = level.min(headset::SIDETONE_MAX);
-                                active.message = None;
-                                state.reported_volume = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetVolumeLimiter(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_volume_limiter(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.volume_limiter = on;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetAnc(mode) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_anc(
-                            &*headset,
-                            mode,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.anc_mode = mode;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetEqualizerPreset(index) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_equalizer_preset(
-                            &*headset,
-                            index,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.equalizer_preset = index;
-                                active.equalizer_mode = Some(EqualizerMode::Preset);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetEqualizerCurve(bands) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_equalizer_curve(
-                            &*headset,
-                            &bands,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.equalizer_curve = Some(bands);
-                                active.equalizer_mode = Some(EqualizerMode::Custom);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                                active.finish_write();
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetParametricEqualizer(bands) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_parametric_equalizer(
-                            &*headset,
-                            &bands,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.parametric_equalizer = Some(bands);
-                                active.equalizer_mode = Some(EqualizerMode::Parametric);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                                active.finish_write();
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetMicVolume(level) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_mic_volume(
-                            &*headset,
-                            level,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.mic_volume = level.min(app::MIC_VOLUME_MAX);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetNoiseFilter(filter) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_noise_filter(
-                            &*headset,
-                            filter,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.noise_filter = filter;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetRotateToMute(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_rotate_to_mute(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.rotate_to_mute = on;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_mic_mute_led_brightness(
-                            &*headset,
-                            brightness,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.mic_mute_led_brightness =
-                                    brightness.min(app::MIC_MUTE_LED_MAX);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetLightColor(color) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_light_color(
-                            &*headset,
-                            color,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.light_color = Some(color);
-                                active.lights_on = true;
-                                active.message = None;
-                                state.lights_on = true;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetNotificationSound(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_notification_sound(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.notification_sound = on;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetVoicePrompts(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_voice_prompts(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.voice_prompts = on;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetInactiveTime(minutes) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_inactive_time(
-                            &*headset,
-                            minutes,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.inactive_time = minutes.min(app::INACTIVE_TIME_MAX);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetBtWhenPoweredOn(on) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_bt_when_powered_on(
-                            &*headset,
-                            on,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.bt_when_powered_on = on;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetBtCallVolume(level) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_bt_call_volume(
-                            &*headset,
-                            level,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.bt_call_volume = level.min(app::BT_CALL_VOLUME_MAX);
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetAncStartupMode(mode) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_anc_startup_mode(
-                            &*headset,
-                            mode,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.anc_startup_mode = mode;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
-                DeviceOutcome::SetAncButtonModes(modes) => {
-                    if let Some(active) = device_editor.as_mut() {
-                        match app::write_anc_button_modes(
-                            &*headset,
-                            modes,
-                            device_states,
-                            state.device_id,
-                            paths.device_state,
-                        ) {
-                            Ok(()) => {
-                                active.anc_button_modes = modes;
-                                active.message = None;
-                                state.device_state = device_states
-                                    .get(state.device_id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                state.last_error = None;
-                            }
-                            Err(message) => {
-                                active.message = Some(message.clone());
-                                state.last_error = Some(message);
-                            }
-                        }
-                    }
-                }
+            let mut close = false;
+            if let Some(active) = device_editor.as_mut() {
+                close =
+                    handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
+            }
+
+            if close {
+                device_editor = None;
+                last_refresh = Instant::now();
             }
 
             continue;
