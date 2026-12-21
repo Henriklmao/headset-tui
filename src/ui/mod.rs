@@ -288,22 +288,40 @@ fn draw_with_overlays(
         )]));
     }
 
-    let status_height = if state.verbose_mode {
-        ((battery_text.len() as u16) + 2)
-            .min(area.height.saturating_sub(11).max(3))
-            .min(area.height)
+    const TITLE_HEIGHT: u16 = 3;
+    const STATUS_MIN_HEIGHT: u16 = 3;
+    const MAIN_MIN_HEIGHT: u16 = 3;
+
+    let inner_height = area.height.saturating_sub(2);
+    let footer_budget = inner_height
+        .saturating_sub(TITLE_HEIGHT + STATUS_MIN_HEIGHT + MAIN_MIN_HEIGHT)
+        .clamp(1, footer::MAX_FOOTER_LINES as u16) as usize;
+    let footer_width = area.width.saturating_sub(2) as usize;
+    let footer_lines = footer::build_footer_lines(state, keys, footer_width, footer_budget);
+    let footer_height = footer_lines.len() as u16;
+
+    let status_available = inner_height.saturating_sub(
+        TITLE_HEIGHT
+            .saturating_add(MAIN_MIN_HEIGHT)
+            .saturating_add(footer_height),
+    );
+    let desired_status_height = if state.verbose_mode {
+        (battery_text.len() as u16)
+            .saturating_add(2)
+            .max(STATUS_MIN_HEIGHT)
     } else {
         5
     };
+    let status_height = desired_status_height.min(status_available);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
         .constraints(
             [
-                Constraint::Length(3),
+                Constraint::Length(TITLE_HEIGHT),
                 Constraint::Length(status_height),
-                Constraint::Min(3),
-                Constraint::Length(3),
+                Constraint::Min(MAIN_MIN_HEIGHT),
+                Constraint::Length(footer_height),
             ]
             .as_ref(),
         )
@@ -338,7 +356,7 @@ fn draw_with_overlays(
         f.render_widget(text, chunks[2]);
     }
 
-    footer::draw_footer(f, chunks[3], state, keys);
+    footer::draw_footer(f, chunks[3], &footer_lines);
 
     if show_help {
         help::draw_help_overlay(f, keys, &state.presets);
@@ -1016,7 +1034,7 @@ pub(crate) mod tests {
         assert_eq!(buffer.area().width, 40);
         assert!(rendered.contains("Status — verbose"));
         assert!(rendered.contains("Sidetone Level"));
-        assert!(rendered.contains("Dec-1"));
+        assert!(rendered.contains("←/A -1"));
     }
 
     #[test]
@@ -1070,6 +1088,65 @@ pub(crate) mod tests {
             gain,
             q,
             kind,
+        }
+    }
+
+    #[test]
+    fn wide_footer_reserves_three_rows_and_trims_secondary_groups_on_short_terminals() {
+        let wide = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 200, 24));
+        for expected in [
+            "Sidetone   ↓/S -10 · ←/A -1 · →/D +1 · ↑/W +10 · F full · E none",
+            "Presets    1-5: 0,32,64,96,128",
+            "V verbose · C config · M device · P headset · ? help · Q quit",
+        ] {
+            assert!(wide.contains(expected), "{expected:?} missing:\n{wide}");
+        }
+
+        // Enough height for two footer rows: presets and verbose/headset go.
+        let two_rows = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 200, 13));
+        assert!(
+            two_rows.contains("Sidetone   ↓/S -10 · ←/A -1 · →/D +1 · ↑/W +10 · F full · E none"),
+            "{two_rows}"
+        );
+        assert!(
+            two_rows.contains("C config · M device · ? help · Q quit"),
+            "{two_rows}"
+        );
+        assert!(!two_rows.contains("Presets"), "{two_rows}");
+        assert!(!two_rows.contains("V verbose"), "{two_rows}");
+        assert!(!two_rows.contains("P headset"), "{two_rows}");
+
+        // Only one footer row left: keep core help/quit and the primary actions.
+        let one_row = buffer_to_string(&render_buffer(&state(), &KeyConfig::default(), 200, 12));
+        assert!(one_row.contains("? help"), "{one_row}");
+        assert!(one_row.contains("Q quit"), "{one_row}");
+        assert!(one_row.contains("←/A -1"), "{one_row}");
+        assert!(!one_row.contains("Presets"), "{one_row}");
+        assert!(!one_row.contains("V verbose"), "{one_row}");
+    }
+
+    #[test]
+    fn tiny_terminals_still_render_the_computed_footer() {
+        for (width, height) in [(40, 9), (40, 12), (60, 16)] {
+            let buffer = render_buffer(&state(), &KeyConfig::default(), width, height);
+            let rendered = buffer_to_string(&buffer);
+
+            assert_eq!(buffer.area().width, width);
+            assert_eq!(buffer.area().height, height);
+            assert!(
+                rendered.contains("Headset TUI"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("? help") && rendered.contains("Q quit"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= usize::from(width)),
+                "{width}x{height}:\n{rendered}"
+            );
         }
     }
 }
