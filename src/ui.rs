@@ -17,7 +17,7 @@ use ratatui::{
 
 mod modal;
 
-use modal::{ModalFrame, ScrollWindow};
+use modal::{ModalFrame, ScrollWindow, footer_lines, wrap_message};
 
 /// Wrap the verbose capabilities summary to `width` terminal columns.
 ///
@@ -99,14 +99,7 @@ fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
 
     let mut clamped = Vec::new();
     for line in lines {
-        let chars: Vec<char> = line.chars().collect();
-        if chars.len() <= width {
-            clamped.push(line);
-        } else {
-            for chunk in chars.chunks(width) {
-                clamped.push(chunk.iter().collect());
-            }
-        }
+        clamped.extend(wrap_message(&line, width));
     }
     clamped
 }
@@ -359,22 +352,7 @@ fn draw_with_overlays(
         format!("[{}] Quit", key_label(keys.quit)),
     ];
     let footer_width = chunks[3].width as usize;
-    let mut help_lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for group in groups {
-        if current.is_empty() {
-            current = group;
-        } else if current.chars().count() + 1 + group.chars().count() <= footer_width {
-            current.push(' ');
-            current.push_str(&group);
-        } else {
-            help_lines.push(current);
-            current = group;
-        }
-    }
-    if !current.is_empty() {
-        help_lines.push(current);
-    }
+    let mut help_lines = footer_lines(&groups, footer_width);
 
     let preset_values = format_presets(&state.presets.map(|value| value.min(SIDETONE_MAX)));
     help_lines.push(format!(

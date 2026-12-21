@@ -82,3 +82,37 @@ impl ScrollWindow {
         }
     }
 }
+
+/// Split `text` into lines of at most `width` terminal columns.
+pub(super) fn wrap_message(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    text.chars()
+        .collect::<Vec<_>>()
+        .chunks(width)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+/// Greedily pack footer hints into lines no wider than `width`.
+pub(super) fn footer_lines(hints: &[String], width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for hint in hints {
+        if current.is_empty() {
+            current.push_str(hint);
+        } else if current.chars().count() + 1 + hint.chars().count() <= width {
+            current.push(' ');
+            current.push_str(hint);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(hint);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
