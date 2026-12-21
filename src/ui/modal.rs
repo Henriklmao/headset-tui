@@ -40,3 +40,45 @@ impl ModalFrame {
         self.inner
     }
 }
+
+/// Visible slice and boundary indicators for a scrollable list.
+pub(super) struct ScrollWindow {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) show_up: bool,
+    pub(super) show_down: bool,
+    pub(super) draw_indicators: bool,
+}
+
+impl ScrollWindow {
+    pub(super) fn new(total: usize, selected: usize, height: usize) -> Self {
+        let scrolling = total > height;
+        let content_height = if scrolling {
+            height.saturating_sub(2).max(1)
+        } else {
+            total.max(1)
+        };
+
+        let mut start = 0usize;
+        if scrolling && selected >= content_height {
+            start = selected + 1 - content_height;
+        }
+        if scrolling {
+            start = start.min(total.saturating_sub(content_height));
+        }
+        if scrolling && selected < start {
+            start = selected;
+        }
+        let end = (start + content_height).min(total);
+        let show_up = scrolling && start > 0;
+        let show_down = scrolling && end < total;
+        let draw_indicators = scrolling && height >= 3;
+        Self {
+            start,
+            end,
+            show_up,
+            show_down,
+            draw_indicators,
+        }
+    }
+}

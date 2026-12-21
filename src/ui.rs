@@ -17,7 +17,7 @@ use ratatui::{
 
 mod modal;
 
-use modal::ModalFrame;
+use modal::{ModalFrame, ScrollWindow};
 
 /// Wrap the verbose capabilities summary to `width` terminal columns.
 ///
@@ -473,37 +473,22 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
     let message_lines = usize::from(editor.message.is_some());
     let list_height = usize::from(inner.height).saturating_sub(2 + message_lines);
     let total = rows.len();
-    let scrolling = total > list_height;
-    let content_height = if scrolling {
-        list_height.saturating_sub(2).max(1)
-    } else {
-        total
-    };
-
-    let mut start = 0usize;
-    if scrolling && editor.selected() >= content_height {
-        start = editor.selected() + 1 - content_height;
-    }
-    if scrolling {
-        start = start.min(total.saturating_sub(content_height));
-    }
-    if editor.selected() < start {
-        start = editor.selected();
-    }
-    let end = (start + content_height).min(total);
-    let show_up = scrolling && start > 0;
-    let show_down = scrolling && end < total;
-    let draw_indicators = scrolling && list_height >= 3;
+    let scroll = ScrollWindow::new(total, editor.selected(), list_height);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if draw_indicators {
-        let top = if show_up { "▲ more up" } else { "" };
+    if scroll.draw_indicators {
+        let top = if scroll.show_up { "▲ more up" } else { "" };
         lines.push(Line::from(Span::styled(top, indicator_style)));
     }
 
-    for (index, row) in rows.iter().enumerate().skip(start).take(end - start) {
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .skip(scroll.start)
+        .take(scroll.end - scroll.start)
+    {
         let selected = index == editor.selected();
         let line_style = if selected {
             Style::default()
@@ -549,8 +534,12 @@ fn draw_config_modal(f: &mut Frame, editor: &ConfigEditor) {
         lines.push(Line::from(Span::styled(padded, line_style)));
     }
 
-    if draw_indicators {
-        let bottom = if show_down { "▼ more down" } else { "" };
+    if scroll.draw_indicators {
+        let bottom = if scroll.show_down {
+            "▼ more down"
+        } else {
+            ""
+        };
         lines.push(Line::from(Span::styled(bottom, indicator_style)));
     }
 
@@ -669,40 +658,25 @@ fn device_list_lines(
     } else {
         editor.selected().min(total - 1)
     };
-    let scrolling = total > list_height;
-    let content_height = if scrolling {
-        list_height.saturating_sub(2).max(1)
-    } else {
-        total.max(1)
-    };
-
-    let mut start = 0usize;
-    if scrolling && selected >= content_height {
-        start = selected + 1 - content_height;
-    }
-    if scrolling {
-        start = start.min(total.saturating_sub(content_height));
-    }
-    if scrolling && selected < start {
-        start = selected;
-    }
-    let end = (start + content_height).min(total);
-    let show_up = scrolling && start > 0;
-    let show_down = scrolling && end < total;
-    let draw_indicators = scrolling && list_height >= 3;
+    let scroll = ScrollWindow::new(total, selected, list_height);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if draw_indicators {
-        let top = if show_up { "▲ more up" } else { "" };
+    if scroll.draw_indicators {
+        let top = if scroll.show_up { "▲ more up" } else { "" };
         lines.push(Line::from(Span::styled(top, indicator_style)));
     }
 
     if rows.is_empty() {
         lines.push(Line::from("No device controls available"));
     } else {
-        for (index, row) in rows.iter().enumerate().skip(start).take(end - start) {
+        for (index, row) in rows
+            .iter()
+            .enumerate()
+            .skip(scroll.start)
+            .take(scroll.end - scroll.start)
+        {
             let is_selected = index == selected;
             let line_style = if is_selected {
                 Style::default()
@@ -835,8 +809,12 @@ fn device_list_lines(
         }
     }
 
-    if draw_indicators {
-        let bottom = if show_down { "▼ more down" } else { "" };
+    if scroll.draw_indicators {
+        let bottom = if scroll.show_down {
+            "▼ more down"
+        } else {
+            ""
+        };
         lines.push(Line::from(Span::styled(bottom, indicator_style)));
     }
 
@@ -1455,33 +1433,13 @@ fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
     } else {
         picker.selected.min(total - 1)
     };
-    let scrolling = total > list_height;
-    let content_height = if scrolling {
-        list_height.saturating_sub(2).max(1)
-    } else {
-        total.max(1)
-    };
-
-    let mut start = 0usize;
-    if scrolling && selected >= content_height {
-        start = selected + 1 - content_height;
-    }
-    if scrolling {
-        start = start.min(total.saturating_sub(content_height));
-    }
-    if scrolling && selected < start {
-        start = selected;
-    }
-    let end = (start + content_height).min(total);
-    let show_up = scrolling && start > 0;
-    let show_down = scrolling && end < total;
-    let draw_indicators = scrolling && list_height >= 3;
+    let scroll = ScrollWindow::new(total, selected, list_height);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if draw_indicators {
-        let top = if show_up { "▲ more up" } else { "" };
+    if scroll.draw_indicators {
+        let top = if scroll.show_up { "▲ more up" } else { "" };
         lines.push(Line::from(Span::styled(top, indicator_style)));
     }
 
@@ -1492,8 +1450,8 @@ fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
             .entries
             .iter()
             .enumerate()
-            .skip(start)
-            .take(end - start)
+            .skip(scroll.start)
+            .take(scroll.end - scroll.start)
         {
             let is_selected = index == selected;
             let line_style = if is_selected {
@@ -1542,8 +1500,12 @@ fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
         }
     }
 
-    if draw_indicators {
-        let bottom = if show_down { "▼ more down" } else { "" };
+    if scroll.draw_indicators {
+        let bottom = if scroll.show_down {
+            "▼ more down"
+        } else {
+            ""
+        };
         lines.push(Line::from(Span::styled(bottom, indicator_style)));
     }
 
