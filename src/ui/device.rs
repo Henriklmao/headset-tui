@@ -69,6 +69,15 @@ fn hidden_control_rows(entries: &[DeviceListEntry], start: usize, end: usize) ->
     (count_rows(&entries[..start]), count_rows(&entries[end..]))
 }
 
+fn fit_row_text(text: String, suffix: &str, width: usize) -> String {
+    if suffix.is_empty() {
+        return text;
+    }
+    let available = width.saturating_sub(suffix.chars().count());
+    let base: String = text.chars().take(available).collect();
+    format!("{base}{suffix}")
+}
+
 fn opens_subview(row: DeviceRow) -> bool {
     matches!(
         row,
@@ -315,7 +324,7 @@ fn device_list_lines(
                 Style::default()
             };
 
-            let mut text = match row {
+            let text = match row {
                 DeviceRow::Lights => {
                     format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
                 }
@@ -431,14 +440,15 @@ fn device_list_lines(
                     }
                 ),
             };
-            if opens_subview(row) {
-                text.push_str(" ›");
-            }
-            if is_read_only(row) {
-                text.push_str(" (read-only)");
-            }
-
-            let padded = format!("{text:<width$}", width = inner.width as usize);
+            let suffix = if opens_subview(row) {
+                " ›"
+            } else if is_read_only(row) {
+                " (read-only)"
+            } else {
+                ""
+            };
+            let text = fit_row_text(text, suffix, inner_width);
+            let padded = format!("{text:<width$}", width = inner_width);
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
     }
@@ -1763,6 +1773,65 @@ mod tests {
             assert!(!rendered.contains("▲ "), "{context}");
             assert!(!rendered.contains("▲ 1"), "{context}");
         }
+    }
+
+    #[test]
+    fn fit_row_text_preserves_suffix_markers_within_width() {
+        let subview = fit_row_text(
+            "a very long row label that will not fit".to_string(),
+            " ›",
+            20,
+        );
+        assert_eq!(subview.chars().count(), 20);
+        assert!(subview.ends_with(" ›"), "{subview:?}");
+
+        let read_only = fit_row_text(
+            "a very long read only row label".to_string(),
+            " (read-only)",
+            20,
+        );
+        assert_eq!(read_only.chars().count(), 20);
+        assert!(read_only.ends_with(" (read-only)"), "{read_only:?}");
+    }
+
+    #[test]
+    fn device_modal_keeps_suffix_markers_visible_at_40_columns() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "anc button modes".to_string(),
+                "microphone mute status".to_string(),
+                "microphone attachment status".to_string(),
+            ],
+            Some(true),
+            Some(false),
+            false,
+        );
+        editor.anc_button_modes = crate::headset::AncButtonModes {
+            off: true,
+            anc: true,
+            ambient: false,
+        };
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let subview_row = rendered
+            .lines()
+            .find(|line| line.contains("ANC button modes:"))
+            .expect("subview row rendered");
+        assert!(subview_row.contains('›'), "{rendered}");
+        let mic_row = rendered
+            .lines()
+            .find(|line| line.contains("Mic: muted"))
+            .expect("mic status row rendered");
+        assert!(mic_row.contains("(read-only)"), "{rendered}");
+        let attached_row = rendered
+            .lines()
+            .find(|line| line.contains("Mic attached: no"))
+            .expect("mic attachment row rendered");
+        assert!(attached_row.contains("(read-only)"), "{rendered}");
     }
 
     #[test]
