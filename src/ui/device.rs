@@ -1744,6 +1744,20 @@ mod tests {
     }
 
     #[test]
+    fn device_modal_does_not_show_phantom_up_indicator_above_first_row_at_40x12() {
+        let mut editor = all_capabilities_editor();
+        for message in [None, Some("write failed while the device was busy")] {
+            editor.message = message.map(str::to_string);
+            let rendered = render_with_device(&state(), &editor, 40, 12);
+            let context = format!("message {message:?}:\n{rendered}");
+            assert!(rendered.contains("Lights & sound"), "{context}");
+            assert!(rendered.contains("Lights: Off"), "{context}");
+            assert!(!rendered.contains("▲ "), "{context}");
+            assert!(!rendered.contains("▲ 1"), "{context}");
+        }
+    }
+
+    #[test]
     fn device_modal_page_keys_move_selection_and_update_compact_indicators() {
         let mut editor = all_capabilities_editor();
         let rendered = render_with_device(&state(), &editor, 40, 16);

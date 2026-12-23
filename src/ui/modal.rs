@@ -91,8 +91,8 @@ impl ScrollWindow {
         }
 
         // Indicator rows only consume space when they are actually drawn, so
-        // lists gain a row at the top and bottom of a scroll range.
-        let mut content_height = height.saturating_sub(2).max(1);
+        // start from the one-indicator layout and grow/shrink to fit.
+        let mut content_height = height.saturating_sub(1).max(1);
         for _ in 0..4 {
             let start = window_start(total, selected, content_height);
             let end = (start + content_height).min(total);
@@ -321,5 +321,32 @@ mod tests {
         let fits = ScrollWindow::new(4, 1, 5);
         assert!(fits.up_indicator(style).is_none());
         assert!(fits.down_indicator(style).is_none());
+    }
+
+    #[test]
+    fn scroll_window_keeps_selection_at_top_without_a_phantom_up_indicator() {
+        let style = Style::default();
+        for height in [3, 4, 5, 6] {
+            for selected in 0..=height - 2 {
+                let window = ScrollWindow::new(40, selected, height);
+                assert_eq!(window.start, 0, "height {height}, selected {selected}");
+                assert!(!window.show_up, "height {height}, selected {selected}");
+                assert!(window.up_indicator(style).is_none());
+                assert!(window.show_down, "height {height}, selected {selected}");
+                assert_eq!(window.end - window.start, height - 1);
+            }
+        }
+
+        let height = 5;
+        let window = ScrollWindow::new(40, height - 1, height);
+        assert!(window.start > 0);
+        assert!(window.show_up);
+        assert_eq!(
+            window
+                .up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 2")
+        );
     }
 }
