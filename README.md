@@ -42,7 +42,7 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, v
 - **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
 - **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set the **light color** (`#RRGGBB`), toggle **notification sound** and **voice prompts**, set **volume** (`0–128`), toggle the **volume limiter**, cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, edit a **custom multi-band equalizer** and a **structured parametric equalizer**, set **microphone volume** (`0–128`), cycle the **microphone noise filter** (`Off` → `Low` → `High`), toggle **rotate to mute**, set **microphone mute LED brightness** (`0–3`), set **inactive time** (`0–90` min), toggle **Bluetooth when powered on**, set **Bluetooth call volume** (`0–100`), cycle **ANC startup mode**, edit **ANC button modes** in a checkbox subview, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
 - **Verbose Diagnostics (`v`)** — View battery state, voltage when reported, active mode, sidetone support and source, remaining/full time, key status, read-only **Chatmix** dial position, and a wrapped list of reported capabilities when available.
-- **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic key-help overlay.
+- **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic, scrollable key-help overlay.
 - **Waybar Scroll & Script CLI** — `--increase`, `--decrease`, `--set-sidetone`, and `--toggle-sidetone` for Waybar scroll handlers, keybindings, and automation scripts.
 - **Multi-Device Selection (`p` / `--device`)** — Pick a connected headset in the TUI with `p`; the choice is saved to `config.toml`. You can also target a specific headset by USB `VID:PID` via `--device` or `config.toml`.
 - **Per-Device Sidetone & State Persistence** — Remembers sidetone globally and lights, light color, notification sound, voice prompts, volume, volume limiter, ANC, EQ preset, custom EQ curve, parametric EQ bands, active EQ mode, microphone volume, noise filter, rotate-to-mute, mute LED brightness, inactive time, Bluetooth settings, and ANC startup/button modes per device across restarts for headsets that do not support hardware read-back (such as many Corsair models).
@@ -257,6 +257,12 @@ headset-tui
 | `1` – `5` | Jump to sidetone presets 1–5 (default `0, 32, 64, 96, 128`) |
 
 > Keys `h`, `j`, `k`, `l`, `+`, `-`, and `1`–`5` are reserved for fixed shortcuts and cannot be assigned to other actions.
+
+### Small Terminals and Key Help
+
+The TUI needs at least `40x12` characters. Below that size it shows `Terminal too small — need at least 40x12` instead of a clipped or broken layout. Long error messages and modal hints wrap to the available panel width.
+
+The Key Help overlay grows with its content. On terminals too short to show every line, scroll it with `↑`/`↓`/`PgUp`/`PgDn`; a position indicator such as `1–13/22` shows the visible range. `Esc`, `?`, or `Enter` closes the overlay (the configured `keys.help` binding also opens and closes it), while `Esc` quits from the main screen.
 
 ### Device Controls Modal (`m`)
 

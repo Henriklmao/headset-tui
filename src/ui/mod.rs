@@ -20,7 +20,14 @@ mod help;
 mod modal;
 mod picker;
 
-use modal::wrap_message;
+use modal::{push_wrapped, wrap_message};
+
+/// Smallest terminal supported by the full layout.
+pub const MIN_TERMINAL_WIDTH: u16 = 40;
+pub const MIN_TERMINAL_HEIGHT: u16 = 12;
+
+/// Message shown when the terminal is below the minimum supported size.
+pub const TOO_SMALL_MESSAGE: &str = "Terminal too small — need at least 40x12";
 
 /// Wrap the verbose capabilities summary to `width` terminal columns.
 ///
@@ -107,17 +114,31 @@ fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
     clamped
 }
 
+fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect) {
+    let width = usize::from(area.width.max(1));
+    let wrapped = wrap_message(TOO_SMALL_MESSAGE, width);
+    let height = (wrapped.len() as u16).min(area.height);
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = ratatui::layout::Rect::new(area.x, y, area.width, height);
+    let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
+    let paragraph = Paragraph::new(text)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(Color::Yellow));
+    f.render_widget(paragraph, rect);
+}
+
 pub fn draw_with_modal(
     f: &mut Frame,
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, None, None);
+    draw_with_overlays(f, state, keys, editor, None, None, None);
 }
 
 /// Draw the main screen with the optional configuration modal and help
 /// overlay.
+#[allow(dead_code)]
 pub fn draw_with_help(
     f: &mut Frame,
     state: &UiState,
@@ -125,7 +146,18 @@ pub fn draw_with_help(
     editor: Option<&ConfigEditor>,
     show_help: bool,
 ) {
-    draw_with_overlays(f, state, keys, editor, show_help, None, None);
+    draw_with_overlays(f, state, keys, editor, show_help.then_some(0), None, None);
+}
+
+/// Draw the main screen with the help overlay at a saved scroll offset.
+pub fn draw_with_help_scroll(
+    f: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    scroll: usize,
+) {
+    draw_with_overlays(f, state, keys, editor, Some(scroll), None, None);
 }
 
 /// Draw the main screen with the optional device controls modal.
@@ -136,7 +168,7 @@ pub fn draw_with_device(
     editor: Option<&ConfigEditor>,
     device: Option<&DeviceEditor>,
 ) {
-    draw_with_overlays(f, state, keys, editor, false, device, None);
+    draw_with_overlays(f, state, keys, editor, None, device, None);
 }
 
 /// Draw the main screen with the headset picker modal.
@@ -146,7 +178,7 @@ pub fn draw_with_picker(
     keys: &KeyConfig,
     picker: Option<&DevicePicker>,
 ) {
-    draw_with_overlays(f, state, keys, None, false, None, picker);
+    draw_with_overlays(f, state, keys, None, None, None, picker);
 }
 
 fn draw_with_overlays(
@@ -154,11 +186,15 @@ fn draw_with_overlays(
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
-    show_help: bool,
+    help_scroll: Option<usize>,
     device: Option<&DeviceEditor>,
     picker: Option<&DevicePicker>,
 ) {
     let area = f.area();
+    if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
+        draw_too_small(f, area);
+        return;
+    }
     let status_inner_width = area.width.saturating_sub(4) as usize;
 
     // Title
@@ -282,10 +318,12 @@ fn draw_with_overlays(
     }
 
     if let Some(error) = &state.last_error {
-        battery_text.push(Line::from(vec![Span::styled(
-            format!("󰅚 {error}"),
+        push_wrapped(
+            &mut battery_text,
+            &format!("󰅚 {error}"),
+            status_inner_width,
             Style::default().fg(Color::Red),
-        )]));
+        );
     }
 
     const TITLE_HEIGHT: u16 = 3;
@@ -305,13 +343,14 @@ fn draw_with_overlays(
             .saturating_add(MAIN_MIN_HEIGHT)
             .saturating_add(footer_height),
     );
-    let desired_status_height = if state.verbose_mode {
-        (battery_text.len() as u16)
-            .saturating_add(2)
-            .max(STATUS_MIN_HEIGHT)
+    let minimum_status_height = if state.verbose_mode {
+        STATUS_MIN_HEIGHT
     } else {
         5
     };
+    let desired_status_height = (battery_text.len() as u16)
+        .saturating_add(2)
+        .max(minimum_status_height);
     let status_height = desired_status_height.min(status_available);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -358,12 +397,12 @@ fn draw_with_overlays(
 
     footer::draw_footer(f, chunks[3], &footer_lines);
 
-    if show_help {
-        help::draw_help_overlay(f, keys, &state.presets);
+    if let Some(scroll) = help_scroll {
+        help::draw_help_overlay(f, keys, &state.presets, scroll);
     }
 
     if let Some(editor) = editor {
-        config::draw_config_modal(f, editor);
+        config::draw_config_modal(f, state, editor);
     }
 
     if let Some(device) = device {
@@ -375,9 +414,19 @@ fn draw_with_overlays(
     }
 }
 
-/// Lines rendered inside the key help overlay.
+/// Logical lines of the key help overlay before width-aware wrapping.
 pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
     help::help_overlay_lines(keys, presets)
+}
+
+/// Number of wrapped help overlay lines at `terminal_width`.
+pub fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize {
+    help::wrapped_help_line_count(keys, presets, terminal_width)
+}
+
+/// Number of help overlay lines visible at `terminal_height`.
+pub fn help_visible_lines(total: usize, terminal_height: u16) -> usize {
+    help::visible_help_lines(total, terminal_height)
 }
 
 #[cfg(test)]
@@ -396,6 +445,8 @@ pub(crate) mod tests {
     pub(crate) const HEIGHT: u16 = 24;
     /// Wide enough that the whole help footer fits on one row.
     pub(crate) const WIDE_WIDTH: u16 = 200;
+    /// Error message long enough to wrap in panels and modals.
+    pub(crate) const LONG_ERROR: &str = "headsetcontrol failed to write the requested setting because the device disconnected and the retry attempt also timed out after 5 seconds";
 
     pub(crate) fn state() -> UiState {
         let mut state = UiState::new(42, Mode::Normal);
@@ -477,10 +528,20 @@ pub(crate) mod tests {
         width: u16,
         height: u16,
     ) -> String {
+        render_with_help_scroll(state, keys, width, height, 0)
+    }
+
+    pub(crate) fn render_with_help_scroll(
+        state: &UiState,
+        keys: &KeyConfig,
+        width: u16,
+        height: u16,
+        scroll: usize,
+    ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
-            .draw(|frame| draw_with_help(frame, state, keys, None, true))
+            .draw(|frame| draw_with_help_scroll(frame, state, keys, None, scroll))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -534,6 +595,43 @@ pub(crate) mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Remove layout characters and whitespace so wrapped text can be matched
+    /// across line breaks.
+    pub(crate) fn compact_text(rendered: &str) -> String {
+        rendered
+            .chars()
+            .filter(|character| {
+                !character.is_whitespace()
+                    && !matches!(
+                        character,
+                        '│' | '─'
+                            | '┌'
+                            | '┐'
+                            | '└'
+                            | '┘'
+                            | '├'
+                            | '┤'
+                            | '┬'
+                            | '┴'
+                            | '┼'
+                            | '█'
+                            | '▓'
+                            | '▒'
+                            | '░'
+                    )
+            })
+            .collect()
+    }
+
+    pub(crate) fn assert_wrapped_text(rendered: &str, message: &str) {
+        let compact_rendered = compact_text(rendered);
+        let compact_message = compact_text(message);
+        assert!(
+            compact_rendered.contains(&compact_message),
+            "{message:?} was clipped:\n{rendered}"
+        );
     }
 
     /// Position of the first cell where `needle` starts, if it was rendered.
@@ -1127,7 +1225,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tiny_terminals_still_render_the_computed_footer() {
-        for (width, height) in [(40, 9), (40, 12), (60, 16)] {
+        for (width, height) in [(40, 12), (60, 16)] {
             let buffer = render_buffer(&state(), &KeyConfig::default(), width, height);
             let rendered = buffer_to_string(&buffer);
 
@@ -1142,11 +1240,115 @@ pub(crate) mod tests {
                 "{width}x{height}:\n{rendered}"
             );
             assert!(
+                !rendered.contains("Terminal too small"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
                 rendered
                     .lines()
                     .all(|line| line.chars().count() <= usize::from(width)),
                 "{width}x{height}:\n{rendered}"
             );
         }
+    }
+
+    fn assert_too_small_text(rendered: &str, width: u16, height: u16) {
+        assert!(
+            compact_text(rendered).contains(&compact_text(TOO_SMALL_MESSAGE)),
+            "{width}x{height}:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .all(|line| line.chars().count() <= usize::from(width)),
+            "{width}x{height}:\n{rendered}"
+        );
+    }
+
+    fn assert_too_small(buffer: &Buffer, width: u16, height: u16) {
+        assert_eq!(buffer.area().width, width);
+        assert_eq!(buffer.area().height, height);
+        assert_too_small_text(&buffer_to_string(buffer), width, height);
+    }
+
+    #[test]
+    fn terminals_below_minimum_show_a_centered_hint_on_every_draw_path() {
+        let state = state();
+        let keys = KeyConfig::default();
+        let editor = editor();
+        let device =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+        let picker = DevicePicker::new(Vec::new(), None);
+
+        for (width, height) in [(20, 5), (39, 9), (40, 11), (39, 12)] {
+            assert_too_small(&render_buffer(&state, &keys, width, height), width, height);
+            assert_too_small_text(
+                &render_with_editor(&state, &keys, &editor, width, height),
+                width,
+                height,
+            );
+            assert_too_small_text(
+                &render_with_device(&state, &device, width, height),
+                width,
+                height,
+            );
+            assert_too_small_text(
+                &render_with_picker(&state, &picker, width, height),
+                width,
+                height,
+            );
+            assert_too_small_text(
+                &render_with_help(&state, &keys, width, height),
+                width,
+                height,
+            );
+        }
+
+        let buffer = render_buffer(&state, &keys, 20, 5);
+        let rendered = buffer_to_string(&buffer);
+        let (_, y) = find_text(&buffer, "Terminal").expect("message rendered");
+        assert!(y > 0 && y < buffer.area().height - 1, "{rendered}");
+    }
+
+    #[test]
+    fn minimum_size_renders_normal_screens_without_the_too_small_hint() {
+        let state = state();
+        let keys = KeyConfig::default();
+        let editor = editor();
+        let device =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+        let picker = DevicePicker::new(Vec::new(), None);
+
+        let screens = [
+            buffer_to_string(&render_buffer(&state, &keys, 40, 12)),
+            render_with_editor(&state, &keys, &editor, 40, 12),
+            render_with_device(&state, &device, 40, 12),
+            render_with_picker(&state, &picker, 40, 12),
+            render_with_help(&state, &keys, 40, 12),
+        ];
+        for rendered in screens {
+            assert!(
+                !rendered.contains(TOO_SMALL_MESSAGE),
+                "minimum size should render the normal layout:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_error_message_wraps_in_the_main_screen() {
+        let mut state = state();
+        state.last_error = Some(LONG_ERROR.to_string());
+
+        let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert_eq!(color_at(&buffer, "headsetcontrol failed"), Color::Red);
+        assert!(
+            rendered
+                .lines()
+                .all(|line| line.chars().count() <= usize::from(WIDTH)),
+            "{rendered}"
+        );
     }
 }

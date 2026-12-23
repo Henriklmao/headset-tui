@@ -5,6 +5,8 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use super::modal::{push_wrapped, wrap_message};
+
 fn format_eq_number(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
@@ -296,8 +298,7 @@ pub(super) fn custom_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     custom: &CustomEqEditor,
-    message: Option<&String>,
-    message_lines: usize,
+    message_lines: &[String],
 ) -> Vec<Line<'static>> {
     let info = custom.info;
     let total = custom.bands.len();
@@ -349,9 +350,13 @@ pub(super) fn custom_equalizer_lines(
         ]));
     }
 
+    let first_footer = "←/→ band • ↑/↓ gain • r/R reset";
+    let second_footer = "F2 apply • Esc discard";
+    let footer_rows = wrap_message(first_footer, inner_width).len()
+        + wrap_message(second_footer, inner_width).len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + label_rows + 2 + message_lines;
+    let fixed_lines = 2 + label_rows + footer_rows + message_lines.len();
     let chart_rows = usize::from(inner.height).saturating_sub(fixed_lines);
     if total > 0 {
         if chart_rows >= 3 {
@@ -389,20 +394,15 @@ pub(super) fn custom_equalizer_lines(
         }
     }
 
-    if let Some(message) = message {
+    for message in message_lines {
         lines.push(Line::from(Span::styled(
             message.clone(),
             Style::default().fg(Color::Red),
         )));
     }
-    lines.push(Line::from(Span::styled(
-        "←/→ band • ↑/↓ gain • r/R reset",
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        "F2 apply • Esc discard",
-        Style::default().fg(Color::DarkGray),
-    )));
+    let hint_style = Style::default().fg(Color::DarkGray);
+    push_wrapped(&mut lines, first_footer, inner_width, hint_style);
+    push_wrapped(&mut lines, second_footer, inner_width, hint_style);
     lines
 }
 
@@ -410,8 +410,7 @@ pub(super) fn parametric_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     param: &ParametricEditor,
-    message: Option<&String>,
-    message_lines: usize,
+    message_lines: &[String],
 ) -> Vec<Line<'static>> {
     let (min, max) = param
         .info
@@ -420,6 +419,19 @@ pub(super) fn parametric_equalizer_lines(
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
+    let (first_footer, second_footer) = if param.is_editing() {
+        (
+            "Numeric edit • digits . -",
+            "Enter confirm • Esc cancel input",
+        )
+    } else {
+        (
+            "↑/↓ band • ←/→ field • +/- adjust",
+            "a add • d del • F2 apply • Esc",
+        )
+    };
+    let footer_rows = wrap_message(first_footer, inner_width).len()
+        + wrap_message(second_footer, inner_width).len();
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         format!(
@@ -440,7 +452,7 @@ pub(super) fn parametric_equalizer_lines(
         let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
         // Header, field grid and footer are always visible; the chart,
         // labels and selected-band heading use the remaining rows.
-        let fixed_lines = 1 + 2 + 2 + message_lines;
+        let fixed_lines = 1 + 2 + footer_rows + message_lines.len();
         let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
         let chart_overhead = 1 + metrics.label_rows();
         let chart_rows = if remaining > chart_overhead {
@@ -494,31 +506,15 @@ pub(super) fn parametric_equalizer_lines(
         }
     }
 
-    if let Some(message) = message {
+    for message in message_lines {
         lines.push(Line::from(Span::styled(
             message.clone(),
             Style::default().fg(Color::Red),
         )));
     }
-    if param.is_editing() {
-        lines.push(Line::from(Span::styled(
-            "Numeric edit • digits . -",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "Enter confirm • Esc cancel input",
-            Style::default().fg(Color::DarkGray),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            "↑/↓ band • ←/→ field • +/- adjust",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "a add • d del • F2 apply • Esc",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
+    let hint_style = Style::default().fg(Color::DarkGray);
+    push_wrapped(&mut lines, first_footer, inner_width, hint_style);
+    push_wrapped(&mut lines, second_footer, inner_width, hint_style);
     lines
 }
 
@@ -564,8 +560,8 @@ mod tests {
     use super::*;
     use crate::device_editor::DeviceView;
     use crate::ui::tests::{
-        HEIGHT, WIDTH, buffer_to_string, eq_band, eq_info, key, render_with_device,
-        render_with_device_buffer, state,
+        HEIGHT, LONG_ERROR, WIDTH, assert_wrapped_text, buffer_to_string, eq_band, eq_info, key,
+        render_with_device, render_with_device_buffer, state,
     };
     use crossterm::event::KeyCode;
 
@@ -676,12 +672,12 @@ mod tests {
             "band labels should share one row:\n{rendered}"
         );
 
-        let narrow = render_with_device(&state(), &editor, 30, 16);
+        let narrow = render_with_device(&state(), &editor, 40, 16);
         assert!(narrow.contains("10 bands"), "{narrow}");
         assert!(narrow.contains("Band 10/10"), "{narrow}");
         assert!(narrow.contains("F2 apply"), "{narrow}");
 
-        let tiny = render_with_device(&state(), &editor, 40, 9);
+        let tiny = render_with_device(&state(), &editor, 40, 12);
         assert!(tiny.contains("Band 10/10"), "{tiny}");
         assert!(tiny.contains("F2 apply"), "{tiny}");
     }
@@ -719,6 +715,30 @@ mod tests {
         param.message = Some("write failed".to_string());
         let rendered = render_with_device(&state(), &param, 40, 16);
         assert!(rendered.contains("write failed"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+    }
+
+    #[test]
+    fn equalizer_subviews_wrap_long_errors() {
+        let info = eq_info(3);
+        let mut custom = custom_editor_with_curve(vec![0.0, 0.0, 0.0], Some(info));
+        custom.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &custom, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(info);
+        param.handle_key(key(KeyCode::Enter));
+        param.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &param, WIDTH, HEIGHT);
+        assert_wrapped_text(&rendered, LONG_ERROR);
         assert!(rendered.contains("F2 apply"), "{rendered}");
     }
 

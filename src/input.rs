@@ -159,6 +159,29 @@ pub fn help_overlay_closes(key: KeyEvent, keys: &KeyConfig) -> bool {
     key_to_action(key, keys) == Action::Help
 }
 
+/// Scrolling action while the help overlay is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpScrollAction {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+}
+
+/// Map a key press to a help-overlay scroll action.
+pub fn help_overlay_scroll(key: KeyEvent) -> Option<HelpScrollAction> {
+    if key.kind == KeyEventKind::Release || has_unsupported_modifiers(key.modifiers) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(HelpScrollAction::Up),
+        KeyCode::Down => Some(HelpScrollAction::Down),
+        KeyCode::PageUp => Some(HelpScrollAction::PageUp),
+        KeyCode::PageDown => Some(HelpScrollAction::PageDown),
+        _ => None,
+    }
+}
+
 /// Map a key event to an action.
 ///
 /// The arrow keys, `h`/`j`/`k`/`l`, `+`/`-` and digits `1`-`5` are fixed
@@ -664,6 +687,39 @@ mod tests {
         assert!(help_overlay_closes(press('g'), &keys));
         assert!(!help_overlay_closes(press('a'), &keys));
         assert!(!help_overlay_closes(press('c'), &keys));
+    }
+
+    #[test]
+    fn help_overlay_scroll_maps_arrows_and_page_keys() {
+        assert_eq!(
+            help_overlay_scroll(key(KeyCode::Up)),
+            Some(HelpScrollAction::Up)
+        );
+        assert_eq!(
+            help_overlay_scroll(key(KeyCode::Down)),
+            Some(HelpScrollAction::Down)
+        );
+        assert_eq!(
+            help_overlay_scroll(key(KeyCode::PageUp)),
+            Some(HelpScrollAction::PageUp)
+        );
+        assert_eq!(
+            help_overlay_scroll(key(KeyCode::PageDown)),
+            Some(HelpScrollAction::PageDown)
+        );
+        assert_eq!(help_overlay_scroll(press('a')), None);
+        assert_eq!(help_overlay_scroll(key(KeyCode::Left)), None);
+        assert_eq!(
+            help_overlay_scroll(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)),
+            None
+        );
+        let release = KeyEvent {
+            code: KeyCode::Down,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+        assert_eq!(help_overlay_scroll(release), None);
     }
 
     #[test]
