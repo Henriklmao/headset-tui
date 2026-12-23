@@ -120,16 +120,26 @@ impl ScrollWindow {
         }
     }
 
+    /// Compact indicator for an explicit number of hidden rows above.
+    pub(super) fn up_indicator_for(&self, hidden: usize, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_up && hidden > 0)
+            .then(|| Line::from(Span::styled(format!("▲ {hidden}"), style)))
+    }
+
+    /// Compact indicator for an explicit number of hidden rows below.
+    pub(super) fn down_indicator_for(&self, hidden: usize, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_down && hidden > 0)
+            .then(|| Line::from(Span::styled(format!("▼ {hidden}"), style)))
+    }
+
     /// Compact indicator for rows hidden above the visible slice.
     pub(super) fn up_indicator(&self, style: Style) -> Option<Line<'static>> {
-        (self.draw_indicators && self.show_up)
-            .then(|| Line::from(Span::styled(format!("▲ {}", self.hidden_above), style)))
+        self.up_indicator_for(self.hidden_above, style)
     }
 
     /// Compact indicator for rows hidden below the visible slice.
     pub(super) fn down_indicator(&self, style: Style) -> Option<Line<'static>> {
-        (self.draw_indicators && self.show_down)
-            .then(|| Line::from(Span::styled(format!("▼ {}", self.hidden_below), style)))
+        self.down_indicator_for(self.hidden_below, style)
     }
 }
 
@@ -321,6 +331,23 @@ mod tests {
         let fits = ScrollWindow::new(4, 1, 5);
         assert!(fits.up_indicator(style).is_none());
         assert!(fits.down_indicator(style).is_none());
+
+        assert!(middle.up_indicator_for(0, style).is_none());
+        assert!(middle.down_indicator_for(0, style).is_none());
+        assert_eq!(
+            middle
+                .up_indicator_for(7, style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 7")
+        );
+        assert_eq!(
+            middle
+                .down_indicator_for(4, style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 4")
+        );
     }
 
     #[test]

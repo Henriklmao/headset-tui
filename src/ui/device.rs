@@ -57,6 +57,18 @@ fn device_list_entries(rows: &[DeviceRow]) -> Vec<DeviceListEntry> {
     entries
 }
 
+fn hidden_control_rows(entries: &[DeviceListEntry], start: usize, end: usize) -> (usize, usize) {
+    let start = start.min(entries.len());
+    let end = end.min(entries.len());
+    let count_rows = |slice: &[DeviceListEntry]| {
+        slice
+            .iter()
+            .filter(|entry| matches!(entry, DeviceListEntry::Row { .. }))
+            .count()
+    };
+    (count_rows(&entries[..start]), count_rows(&entries[end..]))
+}
+
 fn opens_subview(row: DeviceRow) -> bool {
     matches!(
         row,
@@ -262,6 +274,7 @@ fn device_list_lines(
             .unwrap_or(0)
     };
     let scroll = ScrollWindow::new(entries.len(), selected_entry, list_height);
+    let (hidden_above, hidden_below) = hidden_control_rows(entries, scroll.start, scroll.end);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
@@ -269,7 +282,7 @@ fn device_list_lines(
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
 
-    if let Some(indicator) = scroll.up_indicator(indicator_style) {
+    if let Some(indicator) = scroll.up_indicator_for(hidden_above, indicator_style) {
         lines.push(indicator);
     }
 
@@ -430,7 +443,7 @@ fn device_list_lines(
         }
     }
 
-    if let Some(indicator) = scroll.down_indicator(indicator_style) {
+    if let Some(indicator) = scroll.down_indicator_for(hidden_below, indicator_style) {
         lines.push(indicator);
     }
 
@@ -1761,7 +1774,7 @@ mod tests {
     fn device_modal_page_keys_move_selection_and_update_compact_indicators() {
         let mut editor = all_capabilities_editor();
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        assert!(rendered.contains("▼ 18"), "{rendered}");
+        assert!(rendered.contains("▼ 15"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
         assert!(!rendered.contains("more down"), "{rendered}");
 
@@ -1771,15 +1784,33 @@ mod tests {
         assert_eq!(editor.selected(), 10);
         let rendered = render_with_device(&state(), &editor, 40, 16);
         assert!(rendered.contains("Mic volume: 64/128"), "{rendered}");
-        assert!(rendered.contains("▲ 7"), "{rendered}");
-        assert!(rendered.contains("▼ 12"), "{rendered}");
+        assert!(rendered.contains("▲ 5"), "{rendered}");
+        assert!(rendered.contains("▼ 10"), "{rendered}");
         assert!(!rendered.contains("more up"), "{rendered}");
 
         editor.handle_key(key(KeyCode::PageUp));
         editor.handle_key(key(KeyCode::PageUp));
         assert_eq!(editor.selected(), 0);
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        assert!(rendered.contains("▼ 18"), "{rendered}");
+        assert!(rendered.contains("▼ 15"), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
+    }
+
+    #[test]
+    fn device_modal_scroll_indicators_count_control_rows_only() {
+        let editor = all_capabilities_editor();
+        let rows = editor.rows();
+        let entries = device_list_entries(&rows);
+        assert!(matches!(
+            entries.first(),
+            Some(DeviceListEntry::Heading("Lights & sound"))
+        ));
+        // Hiding only the leading section heading hides no control rows.
+        assert_eq!(hidden_control_rows(&entries, 1, entries.len()), (0, 0));
+
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(rendered.contains("▼ 15"), "{rendered}");
+        assert!(!rendered.contains("▼ 24"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
     }
 }
