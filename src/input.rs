@@ -159,6 +159,9 @@ pub fn help_overlay_closes(key: KeyEvent, keys: &KeyConfig) -> bool {
     key_to_action(key, keys) == Action::Help
 }
 
+/// Number of rows moved by PgUp/PgDn in modal lists.
+pub const PAGE_STEP: usize = 5;
+
 /// Scrolling action while the help overlay is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpScrollAction {

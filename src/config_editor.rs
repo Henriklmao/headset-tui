@@ -5,6 +5,7 @@
 
 use crate::config::{Config, KeyField, format_presets, parse_presets};
 use crate::headset::SIDETONE_MAX;
+use crate::input::PAGE_STEP;
 use crate::keybinding::{KeyBinding, SpecialKey, is_forbidden_binding_char, normalise_char};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -126,6 +127,16 @@ impl ConfigEditor {
         self.selected = (self.selected + Self::rows().len() - 1) % Self::rows().len();
     }
 
+    fn page_down(&mut self) {
+        let total = Self::rows().len();
+        self.selected = (self.selected.min(total - 1) + PAGE_STEP).min(total - 1);
+    }
+
+    fn page_up(&mut self) {
+        let total = Self::rows().len();
+        self.selected = self.selected.min(total - 1).saturating_sub(PAGE_STEP);
+    }
+
     /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
         if self.editing_sidetone {
@@ -147,6 +158,14 @@ impl ConfigEditor {
             }
             KeyCode::Down | KeyCode::Tab => {
                 self.next();
+                EditorOutcome::Continue
+            }
+            KeyCode::PageUp => {
+                self.page_up();
+                EditorOutcome::Continue
+            }
+            KeyCode::PageDown => {
+                self.page_down();
                 EditorOutcome::Continue
             }
             KeyCode::Home => {
@@ -638,6 +657,58 @@ mod tests {
 
         editor.handle_key(press(KeyCode::Home));
         assert_eq!(editor.selected_row(), Row::DefaultSidetone);
+    }
+
+    #[test]
+    fn page_keys_move_by_a_fixed_step_and_clamp_without_wrapping() {
+        let mut editor = editor();
+        let last = ConfigEditor::rows().len() - 1;
+
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(editor.selected(), PAGE_STEP);
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(editor.selected(), PAGE_STEP * 2);
+        for _ in 0..10 {
+            editor.handle_key(press(KeyCode::PageDown));
+        }
+        assert_eq!(editor.selected(), last);
+
+        editor.handle_key(press(KeyCode::PageUp));
+        assert_eq!(editor.selected(), last.saturating_sub(PAGE_STEP));
+        for _ in 0..10 {
+            editor.handle_key(press(KeyCode::PageUp));
+        }
+        assert_eq!(editor.selected(), 0);
+    }
+
+    #[test]
+    fn page_keys_are_ignored_while_editing_values() {
+        let mut sidetone_editor = editor();
+        sidetone_editor.handle_key(character('9'));
+        assert!(sidetone_editor.is_editing_sidetone());
+
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            assert_eq!(
+                sidetone_editor.handle_key(press(code)),
+                EditorOutcome::Continue
+            );
+            assert!(sidetone_editor.is_editing_sidetone());
+            assert_eq!(sidetone_editor.sidetone_buffer(), "9");
+            assert_eq!(sidetone_editor.selected(), 0);
+        }
+
+        let mut presets_editor = editor();
+        select(&mut presets_editor, Row::Presets);
+        presets_editor.handle_key(press(KeyCode::Enter));
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            assert_eq!(
+                presets_editor.handle_key(press(code)),
+                EditorOutcome::Continue
+            );
+            assert!(presets_editor.is_editing_presets());
+            assert_eq!(presets_editor.presets_buffer(), "0,32,64,96,128");
+            assert_eq!(presets_editor.selected_row(), Row::Presets);
+        }
     }
 
     // -- keybindings -------------------------------------------------------
