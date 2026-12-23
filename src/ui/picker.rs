@@ -15,7 +15,7 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
     let content_rows = picker.entries.len().max(1);
     let message = picker.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let hint = "↑/↓/Tab select • Home/End jump • Enter select";
+    let hint = "↑/↓/Tab select • PgUp/PgDn page • Enter select";
     let message_rows = message
         .map(|message| wrap_message(message, estimated_inner_width).len())
         .unwrap_or(0);
@@ -350,7 +350,7 @@ mod tests {
             assert!(rendered.contains("Esc close"), "{context}");
             assert!(
                 compact_text(&rendered).contains(&compact_text(
-                    "↑/↓/Tab select • Home/End jump • Enter select"
+                    "↑/↓/Tab select • PgUp/PgDn page • Enter select"
                 )),
                 "{context}"
             );
