@@ -2,15 +2,21 @@ use crate::app::UiState;
 use crate::device_picker::DevicePicker;
 use ratatui::{
     Frame,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
 
+use super::Theme;
 use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
 /// Draw the headset picker modal centered over the main screen.
-pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &DevicePicker) {
+pub(super) fn draw_device_picker(
+    f: &mut Frame,
+    state: &UiState,
+    picker: &DevicePicker,
+    theme: &Theme,
+) {
     let area = f.area();
     let content_rows = picker.entries.len().max(1);
     let message = picker.message.as_ref().or(state.last_error.as_ref());
@@ -26,14 +32,14 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
         .saturating_add(footer_rows as u16)
         .saturating_add(5)
         .min(area.height.saturating_sub(2));
-    let modal = ModalFrame::new(area, 78, desired_height, " Select headset ");
+    let modal = ModalFrame::new(area, 78, desired_height, " Select headset ", theme);
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
 
     let message_lines = message
         .map(|message| wrap_message(message, inner_width))
         .unwrap_or_default();
-    let hint_style = Style::default().fg(Color::DarkGray);
+    let hint_style = theme.muted();
     let reserved = message_lines.len()
         + wrap_message(hint, inner_width).len()
         + wrap_message("Esc close", inner_width).len();
@@ -47,7 +53,7 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
     let scroll = ScrollWindow::new(total, selected, list_height);
 
     let mut lines = Vec::new();
-    let indicator_style = Style::default().fg(Color::DarkGray);
+    let indicator_style = theme.muted();
 
     if let Some(indicator) = scroll.up_indicator(indicator_style) {
         lines.push(indicator);
@@ -65,10 +71,7 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
         {
             let is_selected = index == selected;
             let line_style = if is_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected()
             } else {
                 Style::default()
             };
@@ -115,10 +118,7 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
     }
 
     for message in &message_lines {
-        lines.push(Line::from(Span::styled(
-            message.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
 
     push_wrapped(&mut lines, hint, inner_width, hint_style);

@@ -3,15 +3,21 @@ use crate::config::format_presets;
 use crate::config_editor::{ConfigEditor, Row};
 use ratatui::{
     Frame,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
 
+use super::Theme;
 use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
 /// Draw the configuration form centered over the main screen.
-pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigEditor) {
+pub(super) fn draw_config_modal(
+    f: &mut Frame,
+    state: &UiState,
+    editor: &ConfigEditor,
+    theme: &Theme,
+) {
     let area = f.area();
     let rows = ConfigEditor::rows();
     let desired_height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
@@ -20,7 +26,7 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     } else {
         " Configuration "
     };
-    let modal = ModalFrame::new(area, 78, desired_height, title);
+    let modal = ModalFrame::new(area, 78, desired_height, title, theme);
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
 
@@ -36,7 +42,7 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     } else {
         "Enter confirm • F2 save • Esc cancel"
     };
-    let hint_style = Style::default().fg(Color::DarkGray);
+    let hint_style = theme.muted();
     let reserved = message_lines.len()
         + wrap_message(hint, inner_width).len()
         + wrap_message(footer, inner_width).len();
@@ -45,7 +51,7 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     let scroll = ScrollWindow::new(total, editor.selected(), list_height);
 
     let mut lines = Vec::new();
-    let indicator_style = Style::default().fg(Color::DarkGray);
+    let indicator_style = theme.muted();
 
     if let Some(indicator) = scroll.up_indicator(indicator_style) {
         lines.push(indicator);
@@ -59,10 +65,7 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     {
         let selected = index == editor.selected();
         let line_style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            theme.selected()
         } else {
             Style::default()
         };
@@ -107,10 +110,7 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     }
 
     for message in &message_lines {
-        lines.push(Line::from(Span::styled(
-            message.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
 
     push_wrapped(&mut lines, hint, inner_width, hint_style);

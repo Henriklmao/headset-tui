@@ -5,10 +5,11 @@ use crate::keybinding::{KeyBinding, SpecialKey};
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
+
+use super::Theme;
 
 /// Maximum number of footer rows the main layout reserves.
 pub(super) const MAX_FOOTER_LINES: usize = 4;
@@ -91,25 +92,20 @@ impl FooterLine {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
-    fn to_line(&self) -> Line<'static> {
+    fn to_line(&self, theme: &Theme) -> Line<'static> {
         Line::from(
             self.spans
                 .iter()
-                .map(|span| Span::styled(span.text.clone(), span_style(span.kind)))
+                .map(|span| {
+                    let style = match span.kind {
+                        FooterSpanKind::Key => theme.key(),
+                        FooterSpanKind::Label => theme.muted(),
+                        FooterSpanKind::Separator => theme.separator(),
+                    };
+                    Span::styled(span.text.clone(), style)
+                })
                 .collect::<Vec<_>>(),
         )
-    }
-}
-
-/// Default styling until the semantic theme is wired in.
-///
-/// Keys are bold, labels use the terminal default and separators are dimmed.
-/// No palette colors are hardcoded here.
-fn span_style(kind: FooterSpanKind) -> Style {
-    match kind {
-        FooterSpanKind::Key => Style::default().add_modifier(Modifier::BOLD),
-        FooterSpanKind::Label => Style::default(),
-        FooterSpanKind::Separator => Style::default().add_modifier(Modifier::DIM),
     }
 }
 
@@ -455,8 +451,8 @@ pub(super) fn build_footer_lines(
 }
 
 /// Draw the precomputed footer rows centered below the main screen.
-pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine]) {
-    let text: Vec<Line> = lines.iter().map(FooterLine::to_line).collect();
+pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine], theme: &Theme) {
+    let text: Vec<Line> = lines.iter().map(|line| line.to_line(theme)).collect();
     let footer = Paragraph::new(text).alignment(Alignment::Center);
     f.render_widget(footer, area);
 }
@@ -465,7 +461,8 @@ pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine]) {
 mod tests {
     use super::*;
     use crate::ui::tests::{
-        HEIGHT, WIDE_WIDTH, buffer_to_string, ch, custom_keys, render, render_buffer, state,
+        HEIGHT, WIDE_WIDTH, assert_cell_style, buffer_to_string, ch, custom_keys, render,
+        render_buffer, state, theme,
     };
 
     const WIDE: usize = WIDE_WIDTH as usize;
@@ -780,37 +777,29 @@ mod tests {
     }
 
     #[test]
-    fn footer_styles_keep_roles_distinct_without_hardcoded_colors() {
+    fn footer_styles_use_semantic_theme_roles() {
         let lines = footer_lines_at(&state(), &KeyConfig::default(), WIDE);
         let line = &lines[0];
-        let key_span = line
-            .spans
-            .iter()
-            .find(|span| span.kind == FooterSpanKind::Key)
-            .expect("key span");
-        let label_span = line
-            .spans
-            .iter()
-            .find(|span| span.kind == FooterSpanKind::Label)
-            .expect("label span");
         let separator_span = line
             .spans
             .iter()
             .find(|span| span.kind == FooterSpanKind::Separator)
             .expect("separator span");
 
-        for span in [key_span, label_span, separator_span] {
-            assert_eq!(span_style(span.kind).fg, None, "{span:?}");
-        }
-        assert_eq!(
-            span_style(key_span.kind),
-            Style::default().add_modifier(Modifier::BOLD)
-        );
-        assert_eq!(span_style(label_span.kind), Style::default());
-        assert_eq!(
-            span_style(separator_span.kind),
-            Style::default().add_modifier(Modifier::DIM)
-        );
+        let theme = theme();
         assert_eq!(separator_span.text, " · ");
+        assert_ne!(theme.muted(), theme.separator());
+        assert_eq!(theme.key().fg, theme.accent().fg);
+        assert!(
+            theme
+                .key()
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+
+        let buffer = render_buffer(&state(), &KeyConfig::default(), WIDE_WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "↓/S", theme.key());
+        assert_cell_style(&buffer, "Sidetone   ↓/S", theme.muted());
+        assert_cell_style(&buffer, "·", theme.separator());
     }
 }

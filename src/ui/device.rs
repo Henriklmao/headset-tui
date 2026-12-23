@@ -3,11 +3,12 @@ use crate::device_editor::{ButtonModesEditor, DeviceEditor, DeviceRow, DeviceVie
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
 
+use super::Theme;
 use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
 /// One rendered entry in the device list. Section headings are not selectable;
@@ -117,7 +118,12 @@ fn row_action_hint(row: DeviceRow) -> &'static str {
 const LIST_GLOBAL_HINT: &str = "↑/↓/Tab select • PgUp/PgDn page • Esc close";
 
 /// Draw the device controls modal centered over the main screen.
-pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
+pub(super) fn draw_device_modal(
+    f: &mut Frame,
+    state: &UiState,
+    editor: &DeviceEditor,
+    theme: &Theme,
+) {
     let area = f.area();
     let rows = editor.rows();
     let list_entries = device_list_entries(&rows);
@@ -160,7 +166,7 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
         editor.device_name.as_str()
     };
     let title = format!(" Device controls — {device_name} ");
-    let modal = ModalFrame::new(area, 78, desired_height, title);
+    let modal = ModalFrame::new(area, 78, desired_height, title, theme);
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
     let message_lines = message
@@ -171,14 +177,11 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
         let mut lines = Vec::new();
         lines.push(Line::from(Span::styled(
             "ANC button modes",
-            Style::default().add_modifier(Modifier::BOLD),
+            theme.heading(),
         )));
         for (index, label) in ButtonModesEditor::LABELS.iter().enumerate() {
             let line_style = if index == subview.selected() {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected()
             } else {
                 Style::default()
             };
@@ -188,12 +191,9 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
         for message in &message_lines {
-            lines.push(Line::from(Span::styled(
-                message.clone(),
-                Style::default().fg(Color::Red),
-            )));
+            lines.push(Line::from(Span::styled(message.clone(), theme.error())));
         }
-        let hint_style = Style::default().fg(Color::DarkGray);
+        let hint_style = theme.muted();
         push_wrapped(
             &mut lines,
             "↑/↓/Tab select • Enter/Space toggle",
@@ -206,13 +206,19 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     }
 
     let lines = match editor.view() {
-        DeviceView::List => device_list_lines(inner, editor, &rows, &list_entries, &message_lines),
+        DeviceView::List => {
+            device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme)
+        }
         DeviceView::EqualizerCurve(custom) => {
-            super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines)
+            super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme)
         }
-        DeviceView::Parametric(param) => {
-            super::equalizer::parametric_equalizer_lines(inner, editor, param, &message_lines)
-        }
+        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(
+            inner,
+            editor,
+            param,
+            &message_lines,
+            theme,
+        ),
         DeviceView::AncButtonModes(_) => unreachable!("handled above"),
     };
 
@@ -257,6 +263,7 @@ fn device_list_lines(
     rows: &[DeviceRow],
     entries: &[DeviceListEntry],
     message_lines: &[String],
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
     let (help_line, footer_line) = device_list_hints(editor);
@@ -286,10 +293,8 @@ fn device_list_lines(
     let (hidden_above, hidden_below) = hidden_control_rows(entries, scroll.start, scroll.end);
 
     let mut lines = Vec::new();
-    let indicator_style = Style::default().fg(Color::DarkGray);
-    let heading_style = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
+    let indicator_style = theme.muted();
+    let heading_style = theme.heading();
 
     if let Some(indicator) = scroll.up_indicator_for(hidden_above, indicator_style) {
         lines.push(indicator);
@@ -312,14 +317,9 @@ fn device_list_lines(
             };
             let is_selected = index == selected;
             let line_style = if is_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected()
             } else if is_read_only(row) {
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM)
+                theme.read_only()
             } else {
                 Style::default()
             };
@@ -458,13 +458,10 @@ fn device_list_lines(
     }
 
     for message in message_lines {
-        lines.push(Line::from(Span::styled(
-            message.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
 
-    let hint_style = Style::default().fg(Color::DarkGray);
+    let hint_style = theme.muted();
     push_wrapped(&mut lines, help_line, inner_width, hint_style);
     push_wrapped(&mut lines, footer_line, inner_width, hint_style);
     lines
@@ -474,11 +471,11 @@ fn device_list_lines(
 mod tests {
     use super::*;
     use crate::ui::tests::{
-        HEIGHT, LONG_ERROR, WIDE_WIDTH, WIDTH, assert_wrapped_text, buffer_to_string, compact_text,
-        eq_band, eq_info, key, render_with_device, render_with_device_buffer, state,
+        HEIGHT, LONG_ERROR, WIDE_WIDTH, WIDTH, assert_cell_style, assert_wrapped_text,
+        compact_text, eq_band, eq_info, key, render_with_device, render_with_device_buffer, state,
+        theme,
     };
     use crossterm::event::KeyCode;
-    use ratatui::style::{Color, Modifier};
 
     fn all_capabilities_editor() -> DeviceEditor {
         DeviceEditor::new(
@@ -1690,30 +1687,12 @@ mod tests {
         }
 
         let buffer = render_with_device_buffer(&state(), &editor, WIDTH, 40);
-        let width = usize::from(buffer.area().width);
-        let lines = buffer_to_string(&buffer);
-        let text_lines: Vec<&str> = lines.lines().collect();
-        let row_index = text_lines
-            .iter()
-            .position(|line| line.contains("Mic: unmuted (read-only)"))
-            .expect("read-only row rendered");
-        let column = text_lines[row_index].find("Mic:").expect("row text");
-        let cell = &buffer.content()[row_index * width + column];
-        assert_eq!(cell.fg, Color::DarkGray);
-        assert!(cell.modifier.contains(Modifier::DIM));
+        assert_cell_style(&buffer, "Mic: unmuted (read-only)", theme().read_only());
 
         let mut selected = all_capabilities_editor();
         select_device_row(&mut selected, DeviceRow::Mic);
         let buffer = render_with_device_buffer(&state(), &selected, WIDTH, 40);
-        let lines = buffer_to_string(&buffer);
-        let text_lines: Vec<&str> = lines.lines().collect();
-        let row_index = text_lines
-            .iter()
-            .position(|line| line.contains("Mic: unmuted (read-only)"))
-            .expect("selected read-only row rendered");
-        let column = text_lines[row_index].find("Mic:").expect("row text");
-        let cell = &buffer.content()[row_index * width + column];
-        assert_eq!(cell.bg, Color::Cyan);
+        assert_cell_style(&buffer, "Mic: unmuted (read-only)", theme().selected());
     }
 
     #[test]

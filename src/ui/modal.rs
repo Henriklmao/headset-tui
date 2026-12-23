@@ -1,10 +1,12 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear},
 };
+
+use super::Theme;
 
 /// Centered modal frame: clear region, bordered block and its inner area.
 pub(super) struct ModalFrame {
@@ -19,6 +21,7 @@ impl ModalFrame {
         max_width: u16,
         desired_height: u16,
         title: impl Into<Line<'static>>,
+        theme: &Theme,
     ) -> Self {
         let width = area.width.saturating_sub(4).min(max_width);
         let height = desired_height.min(area.height);
@@ -28,7 +31,8 @@ impl ModalFrame {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Style::default().fg(Color::Cyan));
+            .border_style(theme.accent())
+            .title_style(theme.heading());
         let inner = block.inner(rect);
         Self { rect, block, inner }
     }
