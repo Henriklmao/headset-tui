@@ -47,8 +47,8 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if scroll.draw_indicators && scroll.show_up {
-        lines.push(Line::from(Span::styled("▲ more up", indicator_style)));
+    if let Some(indicator) = scroll.up_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     for (index, row) in rows
@@ -102,8 +102,8 @@ pub(super) fn draw_config_modal(f: &mut Frame, state: &UiState, editor: &ConfigE
         lines.push(Line::from(Span::styled(padded, line_style)));
     }
 
-    if scroll.draw_indicators && scroll.show_down {
-        lines.push(Line::from(Span::styled("▼ more down", indicator_style)));
+    if let Some(indicator) = scroll.down_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     for message in &message_lines {
@@ -222,7 +222,7 @@ mod tests {
 
         assert!(rendered.contains("Configuration"));
         assert!(rendered.contains("Default sidetone level"));
-        assert!(rendered.contains("more down"));
+        assert!(rendered.contains("▼ "));
         assert!(rendered.contains("F2 save"));
     }
 
@@ -233,8 +233,31 @@ mod tests {
         let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
 
         assert!(rendered.contains("Cancel"));
-        assert!(rendered.contains("more up"));
+        assert!(rendered.contains("▲ "));
         assert!(!rendered.contains("Default sidetone level"));
+    }
+
+    #[test]
+    fn config_modal_page_keys_move_selection_and_update_compact_indicators() {
+        let mut editor = editor();
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
+        assert!(rendered.contains("▼ "), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
+        assert!(!rendered.contains("more down"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::PageDown));
+        editor.handle_key(key(KeyCode::PageDown));
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
+        assert!(rendered.contains("▲ "), "{rendered}");
+        assert!(rendered.contains("▼ "), "{rendered}");
+        assert!(!rendered.contains("more up"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::PageUp));
+        editor.handle_key(key(KeyCode::PageUp));
+        assert_eq!(editor.selected(), 0);
+        let rendered = render_with_editor(&state(), &KeyConfig::default(), &editor, 40, 16);
+        assert!(rendered.contains("▼ "), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
     }
 
     #[test]

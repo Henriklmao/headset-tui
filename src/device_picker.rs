@@ -4,6 +4,7 @@
 //! to the event loop; configuration and headset handle updates happen there.
 
 use crate::headset::{DeviceId, DeviceSummary};
+use crate::input::PAGE_STEP;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 /// State of the headset picker modal.
@@ -58,6 +59,26 @@ impl DevicePicker {
         self.selected = (current + self.entries.len() - 1) % self.entries.len();
     }
 
+    fn page_down(&mut self) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+
+        let current = self.selected.min(self.entries.len() - 1);
+        self.selected = (current + PAGE_STEP).min(self.entries.len() - 1);
+    }
+
+    fn page_up(&mut self) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+
+        let current = self.selected.min(self.entries.len() - 1);
+        self.selected = current.saturating_sub(PAGE_STEP);
+    }
+
     /// Apply one key press to the picker.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerOutcome {
         if key.kind == KeyEventKind::Release {
@@ -71,6 +92,14 @@ impl DevicePicker {
             }
             KeyCode::Down | KeyCode::Tab => {
                 self.next();
+                PickerOutcome::Continue
+            }
+            KeyCode::PageUp => {
+                self.page_up();
+                PickerOutcome::Continue
+            }
+            KeyCode::PageDown => {
+                self.page_down();
                 PickerOutcome::Continue
             }
             KeyCode::Home => {
@@ -184,6 +213,35 @@ mod tests {
     }
 
     #[test]
+    fn page_keys_move_by_a_fixed_step_and_clamp_without_wrapping() {
+        let entries = (1..=12)
+            .map(|index| {
+                summary(
+                    Some(DeviceId::new(index, 0x2000)),
+                    &format!("Device {index}"),
+                )
+            })
+            .collect();
+        let mut picker = DevicePicker::new(entries, None);
+
+        picker.handle_key(press(KeyCode::PageDown));
+        assert_eq!(picker.selected, PAGE_STEP);
+        picker.handle_key(press(KeyCode::PageDown));
+        assert_eq!(picker.selected, PAGE_STEP * 2);
+        for _ in 0..10 {
+            picker.handle_key(press(KeyCode::PageDown));
+        }
+        assert_eq!(picker.selected, 11);
+
+        picker.handle_key(press(KeyCode::PageUp));
+        assert_eq!(picker.selected, 6);
+        for _ in 0..10 {
+            picker.handle_key(press(KeyCode::PageUp));
+        }
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
     fn navigation_on_an_empty_list_is_safe() {
         let mut picker = DevicePicker::new(Vec::new(), None);
 
@@ -192,6 +250,8 @@ mod tests {
             KeyCode::Down,
             KeyCode::Tab,
             KeyCode::BackTab,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
             KeyCode::Home,
             KeyCode::End,
         ] {
@@ -246,6 +306,8 @@ mod tests {
             KeyCode::Up,
             KeyCode::Tab,
             KeyCode::BackTab,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
             KeyCode::Home,
             KeyCode::End,
             KeyCode::Enter,

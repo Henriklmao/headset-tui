@@ -15,7 +15,7 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
     let content_rows = picker.entries.len().max(1);
     let message = picker.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let hint = "↑/↓/Tab select • Home/End jump • Enter select";
+    let hint = "↑/↓/Tab select • PgUp/PgDn page • Enter select";
     let message_rows = message
         .map(|message| wrap_message(message, estimated_inner_width).len())
         .unwrap_or(0);
@@ -49,8 +49,8 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if scroll.draw_indicators && scroll.show_up {
-        lines.push(Line::from(Span::styled("▲ more up", indicator_style)));
+    if let Some(indicator) = scroll.up_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     if picker.entries.is_empty() {
@@ -110,8 +110,8 @@ pub(super) fn draw_device_picker(f: &mut Frame, state: &UiState, picker: &Device
         }
     }
 
-    if scroll.draw_indicators && scroll.show_down {
-        lines.push(Line::from(Span::styled("▼ more down", indicator_style)));
+    if let Some(indicator) = scroll.down_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     for message in &message_lines {
@@ -279,10 +279,47 @@ mod tests {
 
         assert!(rendered.contains("Select headset"));
         assert!(rendered.contains("Device 15"));
-        assert!(rendered.contains("more up"));
+        assert!(rendered.contains("▲ "));
         assert!(rendered.contains("Esc close"));
         assert!(!rendered.contains("Device 01"));
         assert_eq!(rendered.lines().count(), 16);
+    }
+
+    #[test]
+    fn picker_page_keys_move_selection_and_update_compact_indicators() {
+        let state = state();
+        let entries: Vec<DeviceSummary> = (1..=15)
+            .map(|index| {
+                summary(
+                    Some(DeviceId::new(0x1000 + index as u16, 0x2000)),
+                    &format!("Device {index:02}"),
+                    "Vendor",
+                    Some(50),
+                    Some(BatteryState::Medium),
+                )
+            })
+            .collect();
+        let mut picker = DevicePicker::new(entries, None);
+
+        let rendered = render_with_picker(&state, &picker, 40, 16);
+        assert!(rendered.contains("▼ "), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
+        assert!(!rendered.contains("more down"), "{rendered}");
+
+        picker.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        picker.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(picker.selected, 10);
+        let rendered = render_with_picker(&state, &picker, 40, 16);
+        assert!(rendered.contains("▲ 4"), "{rendered}");
+        assert!(rendered.contains("▼ 4"), "{rendered}");
+        assert!(!rendered.contains("more up"), "{rendered}");
+
+        picker.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        picker.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(picker.selected, 0);
+        let rendered = render_with_picker(&state, &picker, 40, 16);
+        assert!(rendered.contains("▼ "), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
     }
 
     #[test]
@@ -313,7 +350,7 @@ mod tests {
             assert!(rendered.contains("Esc close"), "{context}");
             assert!(
                 compact_text(&rendered).contains(&compact_text(
-                    "↑/↓/Tab select • Home/End jump • Enter select"
+                    "↑/↓/Tab select • PgUp/PgDn page • Enter select"
                 )),
                 "{context}"
             );

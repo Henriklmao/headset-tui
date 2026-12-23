@@ -48,6 +48,8 @@ pub(super) struct ScrollWindow {
     pub(super) show_up: bool,
     pub(super) show_down: bool,
     pub(super) draw_indicators: bool,
+    hidden_above: usize,
+    hidden_below: usize,
 }
 
 fn window_start(total: usize, selected: usize, content_height: usize) -> usize {
@@ -71,6 +73,8 @@ impl ScrollWindow {
                 show_up: false,
                 show_down: false,
                 draw_indicators: false,
+                hidden_above: 0,
+                hidden_below: 0,
             };
         }
         let scrolling = total > height;
@@ -81,12 +85,14 @@ impl ScrollWindow {
                 show_up: false,
                 show_down: false,
                 draw_indicators: false,
+                hidden_above: 0,
+                hidden_below: 0,
             };
         }
 
         // Indicator rows only consume space when they are actually drawn, so
-        // lists gain a row at the top and bottom of a scroll range.
-        let mut content_height = height.saturating_sub(2).max(1);
+        // start from the one-indicator layout and grow/shrink to fit.
+        let mut content_height = height.saturating_sub(1).max(1);
         for _ in 0..4 {
             let start = window_start(total, selected, content_height);
             let end = (start + content_height).min(total);
@@ -109,7 +115,31 @@ impl ScrollWindow {
             show_up,
             show_down,
             draw_indicators,
+            hidden_above: start,
+            hidden_below: total.saturating_sub(end),
         }
+    }
+
+    /// Compact indicator for an explicit number of hidden rows above.
+    pub(super) fn up_indicator_for(&self, hidden: usize, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_up && hidden > 0)
+            .then(|| Line::from(Span::styled(format!("▲ {hidden}"), style)))
+    }
+
+    /// Compact indicator for an explicit number of hidden rows below.
+    pub(super) fn down_indicator_for(&self, hidden: usize, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_down && hidden > 0)
+            .then(|| Line::from(Span::styled(format!("▼ {hidden}"), style)))
+    }
+
+    /// Compact indicator for rows hidden above the visible slice.
+    pub(super) fn up_indicator(&self, style: Style) -> Option<Line<'static>> {
+        self.up_indicator_for(self.hidden_above, style)
+    }
+
+    /// Compact indicator for rows hidden below the visible slice.
+    pub(super) fn down_indicator(&self, style: Style) -> Option<Line<'static>> {
+        self.down_indicator_for(self.hidden_below, style)
     }
 }
 
@@ -258,5 +288,92 @@ mod tests {
         let empty = ScrollWindow::new(20, 0, 0);
         assert_eq!(empty.end - empty.start, 0);
         assert!(!empty.draw_indicators);
+    }
+
+    #[test]
+    fn scroll_window_compact_indicators_only_show_hidden_directions() {
+        let style = Style::default();
+        let end = ScrollWindow::new(20, 19, 5);
+        assert_eq!(
+            end.up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 16")
+        );
+        assert!(end.down_indicator(style).is_none());
+
+        let start = ScrollWindow::new(20, 0, 5);
+        assert!(start.up_indicator(style).is_none());
+        assert_eq!(
+            start
+                .down_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 16")
+        );
+
+        let middle = ScrollWindow::new(20, 10, 5);
+        assert_eq!(
+            middle
+                .up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 8")
+        );
+        assert_eq!(
+            middle
+                .down_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 9")
+        );
+
+        let fits = ScrollWindow::new(4, 1, 5);
+        assert!(fits.up_indicator(style).is_none());
+        assert!(fits.down_indicator(style).is_none());
+
+        assert!(middle.up_indicator_for(0, style).is_none());
+        assert!(middle.down_indicator_for(0, style).is_none());
+        assert_eq!(
+            middle
+                .up_indicator_for(7, style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 7")
+        );
+        assert_eq!(
+            middle
+                .down_indicator_for(4, style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 4")
+        );
+    }
+
+    #[test]
+    fn scroll_window_keeps_selection_at_top_without_a_phantom_up_indicator() {
+        let style = Style::default();
+        for height in [3, 4, 5, 6] {
+            for selected in 0..=height - 2 {
+                let window = ScrollWindow::new(40, selected, height);
+                assert_eq!(window.start, 0, "height {height}, selected {selected}");
+                assert!(!window.show_up, "height {height}, selected {selected}");
+                assert!(window.up_indicator(style).is_none());
+                assert!(window.show_down, "height {height}, selected {selected}");
+                assert_eq!(window.end - window.start, height - 1);
+            }
+        }
+
+        let height = 5;
+        let window = ScrollWindow::new(40, height - 1, height);
+        assert!(window.start > 0);
+        assert!(window.show_up);
+        assert_eq!(
+            window
+                .up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 2")
+        );
     }
 }

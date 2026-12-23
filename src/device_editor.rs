@@ -16,6 +16,7 @@ use crate::equalizer::{
     validate_parametric_bands,
 };
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
+use crate::input::PAGE_STEP;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 /// Default shown for Bluetooth call volume when the cache has no value.
@@ -967,6 +968,24 @@ impl DeviceEditor {
         self.selected = (current + total - 1) % total;
     }
 
+    fn page_down(&mut self, total: usize) {
+        if total == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(total - 1);
+        self.selected = (current + PAGE_STEP).min(total - 1);
+    }
+
+    fn page_up(&mut self, total: usize) {
+        if total == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(total - 1);
+        self.selected = current.saturating_sub(PAGE_STEP);
+    }
+
     /// Apply one key press to the device modal.
     pub fn handle_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         if key.kind == KeyEventKind::Release {
@@ -1013,6 +1032,14 @@ impl DeviceEditor {
             }
             KeyCode::Tab => {
                 self.next(total);
+                DeviceOutcome::Continue
+            }
+            KeyCode::PageUp => {
+                self.page_up(total);
+                DeviceOutcome::Continue
+            }
+            KeyCode::PageDown => {
+                self.page_down(total);
                 DeviceOutcome::Continue
             }
             KeyCode::Home => {
@@ -1719,6 +1746,8 @@ mod tests {
             KeyCode::Down,
             KeyCode::Tab,
             KeyCode::BackTab,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
             KeyCode::Home,
             KeyCode::End,
         ] {
@@ -1734,6 +1763,66 @@ mod tests {
             editor.handle_key(press(KeyCode::Char(' '))),
             DeviceOutcome::Continue
         );
+    }
+
+    #[test]
+    fn page_keys_move_by_a_fixed_step_and_clamp_without_wrapping() {
+        let mut editor = all_controls_editor();
+        let last = editor.rows().len() - 1;
+
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(editor.selected(), PAGE_STEP);
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(editor.selected(), PAGE_STEP * 2);
+        for _ in 0..10 {
+            editor.handle_key(press(KeyCode::PageDown));
+        }
+        assert_eq!(editor.selected(), last);
+
+        editor.handle_key(press(KeyCode::PageUp));
+        assert_eq!(editor.selected(), last.saturating_sub(PAGE_STEP));
+        for _ in 0..10 {
+            editor.handle_key(press(KeyCode::PageUp));
+        }
+        assert_eq!(editor.selected(), 0);
+    }
+
+    #[test]
+    fn page_keys_do_not_interfere_with_numeric_edit_or_button_modes_subview() {
+        let mut editor = all_controls_editor();
+        select_row(&mut editor, DeviceRow::Volume);
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('9')));
+        let selected = editor.selected();
+
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            assert_eq!(editor.handle_key(press(code)), DeviceOutcome::Continue);
+            assert_eq!(editor.selected(), selected);
+            assert!(editor.is_editing_volume());
+            assert_eq!(editor.volume_buffer(), "9");
+        }
+
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["anc button modes".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.handle_key(press(KeyCode::Enter));
+        let selected_mode = match editor.view() {
+            DeviceView::AncButtonModes(subview) => subview.selected(),
+            other => panic!("expected button modes subview, got {other:?}"),
+        };
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            assert_eq!(editor.handle_key(press(code)), DeviceOutcome::Continue);
+            match editor.view() {
+                DeviceView::AncButtonModes(subview) => {
+                    assert_eq!(subview.selected(), selected_mode)
+                }
+                other => panic!("expected button modes subview, got {other:?}"),
+            }
+        }
     }
 
     #[test]
