@@ -10,10 +10,96 @@ use ratatui::{
 
 use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
 
+/// One rendered entry in the device list. Section headings are not selectable;
+/// row indices always refer to `DeviceEditor::rows()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceListEntry {
+    Heading(&'static str),
+    Row { index: usize, row: DeviceRow },
+}
+
+fn section_heading(row: DeviceRow) -> &'static str {
+    match row {
+        DeviceRow::Lights
+        | DeviceRow::LightColor
+        | DeviceRow::NotificationSound
+        | DeviceRow::VoicePrompts => "Lights & sound",
+        DeviceRow::Volume
+        | DeviceRow::VolumeLimiter
+        | DeviceRow::Anc
+        | DeviceRow::EqualizerPreset
+        | DeviceRow::EqualizerCurve
+        | DeviceRow::ParametricEqualizer => "Audio",
+        DeviceRow::MicVolume
+        | DeviceRow::NoiseFilter
+        | DeviceRow::RotateToMute
+        | DeviceRow::MicMuteLedBrightness => "Microphone",
+        DeviceRow::InactiveTime
+        | DeviceRow::BtWhenPoweredOn
+        | DeviceRow::BtCallVolume
+        | DeviceRow::AncStartupMode
+        | DeviceRow::AncButtonModes => "Power & Bluetooth",
+        DeviceRow::Mic | DeviceRow::MicAttached => "Status",
+    }
+}
+
+fn device_list_entries(rows: &[DeviceRow]) -> Vec<DeviceListEntry> {
+    let mut entries = Vec::with_capacity(rows.len() + 5);
+    let mut current_section = None;
+    for (index, row) in rows.iter().copied().enumerate() {
+        let heading = section_heading(row);
+        if current_section != Some(heading) {
+            entries.push(DeviceListEntry::Heading(heading));
+            current_section = Some(heading);
+        }
+        entries.push(DeviceListEntry::Row { index, row });
+    }
+    entries
+}
+
+fn opens_subview(row: DeviceRow) -> bool {
+    matches!(
+        row,
+        DeviceRow::AncButtonModes | DeviceRow::EqualizerCurve | DeviceRow::ParametricEqualizer
+    )
+}
+
+fn is_read_only(row: DeviceRow) -> bool {
+    matches!(row, DeviceRow::Mic | DeviceRow::MicAttached)
+}
+
+fn row_action_hint(row: DeviceRow) -> &'static str {
+    match row {
+        DeviceRow::Volume => "Enter: edit volume 0-128",
+        DeviceRow::LightColor => "Enter: edit light color #RRGGBB",
+        DeviceRow::Lights
+        | DeviceRow::NotificationSound
+        | DeviceRow::VoicePrompts
+        | DeviceRow::VolumeLimiter
+        | DeviceRow::RotateToMute
+        | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
+        DeviceRow::Anc
+        | DeviceRow::EqualizerPreset
+        | DeviceRow::NoiseFilter
+        | DeviceRow::MicMuteLedBrightness
+        | DeviceRow::AncStartupMode => "Enter/Space: cycle",
+        DeviceRow::AncButtonModes | DeviceRow::EqualizerCurve | DeviceRow::ParametricEqualizer => {
+            "Enter: open"
+        }
+        DeviceRow::Mic | DeviceRow::MicAttached => "Enter: read-only",
+        DeviceRow::MicVolume => "Enter: edit mic volume 0-128",
+        DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
+        DeviceRow::BtCallVolume => "Enter: edit BT call volume 0-100",
+    }
+}
+
+const LIST_GLOBAL_HINT: &str = "↑/↓/Tab select • PgUp/PgDn page • Esc close";
+
 /// Draw the device controls modal centered over the main screen.
 pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceEditor) {
     let area = f.area();
     let rows = editor.rows();
+    let list_entries = device_list_entries(&rows);
     let message = editor.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
     let desired_height = match editor.view() {
@@ -24,7 +110,12 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
                 .unwrap_or(0);
             let hint_rows = wrap_message(help_line, estimated_inner_width).len()
                 + wrap_message(footer_line, estimated_inner_width).len();
-            (rows.len().max(1) as u16)
+            let content_rows = if rows.is_empty() {
+                1
+            } else {
+                list_entries.len()
+            };
+            (content_rows as u16)
                 .saturating_add(message_rows as u16)
                 .saturating_add(hint_rows as u16)
                 .saturating_add(5)
@@ -94,7 +185,7 @@ pub(super) fn draw_device_modal(f: &mut Frame, state: &UiState, editor: &DeviceE
     }
 
     let lines = match editor.view() {
-        DeviceView::List => device_list_lines(inner, editor, &rows, &message_lines),
+        DeviceView::List => device_list_lines(inner, editor, &rows, &list_entries, &message_lines),
         DeviceView::EqualizerCurve(custom) => {
             super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines)
         }
@@ -129,10 +220,13 @@ fn device_list_hints(editor: &DeviceEditor) -> (&'static str, &'static str) {
             "Light color edit • hex digits RRGGBB",
             "Enter confirm • Esc cancel edit",
         ),
-        _ => (
-            "↑/↓/Tab select • Home/End jump • Enter/Space activate",
-            "Esc close • Enter edit/toggle",
-        ),
+        _ => {
+            let context = editor
+                .selected_row()
+                .map(row_action_hint)
+                .unwrap_or("No controls available");
+            (context, LIST_GLOBAL_HINT)
+        }
     }
 }
 
@@ -140,6 +234,7 @@ fn device_list_lines(
     inner: Rect,
     editor: &DeviceEditor,
     rows: &[DeviceRow],
+    entries: &[DeviceListEntry],
     message_lines: &[String],
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
@@ -153,10 +248,26 @@ fn device_list_lines(
     } else {
         editor.selected().min(total - 1)
     };
-    let scroll = ScrollWindow::new(total, selected, list_height);
+    let selected_entry = if total == 0 {
+        0
+    } else {
+        entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    DeviceListEntry::Row { index, .. } if *index == selected
+                )
+            })
+            .unwrap_or(0)
+    };
+    let scroll = ScrollWindow::new(entries.len(), selected_entry, list_height);
 
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
+    let heading_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
 
     if let Some(indicator) = scroll.up_indicator(indicator_style) {
         lines.push(indicator);
@@ -165,23 +276,33 @@ fn device_list_lines(
     if rows.is_empty() {
         lines.push(Line::from("No device controls available"));
     } else {
-        for (index, row) in rows
+        for entry in entries
             .iter()
-            .enumerate()
             .skip(scroll.start)
             .take(scroll.end - scroll.start)
         {
+            let (index, row) = match entry {
+                DeviceListEntry::Heading(heading) => {
+                    lines.push(Line::from(Span::styled(*heading, heading_style)));
+                    continue;
+                }
+                DeviceListEntry::Row { index, row } => (*index, *row),
+            };
             let is_selected = index == selected;
             let line_style = if is_selected {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
+            } else if is_read_only(row) {
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM)
             } else {
                 Style::default()
             };
 
-            let text = match row {
+            let mut text = match row {
                 DeviceRow::Lights => {
                     format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
                 }
@@ -297,6 +418,12 @@ fn device_list_lines(
                     }
                 ),
             };
+            if opens_subview(row) {
+                text.push_str(" ›");
+            }
+            if is_read_only(row) {
+                text.push_str(" (read-only)");
+            }
 
             let padded = format!("{text:<width$}", width = inner.width as usize);
             lines.push(Line::from(Span::styled(padded, line_style)));
@@ -324,10 +451,59 @@ fn device_list_lines(
 mod tests {
     use super::*;
     use crate::ui::tests::{
-        HEIGHT, LONG_ERROR, WIDE_WIDTH, WIDTH, assert_wrapped_text, compact_text, eq_band, eq_info,
-        key, render_with_device, state,
+        HEIGHT, LONG_ERROR, WIDE_WIDTH, WIDTH, assert_wrapped_text, buffer_to_string, compact_text,
+        eq_band, eq_info, key, render_with_device, render_with_device_buffer, state,
     };
     use crossterm::event::KeyCode;
+    use ratatui::style::{Color, Modifier};
+
+    fn all_capabilities_editor() -> DeviceEditor {
+        DeviceEditor::new(
+            "Test Device",
+            [
+                "lights",
+                "light color",
+                "notification sound",
+                "voice prompts",
+                "headset volume",
+                "volume limiter",
+                "anc",
+                "equalizer preset",
+                "equalizer",
+                "parametric equalizer",
+                "microphone volume",
+                "microphone noise filter",
+                "rotate to mute",
+                "microphone mute led brightness",
+                "inactive time",
+                "bluetooth when powered on",
+                "bluetooth call volume",
+                "anc startup mode",
+                "anc button modes",
+                "microphone mute status",
+                "microphone attachment status",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            Some(false),
+            Some(true),
+            false,
+        )
+    }
+
+    fn select_device_row(editor: &mut DeviceEditor, row: DeviceRow) {
+        let index = editor
+            .rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+            .expect("row exists");
+        editor.handle_key(key(KeyCode::Home));
+        for _ in 0..index {
+            editor.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(editor.selected_row(), Some(row));
+    }
 
     #[test]
     fn device_modal_shows_the_device_name_and_capable_rows() {
@@ -474,7 +650,7 @@ mod tests {
             "Volume: 77/128",
             "ANC: Noise cancelling",
             "EQ preset: bass (2/2)",
-            "Enter edit",
+            "Enter: edit volume 0-128",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -544,7 +720,7 @@ mod tests {
             "Light color: #1a2b3c",
             "Notification sound: On",
             "Voice prompts: Off",
-            "Enter edit/toggle",
+            "Enter/Space: toggle",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -624,7 +800,7 @@ mod tests {
         editor.notification_sound = true;
         editor.voice_prompts = true;
         editor.handle_key(key(KeyCode::End));
-        let rendered = render_with_device(&state(), &editor, 40, 16);
+        let rendered = render_with_device(&state(), &editor, 40, 20);
 
         for expected in [
             "Device controls",
@@ -647,7 +823,7 @@ mod tests {
         assert!(!rendered.contains("Lights: Off"), "{rendered}");
 
         editor.handle_key(key(KeyCode::Home));
-        let rendered = render_with_device(&state(), &editor, 40, 16);
+        let rendered = render_with_device(&state(), &editor, 40, 20);
         for expected in [
             "Lights: Off",
             "Light color: #0000ff",
@@ -663,7 +839,7 @@ mod tests {
 
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
-        let rendered = render_with_device(&state(), &editor, 40, 16);
+        let rendered = render_with_device(&state(), &editor, 40, 20);
         assert!(rendered.contains("Light color: #[0000ff_]"), "{rendered}");
         assert!(rendered.contains("Esc cancel edit"));
     }
@@ -847,7 +1023,7 @@ mod tests {
 
         let rendered = render_with_device(&state(), &editor, WIDE_WIDTH, HEIGHT);
 
-        for expected in ["Mic mute LED: 2/3", "Enter/Space activate", "Esc close"] {
+        for expected in ["Mic mute LED: 2/3", "Enter/Space: cycle", "Esc close"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
@@ -892,11 +1068,11 @@ mod tests {
 
         for expected in [
             "Mic attached: yes",
-            "Inactive time: Never",
             "BT when powered on: Off",
             "BT call volume: 50/100",
             "ANC startup mode: Off",
             "ANC button modes: Not configured",
+            "Status",
             "▲ ",
             "write failed",
         ] {
@@ -941,10 +1117,11 @@ mod tests {
 
         let rendered = render_with_device(&state(), &editor, 40, 16);
         for expected in [
+            "Lights & sound",
             "Lights: Off",
+            "Audio",
             "Volume: 77/128",
             "Volume limiter: Off",
-            "EQ preset: flat (1/1)",
             "▼ ",
             "Esc close",
         ] {
@@ -1160,7 +1337,7 @@ mod tests {
 
             assert!(rendered.contains("Lights: Off"), "{context}");
             assert!(rendered.contains("Esc close"), "{context}");
-            assert!(rendered.contains("Enter edit/toggle"), "{context}");
+            assert!(rendered.contains("Enter/Space: toggle"), "{context}");
             assert_wrapped_text(&rendered, LONG_ERROR);
         }
     }
@@ -1185,9 +1362,12 @@ mod tests {
             DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
         let rendered = render_with_device(&state(), &editor, 40, 16);
         assert!(
-            compact_text(&rendered).contains(&compact_text(
-                "↑/↓/Tab select • Home/End jump • Enter/Space activate"
-            )),
+            compact_text(&rendered)
+                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
+            "{rendered}"
+        );
+        assert!(
+            compact_text(&rendered).contains(&compact_text("Enter/Space: toggle")),
             "{rendered}"
         );
     }
@@ -1312,5 +1492,280 @@ mod tests {
         editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Parametric);
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(rendered.contains("Equalizer: parametric"));
+    }
+
+    #[test]
+    fn device_modal_groups_rows_under_present_section_headings_without_consuming_selection() {
+        let mut editor = all_capabilities_editor();
+        let rows = editor.rows();
+        let entries = device_list_entries(&rows);
+        let headings: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DeviceListEntry::Heading(heading) => Some(*heading),
+                DeviceListEntry::Row { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec![
+                "Lights & sound",
+                "Audio",
+                "Microphone",
+                "Power & Bluetooth",
+                "Status"
+            ]
+        );
+        let row_indices: Vec<usize> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DeviceListEntry::Row { index, .. } => Some(*index),
+                DeviceListEntry::Heading(_) => None,
+            })
+            .collect();
+        assert_eq!(row_indices, (0..rows.len()).collect::<Vec<_>>());
+
+        let rendered = render_with_device(&state(), &editor, WIDTH, 40);
+        for heading in [
+            "Lights & sound",
+            "Audio",
+            "Microphone",
+            "Power & Bluetooth",
+            "Status",
+        ] {
+            assert!(
+                rendered.contains(heading),
+                "missing {heading:?}:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::Home));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Lights));
+        editor.handle_key(key(KeyCode::Down));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::LightColor));
+        let rendered = render_with_device(&state(), &editor, WIDTH, 40);
+        assert!(
+            rendered.contains("Enter: edit light color #RRGGBB"),
+            "{rendered}"
+        );
+        editor.handle_key(key(KeyCode::End));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::MicAttached));
+    }
+
+    #[test]
+    fn device_modal_only_renders_headings_for_present_sections() {
+        const HEADINGS: [&str; 5] = [
+            "Lights & sound",
+            "Audio",
+            "Microphone",
+            "Power & Bluetooth",
+            "Status",
+        ];
+
+        for (capability, expected_heading) in [
+            ("lights", "Lights & sound"),
+            ("headset volume", "Audio"),
+            ("microphone volume", "Microphone"),
+            ("inactive time", "Power & Bluetooth"),
+        ] {
+            let editor = DeviceEditor::new(
+                "Test Device",
+                vec![capability.to_string()],
+                None,
+                None,
+                false,
+            );
+            let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+            for heading in HEADINGS {
+                // The main screen border behind the modal is titled "Status".
+                let baseline = usize::from(heading == "Status");
+                let occurrences = rendered.matches(heading).count();
+                if heading == expected_heading {
+                    assert!(
+                        occurrences > baseline,
+                        "missing {expected_heading:?} for {capability}:\n{rendered}"
+                    );
+                } else {
+                    assert_eq!(
+                        occurrences, baseline,
+                        "unexpected {heading:?} for {capability}:\n{rendered}"
+                    );
+                }
+            }
+        }
+
+        let status = DeviceEditor::new("Test Device", Vec::new(), Some(true), Some(false), false);
+        let rendered = render_with_device(&state(), &status, WIDTH, HEIGHT);
+        for heading in HEADINGS {
+            let baseline = usize::from(heading == "Status");
+            let occurrences = rendered.matches(heading).count();
+            if heading == "Status" {
+                assert!(
+                    occurrences > baseline,
+                    "missing Status heading:\n{rendered}"
+                );
+            } else {
+                assert_eq!(occurrences, 0, "unexpected {heading:?}:\n{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn device_modal_shows_context_footer_for_each_selected_row_type() {
+        let mut editor = all_capabilities_editor();
+        for (row, expected_context) in [
+            (DeviceRow::Lights, "Enter/Space: toggle"),
+            (DeviceRow::LightColor, "Enter: edit light color #RRGGBB"),
+            (DeviceRow::NotificationSound, "Enter/Space: toggle"),
+            (DeviceRow::VoicePrompts, "Enter/Space: toggle"),
+            (DeviceRow::Volume, "Enter: edit volume 0-128"),
+            (DeviceRow::VolumeLimiter, "Enter/Space: toggle"),
+            (DeviceRow::Anc, "Enter/Space: cycle"),
+            (DeviceRow::EqualizerPreset, "Enter/Space: cycle"),
+            (DeviceRow::EqualizerCurve, "Enter: open"),
+            (DeviceRow::ParametricEqualizer, "Enter: open"),
+            (DeviceRow::MicVolume, "Enter: edit mic volume 0-128"),
+            (DeviceRow::NoiseFilter, "Enter/Space: cycle"),
+            (DeviceRow::RotateToMute, "Enter/Space: toggle"),
+            (DeviceRow::MicMuteLedBrightness, "Enter/Space: cycle"),
+            (DeviceRow::InactiveTime, "Enter: edit inactive time 0-90"),
+            (DeviceRow::BtWhenPoweredOn, "Enter/Space: toggle"),
+            (DeviceRow::BtCallVolume, "Enter: edit BT call volume 0-100"),
+            (DeviceRow::AncStartupMode, "Enter/Space: cycle"),
+            (DeviceRow::AncButtonModes, "Enter: open"),
+            (DeviceRow::Mic, "Enter: read-only"),
+            (DeviceRow::MicAttached, "Enter: read-only"),
+        ] {
+            select_device_row(&mut editor, row);
+            let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+            assert!(
+                rendered.contains(expected_context),
+                "{row:?} missing {expected_context:?} in:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("↑/↓/Tab select • PgUp/PgDn page • Esc close"),
+                "{row:?} missing global footer in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_modal_marks_subviews_and_styles_read_only_rows() {
+        let editor = all_capabilities_editor();
+        let rendered = render_with_device(&state(), &editor, WIDTH, 40);
+        for expected in [
+            "ANC button modes: Not configured ›",
+            "Equalizer: flat ›",
+            "Parametric EQ: not configured ›",
+            "Mic: unmuted (read-only)",
+            "Mic attached: yes (read-only)",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, 40);
+        let width = usize::from(buffer.area().width);
+        let lines = buffer_to_string(&buffer);
+        let text_lines: Vec<&str> = lines.lines().collect();
+        let row_index = text_lines
+            .iter()
+            .position(|line| line.contains("Mic: unmuted (read-only)"))
+            .expect("read-only row rendered");
+        let column = text_lines[row_index].find("Mic:").expect("row text");
+        let cell = &buffer.content()[row_index * width + column];
+        assert_eq!(cell.fg, Color::DarkGray);
+        assert!(cell.modifier.contains(Modifier::DIM));
+
+        let mut selected = all_capabilities_editor();
+        select_device_row(&mut selected, DeviceRow::Mic);
+        let buffer = render_with_device_buffer(&state(), &selected, WIDTH, 40);
+        let lines = buffer_to_string(&buffer);
+        let text_lines: Vec<&str> = lines.lines().collect();
+        let row_index = text_lines
+            .iter()
+            .position(|line| line.contains("Mic: unmuted (read-only)"))
+            .expect("selected read-only row rendered");
+        let column = text_lines[row_index].find("Mic:").expect("row text");
+        let cell = &buffer.content()[row_index * width + column];
+        assert_eq!(cell.bg, Color::Cyan);
+    }
+
+    #[test]
+    fn device_modal_renders_sections_and_context_footer_without_overflow_at_40x12() {
+        let mut editor = all_capabilities_editor();
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        for expected in [
+            "Device controls",
+            "Lights & sound",
+            "Lights: Off",
+            "Enter/Space: toggle",
+            "▼ ",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(
+            compact_text(&rendered)
+                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("more up"), "{rendered}");
+        assert!(!rendered.contains("more down"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::End));
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        for expected in [
+            "Status",
+            "Mic attached: yes (read-only)",
+            "Enter: read-only",
+            "▲ ",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        assert!(
+            compact_text(&rendered)
+                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn device_modal_page_keys_move_selection_and_update_compact_indicators() {
+        let mut editor = all_capabilities_editor();
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(rendered.contains("▼ 18"), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
+        assert!(!rendered.contains("more down"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::PageDown));
+        assert_eq!(editor.selected(), 5);
+        editor.handle_key(key(KeyCode::PageDown));
+        assert_eq!(editor.selected(), 10);
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(rendered.contains("Mic volume: 64/128"), "{rendered}");
+        assert!(rendered.contains("▲ 7"), "{rendered}");
+        assert!(rendered.contains("▼ 12"), "{rendered}");
+        assert!(!rendered.contains("more up"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::PageUp));
+        editor.handle_key(key(KeyCode::PageUp));
+        assert_eq!(editor.selected(), 0);
+        let rendered = render_with_device(&state(), &editor, 40, 16);
+        assert!(rendered.contains("▼ 18"), "{rendered}");
+        assert!(!rendered.contains("▲ "), "{rendered}");
     }
 }

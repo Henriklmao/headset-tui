@@ -266,7 +266,7 @@ The Key Help overlay grows with its content. On terminals too short to show ever
 
 ### Device Controls Modal (`m`)
 
-Shows the connected headset name and only the controls and sensors supported by that device, in a fixed order:
+Shows the connected headset name and only the controls and sensors supported by that device, in a fixed order. Rows are grouped under non-selectable section headings — `Lights & sound`, `Audio`, `Microphone`, `Power & Bluetooth`, and `Status` — and only sections with at least one available row are shown. Rows that open a subview carry a trailing `›` marker, while read-only rows are marked `(read-only)` and dimmed when not selected. The first footer line is a context hint for the selected row (`Enter: edit volume 0-128`, `Enter/Space: toggle`, `Enter/Space: cycle`, `Enter: open`, `Enter: read-only`, and so on); the second line shows global navigation and `Esc close`. When the list scrolls, compact indicators such as `▲ 7` and `▼ 12` show how many rows are hidden above or below (the same compact indicators appear in the picker and configuration modal).
 
 - **Lights (`On` / `Off`)**: Press `Enter` or `Space` to toggle LEDs.
 - **Light Color (`#rrggbb`)**: Press `Enter` to edit the hex color. The current value is prefilled and the first typed hex digit replaces it; an optional leading `#` and non-hex characters are ignored while typing, `Backspace` deletes, `Enter` confirms, and `Esc` cancels the edit (a second `Esc` closes the modal). Incomplete input shows `Light color must be 6 hex digits (RRGGBB)` and keeps editing; unchanged colors are not written. Writing a color turns the lights on (HeadsetControl lets `--light-color` win over `-l`), so the Lights row and cache update to `On` after a successful write. The display falls back to `#ffffff` when no color is cached.
@@ -297,7 +297,7 @@ Shows the connected headset name and only the controls and sensors supported by 
 - **Microphone Status (read-only)**: Displays `Mic: muted` / `Mic: unmuted` and `Mic attached: yes` / `no` when reported.
 - **Chatmix (read-only)**: Displayed in Verbose mode (`v`) when reported.
 
-Numeric rows (`Volume`, `Mic volume`, `Inactive time`, and `BT call volume`) share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Toggle and cycle rows (`Lights`, `Notification sound`, `Voice prompts`, `ANC`, `Equalizer preset`, `Mic noise filter`, `Rotate to mute`, `Mic mute LED`, `Bluetooth when powered on`, `ANC startup mode`, and `ANC button modes`) use `Enter` or `Space`; `Light color` uses the separate hex editor described above. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal (including subviews) is open. Display defaults (`64`, `Off`, `Off`, `1`, `Never`, `Off`, `50/100`) are used only until a value is written or loaded from the cache.
+Numeric rows (`Volume`, `Mic volume`, `Inactive time`, and `BT call volume`) share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Toggle and cycle rows (`Lights`, `Notification sound`, `Voice prompts`, `ANC`, `Equalizer preset`, `Mic noise filter`, `Rotate to mute`, `Mic mute LED`, `Bluetooth when powered on`, `ANC startup mode`, and `ANC button modes`) use `Enter` or `Space`; `Light color` uses the separate hex editor described above. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, page by 5 rows with `PgUp`/`PgDn` (clamped, no wrapping), jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal (including subviews) is open. Display defaults (`64`, `Off`, `Off`, `1`, `Never`, `Off`, `50/100`) are used only until a value is written or loaded from the cache.
 
 In a subview, `Esc` returns to the control list (discarding that subview's session edits) instead of closing the modal, and the list selection is preserved. The preset row keeps its `<Name> (i/N)` label in every mode; the active mode is shown in the `Equalizer` row.
 
@@ -355,7 +355,7 @@ When multiple headsets are reported by HeadsetControl, press `p` to open the hea
 
 - Lists every reported device with the active device marked by `*`, product and vendor names, `[vid:pid]` (or `[no USB ID]` when missing), and battery state (for example `42% Medium`) when available.
 - In `--test` mode the mock device is marked `[mock]`.
-- Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, or `Home`/`End`; press `Enter` to switch and `Esc` to close. A device without a USB ID cannot be selected (`Device has no USB ID`), and an empty list shows `No supported headset found`.
+- Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, `PgUp`/`PgDn` (5-row page, clamped), or `Home`/`End`; press `Enter` to switch and `Esc` to close. A device without a USB ID cannot be selected (`Device has no USB ID`), and an empty list shows `No supported headset found`. Scrollable lists use compact `▲ N` / `▼ N` hidden-row indicators.
 - Selecting a device saves it as `device = "vid:pid"` in `config.toml` for future runs and switches the headset, sidetone behavior, and per-device cache for the current session. A `--device` CLI flag still overrides the config for that invocation, but picking a device in the TUI writes the choice into the config for later runs. Existing settings are preserved; if the config file is unreadable or invalid it is left untouched and never overwritten with defaults, and the error stays visible in the picker while the switch still applies for the session using default settings. If saving the config fails, the error also stays visible in the picker while the switch still applies for the session using the already loaded config settings.
 - Background status refreshes pause while the picker is open.
 
@@ -402,7 +402,7 @@ headset-tui --device 0x1038:0x12ad --set-sidetone 64
 Configuration is stored at `~/.config/headset-tui/config.toml` and created automatically on first run.
 
 Edit it in three ways:
-1. **Inside the TUI** — Press `c` to open the Configuration modal (`↑`/`↓` or `Tab`/`Shift+Tab` to navigate, type a key or press `Enter` to capture `Space`/`Enter`/`F5`/`Ctrl+<key>`, `F2` to save, `Esc` to cancel; assigning a key already used by another action swaps both bindings).
+1. **Inside the TUI** — Press `c` to open the Configuration modal (`↑`/`↓` or `Tab`/`Shift+Tab` to navigate, `PgUp`/`PgDn` to page by 5 rows, `Home`/`End` to jump, type a key or press `Enter` to capture `Space`/`Enter`/`F5`/`Ctrl+<key>`, `F2` to save, `Esc` to cancel; assigning a key already used by another action swaps both bindings).
 2. **CLI wizard** — Run `headset-tui --config`.
 3. **Manually** — Edit `~/.config/headset-tui/config.toml`:
 
