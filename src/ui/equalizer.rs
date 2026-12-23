@@ -659,7 +659,7 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
-        assert!(!rendered.contains("more up"));
+        assert!(!rendered.contains("▲ "));
         let width = buffer.area().width as usize;
         let rows: Vec<String> = buffer
             .content()
@@ -926,7 +926,7 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
-        assert!(!rendered.contains("more up"));
+        assert!(!rendered.contains("▲ "));
         let width = buffer.area().width as usize;
         let rows: Vec<String> = buffer
             .content()

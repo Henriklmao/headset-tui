@@ -48,6 +48,8 @@ pub(super) struct ScrollWindow {
     pub(super) show_up: bool,
     pub(super) show_down: bool,
     pub(super) draw_indicators: bool,
+    hidden_above: usize,
+    hidden_below: usize,
 }
 
 fn window_start(total: usize, selected: usize, content_height: usize) -> usize {
@@ -71,6 +73,8 @@ impl ScrollWindow {
                 show_up: false,
                 show_down: false,
                 draw_indicators: false,
+                hidden_above: 0,
+                hidden_below: 0,
             };
         }
         let scrolling = total > height;
@@ -81,6 +85,8 @@ impl ScrollWindow {
                 show_up: false,
                 show_down: false,
                 draw_indicators: false,
+                hidden_above: 0,
+                hidden_below: 0,
             };
         }
 
@@ -109,7 +115,21 @@ impl ScrollWindow {
             show_up,
             show_down,
             draw_indicators,
+            hidden_above: start,
+            hidden_below: total.saturating_sub(end),
         }
+    }
+
+    /// Compact indicator for rows hidden above the visible slice.
+    pub(super) fn up_indicator(&self, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_up)
+            .then(|| Line::from(Span::styled(format!("▲ {}", self.hidden_above), style)))
+    }
+
+    /// Compact indicator for rows hidden below the visible slice.
+    pub(super) fn down_indicator(&self, style: Style) -> Option<Line<'static>> {
+        (self.draw_indicators && self.show_down)
+            .then(|| Line::from(Span::styled(format!("▼ {}", self.hidden_below), style)))
     }
 }
 
@@ -258,5 +278,48 @@ mod tests {
         let empty = ScrollWindow::new(20, 0, 0);
         assert_eq!(empty.end - empty.start, 0);
         assert!(!empty.draw_indicators);
+    }
+
+    #[test]
+    fn scroll_window_compact_indicators_only_show_hidden_directions() {
+        let style = Style::default();
+        let end = ScrollWindow::new(20, 19, 5);
+        assert_eq!(
+            end.up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 16")
+        );
+        assert!(end.down_indicator(style).is_none());
+
+        let start = ScrollWindow::new(20, 0, 5);
+        assert!(start.up_indicator(style).is_none());
+        assert_eq!(
+            start
+                .down_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 16")
+        );
+
+        let middle = ScrollWindow::new(20, 10, 5);
+        assert_eq!(
+            middle
+                .up_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▲ 8")
+        );
+        assert_eq!(
+            middle
+                .down_indicator(style)
+                .map(|line| line.to_string())
+                .as_deref(),
+            Some("▼ 9")
+        );
+
+        let fits = ScrollWindow::new(4, 1, 5);
+        assert!(fits.up_indicator(style).is_none());
+        assert!(fits.down_indicator(style).is_none());
     }
 }

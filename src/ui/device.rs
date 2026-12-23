@@ -158,8 +158,8 @@ fn device_list_lines(
     let mut lines = Vec::new();
     let indicator_style = Style::default().fg(Color::DarkGray);
 
-    if scroll.draw_indicators && scroll.show_up {
-        lines.push(Line::from(Span::styled("▲ more up", indicator_style)));
+    if let Some(indicator) = scroll.up_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     if rows.is_empty() {
@@ -303,8 +303,8 @@ fn device_list_lines(
         }
     }
 
-    if scroll.draw_indicators && scroll.show_down {
-        lines.push(Line::from(Span::styled("▼ more down", indicator_style)));
+    if let Some(indicator) = scroll.down_indicator(indicator_style) {
+        lines.push(indicator);
     }
 
     for message in message_lines {
@@ -446,7 +446,7 @@ mod tests {
         let rendered = render_with_device(&state(), &editor, 40, 12);
 
         assert!(rendered.contains("Mic attached: yes"));
-        assert!(rendered.contains("more up"));
+        assert!(rendered.contains("▲ "));
         assert!(!rendered.contains("Lights: Off"));
     }
 
@@ -636,7 +636,7 @@ mod tests {
             "ANC button modes: Not configured",
             "Mic: unmuted",
             "Mic attached: yes",
-            "more up",
+            "▲ ",
             "Esc close",
         ] {
             assert!(
@@ -653,7 +653,7 @@ mod tests {
             "Light color: #0000ff",
             "Notification sound: On",
             "Voice prompts: On",
-            "more down",
+            "▼ ",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -703,13 +703,13 @@ mod tests {
         let rendered = render_with_device(&state(), &editor, 40, 12);
 
         assert!(rendered.contains("Mic attached: yes"), "{rendered}");
-        assert!(rendered.contains("more up"), "{rendered}");
+        assert!(rendered.contains("▲ "), "{rendered}");
         assert!(!rendered.contains("Lights: Off"), "{rendered}");
 
         editor.handle_key(key(KeyCode::Home));
         let rendered = render_with_device(&state(), &editor, 40, 12);
         assert!(rendered.contains("Lights: Off"), "{rendered}");
-        assert!(rendered.contains("more down"), "{rendered}");
+        assert!(rendered.contains("▼ "), "{rendered}");
         assert!(!rendered.contains("Mic attached: yes"), "{rendered}");
     }
 
@@ -735,7 +735,7 @@ mod tests {
 
         assert!(rendered.contains("Mic attached: yes"));
         assert!(!rendered.contains("Chatmix:"));
-        assert!(rendered.contains("more up"));
+        assert!(rendered.contains("▲ "));
         assert!(!rendered.contains("Lights: Off"));
     }
 
@@ -897,7 +897,7 @@ mod tests {
             "BT call volume: 50/100",
             "ANC startup mode: Off",
             "ANC button modes: Not configured",
-            "more up",
+            "▲ ",
             "write failed",
         ] {
             assert!(
@@ -945,7 +945,7 @@ mod tests {
             "Volume: 77/128",
             "Volume limiter: Off",
             "EQ preset: flat (1/1)",
-            "more down",
+            "▼ ",
             "Esc close",
         ] {
             assert!(
@@ -967,7 +967,7 @@ mod tests {
 
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        for expected in ["Mic attached: yes", "more up", "Esc close"] {
+        for expected in ["Mic attached: yes", "▲ ", "Esc close"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
@@ -980,7 +980,7 @@ mod tests {
         }
         let rendered = render_with_device(&state(), &editor, 40, 12);
         assert!(rendered.contains("Mic attached"), "{rendered}");
-        assert!(rendered.contains("more up"), "{rendered}");
+        assert!(rendered.contains("▲ "), "{rendered}");
     }
 
     fn power_rows_editor() -> DeviceEditor {
