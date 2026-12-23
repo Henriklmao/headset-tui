@@ -98,7 +98,7 @@ fn row_action_hint(row: DeviceRow) -> &'static str {
         DeviceRow::AncButtonModes | DeviceRow::EqualizerCurve | DeviceRow::ParametricEqualizer => {
             "Enter: open"
         }
-        DeviceRow::Mic | DeviceRow::MicAttached => "Enter: read-only",
+        DeviceRow::Mic | DeviceRow::MicAttached => "Read-only",
         DeviceRow::MicVolume => "Enter: edit mic volume 0-128",
         DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
         DeviceRow::BtCallVolume => "Enter: edit BT call volume 0-100",
@@ -1646,8 +1646,8 @@ mod tests {
             (DeviceRow::BtCallVolume, "Enter: edit BT call volume 0-100"),
             (DeviceRow::AncStartupMode, "Enter/Space: cycle"),
             (DeviceRow::AncButtonModes, "Enter: open"),
-            (DeviceRow::Mic, "Enter: read-only"),
-            (DeviceRow::MicAttached, "Enter: read-only"),
+            (DeviceRow::Mic, "Read-only"),
+            (DeviceRow::MicAttached, "Read-only"),
         ] {
             select_device_row(&mut editor, row);
             let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
@@ -1738,12 +1738,7 @@ mod tests {
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 12);
         assert_eq!(rendered.lines().count(), 12);
-        for expected in [
-            "Status",
-            "Mic attached: yes (read-only)",
-            "Enter: read-only",
-            "▲ ",
-        ] {
+        for expected in ["Status", "Mic attached: yes (read-only)", "Read-only", "▲ "] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
