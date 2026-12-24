@@ -1308,7 +1308,6 @@ pub fn write_parametric_equalizer(
 }
 
 /// Summary of a saved equalizer profile that was applied to a device.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedEqProfile {
     pub kind: &'static str,
@@ -1323,7 +1322,6 @@ pub struct AppliedEqProfile {
 /// or [`write_parametric_equalizer`], so the cached curve/bands and
 /// `equalizer_mode` update only after a successful headset write and are rolled
 /// back when saving the cache fails.
-#[allow(dead_code)]
 pub fn apply_equalizer_profile(
     headset: &dyn Headset,
     name: &str,
