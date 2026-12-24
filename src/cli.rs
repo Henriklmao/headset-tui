@@ -30,7 +30,7 @@ impl Mode {
 }
 
 /// What the user asked the binary to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Tui,
     WaybarStatus,
@@ -38,6 +38,8 @@ pub enum Command {
     Increase(u8),
     Decrease(u8),
     SetSidetone(u8),
+    EqProfile(String),
+    ListEqProfiles,
     Config,
     InstallWaybarConfig,
     Help,
@@ -45,7 +47,7 @@ pub enum Command {
 
 impl Command {
     /// The flag that selects this command, if it has one (`Tui` is the default).
-    pub fn flag(self) -> Option<&'static str> {
+    pub fn flag(&self) -> Option<&'static str> {
         match self {
             Command::Tui => None,
             Command::WaybarStatus => Some("--waybar-status"),
@@ -53,6 +55,8 @@ impl Command {
             Command::Increase(_) => Some("--increase"),
             Command::Decrease(_) => Some("--decrease"),
             Command::SetSidetone(_) => Some("--set-sidetone"),
+            Command::EqProfile(_) => Some("--eq-profile"),
+            Command::ListEqProfiles => Some("--list-eq-profiles"),
             Command::Config => Some("--config"),
             Command::InstallWaybarConfig => Some("--install-waybar-config"),
             Command::Help => Some("--help"),
@@ -61,7 +65,7 @@ impl Command {
 }
 
 /// Parsed command line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub mode: Mode,
     pub command: Command,
@@ -86,6 +90,12 @@ pub enum ParseError {
     },
     /// A device ID was not a valid hex `VID:PID` pair.
     InvalidDevice(String),
+    /// An equalizer profile name was empty, too long or contained controls.
+    InvalidProfileName {
+        flag: &'static str,
+        value: String,
+        reason: String,
+    },
     /// Two different device IDs were requested.
     ConflictingDevices { first: DeviceId, second: DeviceId },
 }
@@ -112,6 +122,15 @@ impl fmt::Display for ParseError {
             ParseError::InvalidDevice(value) => write!(
                 f,
                 "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"
+            ),
+            ParseError::InvalidProfileName {
+                flag,
+                value,
+                reason,
+            } => write!(
+                f,
+                "invalid value '{}' for {flag}: {reason}",
+                value.escape_debug()
             ),
             ParseError::ConflictingDevices { first, second } => {
                 write!(f, "conflicting --device values: {first}, {second}")
@@ -168,6 +187,16 @@ fn parse_device(value: &str) -> Result<DeviceId, ParseError> {
         .map_err(|_| ParseError::InvalidDevice(value.to_string()))
 }
 
+fn parse_profile_name(flag: &'static str, value: &str) -> Result<String, ParseError> {
+    crate::eq_profiles::validate_profile_name(value).map_err(|reason| {
+        ParseError::InvalidProfileName {
+            flag,
+            value: value.to_string(),
+            reason,
+        }
+    })
+}
+
 fn set_device(selected: &mut Option<DeviceId>, value: DeviceId) -> Result<(), ParseError> {
     match *selected {
         Some(existing) if existing != value => Err(ParseError::ConflictingDevices {
@@ -221,6 +250,8 @@ impl Cli {
                 Command::Decrease(parse_value("--decrease", value, 1, SIDETONE_MAX)?)
             } else if let Some(value) = argument.strip_prefix("--set-sidetone=") {
                 Command::SetSidetone(parse_value("--set-sidetone", value, 0, SIDETONE_MAX)?)
+            } else if let Some(value) = argument.strip_prefix("--eq-profile=") {
+                Command::EqProfile(parse_profile_name("--eq-profile", value)?)
             } else {
                 match argument {
                     "--test" => {
@@ -232,6 +263,13 @@ impl Cli {
                     "--install-waybar-config" => Command::InstallWaybarConfig,
                     "--toggle-sidetone" => Command::ToggleSidetone,
                     "--waybar-status" => Command::WaybarStatus,
+                    "--list-eq-profiles" => Command::ListEqProfiles,
+                    "--eq-profile" => {
+                        let Some(value) = take_optional_value(&mut args) else {
+                            return Err(ParseError::MissingValue("--eq-profile"));
+                        };
+                        Command::EqProfile(parse_profile_name("--eq-profile", &value)?)
+                    }
                     "--increase" => {
                         let steps = match take_optional_value(&mut args) {
                             Some(value) => parse_value("--increase", &value, 1, SIDETONE_MAX)?,
@@ -268,7 +306,7 @@ impl Cli {
 
         let command = match commands.as_slice() {
             [] => Command::Tui,
-            [command] => *command,
+            [command] => command.clone(),
             _ => {
                 let mut flags: Vec<&'static str> = Vec::new();
                 for command in &commands {
@@ -305,6 +343,10 @@ COMMANDS:
     --increase [N]      Increase sidetone by N (default 1, range 1-128)
     --decrease [N]      Decrease sidetone by N (default 1, range 1-128)
     --set-sidetone <N>  Set sidetone to N (range 0-128)
+    --eq-profile <name> Apply a saved equalizer profile for the active device
+                        (--eq-profile=<name> also accepted)
+    --list-eq-profiles  List saved equalizer profiles for the active device
+                        as name<TAB>kind<TAB>N bands
     --config            Edit keybindings, presets and default sidetone
     --install-waybar-config
                         Add the Waybar module to the user's config safely
@@ -313,8 +355,9 @@ COMMANDS:
 OPTIONS:
     --test              Run the whole tool simulated: HeadsetControl's mock
                         device (--test-device), a separate config file
-                        (config.test.toml) and a separate sidetone state file.
-                        Works with every command, e.g.
+                        (config.test.toml), a separate profiles file
+                        (profiles.test.toml) and a separate sidetone state
+                        file. Works with every command, e.g.
                         `headset-tui --test`, `headset-tui --waybar-status --test`
                         or `headset-tui --config --test`.
     --device <VID:PID>  Select a headset by USB VID:PID in hex
@@ -323,6 +366,27 @@ OPTIONS:
                         Overrides the `device` setting in config.toml. Without
                         an explicit device, --test uses the mock device ID
                         reported by HeadsetControl (e.g. f00b:a00c).
+
+EQUALIZER PROFILES:
+    Profiles are stored per device in ~/.config/headset-tui/profiles.toml.
+    --list-eq-profiles resolves the device from --device or config.toml;
+    when neither sets a device it probes HeadsetControl's status for the
+    reported USB ID and falls back to `unknown` if probing fails or no USB
+    ID is reported. It prints one profile per line, reports skipped entries
+    or an unreadable/unparseable file as warnings on stderr while still
+    listing valid profiles, and exits 0. --eq-profile requires the matching
+    equalizer capability, validates the named profile against the headset's
+    reported equalizer information, writes it and updates the per-device
+    cache; lookup uses the USB ID reported by HeadsetControl for the active
+    device. Valid profiles still apply when other entries warn. Both
+    commands conflict with every other command.
+
+EXIT CODES:
+    0  Success, including a profile list with warnings or no profiles.
+    1  Device, validation, write or cache failure (including a missing
+       capability or equalizer metadata).
+    2  Invalid arguments, conflicting commands, or a requested equalizer
+       profile that cannot be found (unknown name or unusable profiles file).
 
 NOTE:
     --test requires HeadsetControl with the --test-device option.
@@ -335,12 +399,14 @@ mod tests {
     use super::*;
 
     /// Every flag that selects a command, in the order the help text lists them.
-    const COMMAND_FLAGS: [&str; 8] = [
+    const COMMAND_FLAGS: [&str; 10] = [
         "--waybar-status",
         "--toggle-sidetone",
         "--increase",
         "--decrease",
         "--set-sidetone",
+        "--eq-profile",
+        "--list-eq-profiles",
         "--config",
         "--install-waybar-config",
         "--help",
@@ -356,8 +422,10 @@ mod tests {
             "--increase" => vec!["--increase"],
             "--decrease" => vec!["--decrease"],
             "--set-sidetone" => vec!["--set-sidetone", "64"],
+            "--eq-profile" => vec!["--eq-profile", "Bass"],
             "--waybar-status"
             | "--toggle-sidetone"
+            | "--list-eq-profiles"
             | "--config"
             | "--install-waybar-config"
             | "--help" => vec![flag],
@@ -446,6 +514,19 @@ mod tests {
     }
 
     #[test]
+    fn eq_profile_flag() {
+        assert_eq!(
+            Command::EqProfile("Bass".to_string()).flag(),
+            Some("--eq-profile")
+        );
+    }
+
+    #[test]
+    fn list_eq_profiles_flag() {
+        assert_eq!(Command::ListEqProfiles.flag(), Some("--list-eq-profiles"));
+    }
+
+    #[test]
     fn help_flag() {
         assert_eq!(Command::Help.flag(), Some("--help"));
     }
@@ -459,11 +540,14 @@ mod tests {
             Command::Increase(1),
             Command::Decrease(1),
             Command::SetSidetone(0),
+            Command::EqProfile("Bass".to_string()),
+            Command::ListEqProfiles,
             Command::Config,
+            Command::InstallWaybarConfig,
             Command::Help,
         ]
         .into_iter()
-        .filter_map(Command::flag)
+        .filter_map(|command| command.flag())
         .collect();
         flags.sort_unstable();
 
@@ -474,7 +558,7 @@ mod tests {
         };
 
         assert_eq!(flags, unique);
-        assert_eq!(flags.len(), 7);
+        assert_eq!(flags.len(), 10);
     }
 
     // --- Defaults and single flags ---------------------------------------
@@ -515,6 +599,187 @@ mod tests {
     fn waybar_status_flag_selects_waybar_status() {
         let cli = parse(&["--waybar-status"]).unwrap();
         assert_eq!(cli.command, Command::WaybarStatus);
+    }
+
+    // --- Equalizer profile commands --------------------------------------
+
+    #[test]
+    fn eq_profile_accepts_a_following_value() {
+        let cli = parse(&["--eq-profile", "Bass"]).unwrap();
+        assert_eq!(cli.command, Command::EqProfile("Bass".to_string()));
+        assert_eq!(cli.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn eq_profile_accepts_an_equals_value() {
+        let cli = parse(&["--eq-profile=Vocal Boost"]).unwrap();
+        assert_eq!(cli.command, Command::EqProfile("Vocal Boost".to_string()));
+    }
+
+    #[test]
+    fn eq_profile_trims_surrounding_whitespace() {
+        let cli = parse(&["--eq-profile", "  Bass  "]).unwrap();
+        assert_eq!(cli.command, Command::EqProfile("Bass".to_string()));
+    }
+
+    #[test]
+    fn list_eq_profiles_selects_list_command() {
+        let cli = parse(&["--list-eq-profiles"]).unwrap();
+        assert_eq!(cli.command, Command::ListEqProfiles);
+        assert_eq!(cli.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn eq_profile_requires_a_value() {
+        for args in [
+            &["--eq-profile"][..],
+            &["--eq-profile", "--test"][..],
+            &["--eq-profile", "--config"][..],
+        ] {
+            assert_eq!(
+                parse(args),
+                Err(ParseError::MissingValue("--eq-profile")),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_profile_rejects_invalid_names() {
+        let too_long = "x".repeat(33);
+        let too_long_equals = format!("--eq-profile={too_long}");
+        for value in [
+            "",
+            "   ",
+            "Bad\nName",
+            "Bad\tName",
+            "\u{1b}[31m",
+            too_long.as_str(),
+        ] {
+            match parse(&["--eq-profile", value]) {
+                Err(ParseError::InvalidProfileName {
+                    flag,
+                    value: reported,
+                    reason,
+                }) => {
+                    assert_eq!(flag, "--eq-profile");
+                    assert_eq!(reported, value);
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("expected invalid profile name for {value:?}, got {other:?}"),
+            }
+        }
+        for argument in [
+            "--eq-profile=",
+            "--eq-profile=   ",
+            too_long_equals.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    parse(&[argument]),
+                    Err(ParseError::InvalidProfileName {
+                        flag: "--eq-profile",
+                        ..
+                    })
+                ),
+                "{argument:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_profile_commands_combine_with_test_and_device_modifiers() {
+        let cli = parse(&["--test", "--device=f00b:a00c", "--eq-profile", "Bass"]).unwrap();
+        assert_eq!(cli.mode, Mode::Test);
+        assert_eq!(cli.device, Some(device_id(0xf00b, 0xa00c)));
+        assert_eq!(cli.command, Command::EqProfile("Bass".to_string()));
+
+        let cli = parse(&["--list-eq-profiles", "--device", "f00b:a00c", "--test"]).unwrap();
+        assert_eq!(cli.mode, Mode::Test);
+        assert_eq!(cli.device, Some(device_id(0xf00b, 0xa00c)));
+        assert_eq!(cli.command, Command::ListEqProfiles);
+    }
+
+    #[test]
+    fn eq_profile_modifiers_are_order_independent() {
+        for permutation in permutations(&["--test", "--device=f00b:a00c", "--eq-profile=Bass"]) {
+            let cli = parse(&permutation).unwrap();
+            assert_eq!(cli.mode, Mode::Test, "{permutation:?}");
+            assert_eq!(
+                cli.device,
+                Some(device_id(0xf00b, 0xa00c)),
+                "{permutation:?}"
+            );
+            assert_eq!(
+                cli.command,
+                Command::EqProfile("Bass".to_string()),
+                "{permutation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_eq_profiles_modifiers_are_order_independent() {
+        for permutation in permutations(&["--test", "--device=f00b:a00c", "--list-eq-profiles"]) {
+            let cli = parse(&permutation).unwrap();
+            assert_eq!(cli.mode, Mode::Test, "{permutation:?}");
+            assert_eq!(
+                cli.device,
+                Some(device_id(0xf00b, 0xa00c)),
+                "{permutation:?}"
+            );
+            assert_eq!(cli.command, Command::ListEqProfiles, "{permutation:?}");
+        }
+    }
+
+    #[test]
+    fn identical_eq_profile_arguments_are_deduplicated() {
+        let cli = parse(&["--eq-profile", "Bass", "--eq-profile=Bass"]).unwrap();
+        assert_eq!(cli.command, Command::EqProfile("Bass".to_string()));
+    }
+
+    #[test]
+    fn different_eq_profile_names_conflict() {
+        assert_eq!(
+            parse(&["--eq-profile", "Bass", "--eq-profile=Vocal"]),
+            Err(ParseError::ConflictingCommands(vec!["--eq-profile"]))
+        );
+    }
+
+    #[test]
+    fn eq_profile_and_list_conflict_with_every_other_command() {
+        for flag in COMMAND_FLAGS {
+            if flag != "--eq-profile" {
+                let mut args = command_args("--eq-profile");
+                args.extend(command_args(flag));
+                match parse(&args) {
+                    Err(ParseError::ConflictingCommands(flags)) => {
+                        assert!(flags.contains(&"--eq-profile"), "{flag}: {flags:?}");
+                        assert!(flags.contains(&flag), "{flag}: {flags:?}");
+                    }
+                    other => panic!("expected conflict with {flag}, got {other:?}"),
+                }
+            }
+            if flag != "--list-eq-profiles" {
+                let mut args = command_args("--list-eq-profiles");
+                args.extend(command_args(flag));
+                match parse(&args) {
+                    Err(ParseError::ConflictingCommands(flags)) => {
+                        assert!(flags.contains(&"--list-eq-profiles"), "{flag}: {flags:?}");
+                        assert!(flags.contains(&flag), "{flag}: {flags:?}");
+                    }
+                    other => panic!("expected conflict with {flag}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_argument_after_eq_profile_is_rejected() {
+        assert_eq!(
+            parse(&["--eq-profile", "Bass", "--bogus"]),
+            Err(ParseError::UnknownArgument("--bogus".to_string()))
+        );
     }
 
     #[test]
@@ -1335,6 +1600,37 @@ mod tests {
     }
 
     #[test]
+    fn invalid_profile_name_display_names_flag_value_and_reason() {
+        let error = ParseError::InvalidProfileName {
+            flag: "--eq-profile",
+            value: "   ".to_string(),
+            reason: "Profile name cannot be empty".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid value '   ' for --eq-profile: Profile name cannot be empty"
+        );
+    }
+
+    #[test]
+    fn invalid_profile_name_display_escapes_control_characters() {
+        let error = ParseError::InvalidProfileName {
+            flag: "--eq-profile",
+            value: "Bad\nName\t\u{1b}[31m".to_string(),
+            reason: "Profile name cannot contain control characters".to_string(),
+        };
+        let displayed = error.to_string();
+        assert!(
+            !displayed.chars().any(char::is_control),
+            "raw control character in {displayed:?}"
+        );
+        assert!(
+            displayed.contains("Bad\\nName\\t\\u{1b}[31m"),
+            "{displayed:?}"
+        );
+    }
+
+    #[test]
     fn conflicting_devices_display_both_values() {
         let error = ParseError::ConflictingDevices {
             first: device_id(0xf00b, 0xa00c),
@@ -1470,6 +1766,25 @@ mod tests {
         assert!(text.contains("default 1"));
         assert!(text.contains("1-128"));
         assert!(text.contains("0-128"));
+    }
+
+    #[test]
+    fn help_text_documents_the_equalizer_profile_commands() {
+        let text = help_text();
+        assert!(text.contains("--eq-profile <name>"));
+        assert!(text.contains("--eq-profile=<name>"));
+        assert!(text.contains("--list-eq-profiles"));
+        assert!(text.contains("name<TAB>kind<TAB>N bands"));
+        assert!(text.contains("profiles.test.toml"));
+        assert!(text.contains("probes HeadsetControl's status"));
+        assert!(text.contains("falls back to `unknown`"));
+        assert!(text.contains("warnings on stderr"));
+        assert!(text.contains("and exits 0"));
+        assert!(text.contains("requires the matching\n    equalizer capability"));
+        assert!(text.contains("requested equalizer\n       profile that cannot be found"));
+        assert!(!text.contains("without contacting"));
+        assert!(text.contains("EXIT CODES:"));
+        assert!(text.contains("conflicting commands"));
     }
 
     #[test]
