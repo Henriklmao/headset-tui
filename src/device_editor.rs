@@ -342,14 +342,9 @@ impl CustomEqEditor {
         let Some(value) = self.bands.get(self.selected).copied() else {
             return;
         };
-        let buffer = if value > 0.0 {
-            format!("+{}", format_number(value))
-        } else {
-            format_number(value)
-        };
         self.input = Some(CustomGainInput {
             band: self.selected,
-            value: DecimalInput::new(buffer),
+            value: DecimalInput::new(format_number(value)),
         });
     }
 
@@ -5967,7 +5962,7 @@ mod tests {
                 unreachable!();
             };
             assert!(custom.is_editing());
-            assert_eq!(custom.edit_buffer(), Some("+2.3"));
+            assert_eq!(custom.edit_buffer(), Some("2.3"));
             assert!(!custom.is_dirty());
         }
 
@@ -5978,7 +5973,7 @@ mod tests {
                 unreachable!();
             };
             assert!(custom.is_editing());
-            assert_eq!(custom.edit_buffer(), Some("+2.3"));
+            assert_eq!(custom.edit_buffer(), Some("2.3"));
             assert!(
                 editor
                     .message
@@ -6008,7 +6003,7 @@ mod tests {
                 unreachable!();
             };
             assert!(custom.is_editing(), "{code:?}");
-            assert_eq!(custom.edit_buffer(), Some("+2.3"), "{code:?}");
+            assert_eq!(custom.edit_buffer(), Some("2.3"), "{code:?}");
             assert_eq!(custom_state(&editor).0, vec![1.0, 2.3, 0.0]);
         }
 
@@ -6027,10 +6022,72 @@ mod tests {
         }
         assert_eq!(editor.message, None);
 
-        // A fresh input replaces the prefill and snaps relative to the baseline.
+        // Confirming the non-grid prefill snaps relative to the baseline and
+        // step, and undo restores the original value.
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Enter));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert!(!custom.is_editing());
+            assert_eq!(custom.bands[1], 2.5);
+            assert!(custom.is_dirty());
+            assert_eq!(custom.history.len(), 1);
+        }
+        editor.handle_key(press(KeyCode::Char('u')));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(custom.bands[1], 2.3);
+            assert!(!custom.is_dirty());
+            assert!(custom.history.is_empty());
+        }
+
+        // Out-of-range confirmed input clamps to the maximum and is undoable.
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('2')));
+        editor.handle_key(press(KeyCode::Char('0')));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(custom.edit_buffer(), Some("20"));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert!(!custom.is_editing());
+            assert_eq!(custom.bands[1], 12.0);
+            assert!(custom.is_dirty());
+            assert_eq!(custom.history.len(), 1);
+        }
+        editor.handle_key(press(KeyCode::Char('u')));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(custom.bands[1], 2.3);
+            assert!(!custom.is_dirty());
+            assert!(custom.history.is_empty());
+        }
+
+        // A fresh input replaces the prefill, supports a leading '-', and
+        // Backspace edits typed characters.
         editor.handle_key(press(KeyCode::Enter));
         editor.handle_key(press(KeyCode::Char('-')));
+        {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            assert_eq!(custom.edit_buffer(), Some("-"));
+        }
         editor.handle_key(press(KeyCode::Char('4')));
+        editor.handle_key(press(KeyCode::Char('5')));
+        editor.handle_key(press(KeyCode::Backspace));
         {
             let DeviceView::EqualizerCurve(custom) = editor.view() else {
                 unreachable!();
@@ -6064,7 +6121,7 @@ mod tests {
             let DeviceView::EqualizerCurve(custom) = editor.view() else {
                 unreachable!();
             };
-            assert_eq!(custom.edit_buffer(), Some("+1"));
+            assert_eq!(custom.edit_buffer(), Some("1"));
         }
         editor.handle_key(press(KeyCode::Enter));
         {
@@ -6078,9 +6135,7 @@ mod tests {
 
         // Invalid confirm keeps editing with a message; Backspace is supported.
         editor.handle_key(press(KeyCode::Enter));
-        for _ in 0..2 {
-            editor.handle_key(press(KeyCode::Backspace));
-        }
+        editor.handle_key(press(KeyCode::Backspace));
         {
             let DeviceView::EqualizerCurve(custom) = editor.view() else {
                 unreachable!();

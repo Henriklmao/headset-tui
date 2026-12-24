@@ -8,13 +8,106 @@ use ratatui::{
 };
 
 use super::Theme;
-use super::modal::{push_wrapped, wrap_message};
+use super::modal::wrap_message;
 
 fn format_eq_number(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
     } else {
         value.to_string()
+    }
+}
+
+const EDITOR_ESSENTIAL_FOOTER: &str = "u undo • F2 apply • Esc back";
+const EDITOR_INPUT_FOOTER: &str = "Enter confirm • Esc cancel input";
+const EDITOR_INPUT_DETAIL: &str = "Numeric edit • digits . -";
+const MAX_EDITOR_FOOTER_ROWS: usize = 3;
+
+const CUSTOM_FOOTER_DETAILS: [&str; 6] = [
+    "←/→ band",
+    "↑/↓ gain",
+    "PgUp/PgDn ±5",
+    "Home/End",
+    "Enter edit gain",
+    "r/R reset",
+];
+
+const PARAMETRIC_FOOTER_DETAILS: [&str; 10] = [
+    "←/→ band",
+    "Tab/ShiftTab field",
+    "↑/↓ adjust",
+    "PgUp/PgDn coarse",
+    "Home/End",
+    "Enter edit/type",
+    "Space type",
+    "a add",
+    "d del",
+    "s sort",
+];
+
+/// Build prioritized editor footer lines within `budget` rows.
+///
+/// The essential hints are wrapped first so they lead the footer and cannot
+/// be clipped by later detail hints. Detail hints are appended in priority
+/// order only while they fit within the remaining budget.
+fn prioritized_footer_lines(
+    width: usize,
+    budget: usize,
+    essential: &[&str],
+    details: &[&str],
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for hint in essential {
+        lines.extend(wrap_message(hint, width));
+    }
+    let limit = budget.max(lines.len()).max(1);
+    let detail_limit = limit.saturating_sub(lines.len());
+    let mut detail_lines: Vec<String> = Vec::new();
+    for detail in details {
+        let wrapped = wrap_message(detail, width);
+        if wrapped.is_empty() {
+            continue;
+        }
+        if wrapped.len() == 1 {
+            let token = &wrapped[0];
+            if let Some(last) = detail_lines.last_mut() {
+                let candidate = format!("{last} • {token}");
+                if candidate.chars().count() <= width {
+                    *last = candidate;
+                    continue;
+                }
+            }
+            if detail_lines.len() < detail_limit {
+                detail_lines.push(token.clone());
+                continue;
+            }
+            break;
+        }
+        if detail_lines.len() + wrapped.len() <= detail_limit {
+            detail_lines.extend(wrapped);
+            continue;
+        }
+        break;
+    }
+    lines.extend(detail_lines);
+    lines
+}
+
+fn editor_footer_lines(
+    width: usize,
+    budget: usize,
+    editing: bool,
+    details: &[&str],
+) -> Vec<String> {
+    if editing {
+        prioritized_footer_lines(
+            width,
+            budget,
+            &[EDITOR_INPUT_FOOTER],
+            &[EDITOR_INPUT_DETAIL],
+        )
+    } else {
+        prioritized_footer_lines(width, budget, &[EDITOR_ESSENTIAL_FOOTER], details)
     }
 }
 
@@ -427,19 +520,16 @@ pub(super) fn custom_equalizer_lines(
         ]));
     }
 
-    let (first_footer, second_footer) = if custom.is_editing() {
-        (
-            "Numeric edit • digits . -",
-            "Enter confirm • Esc cancel input",
-        )
-    } else {
-        (
-            "←/→ band • ↑/↓ gain • PgUp/PgDn ±5 • Home/End",
-            "Enter edit gain • r/R reset • u undo • F2 apply • Esc back",
-        )
-    };
-    let footer_rows = wrap_message(first_footer, inner_width).len()
-        + wrap_message(second_footer, inner_width).len();
+    let footer_budget = usize::from(inner.height)
+        .saturating_sub(2 + message_lines.len())
+        .min(MAX_EDITOR_FOOTER_ROWS);
+    let footer_lines = editor_footer_lines(
+        inner_width,
+        footer_budget,
+        custom.is_editing(),
+        &CUSTOM_FOOTER_DETAILS,
+    );
+    let footer_rows = footer_lines.len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
     let fixed_lines = 2 + footer_rows + message_lines.len();
@@ -482,8 +572,9 @@ pub(super) fn custom_equalizer_lines(
         lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
     let hint_style = theme.muted();
-    push_wrapped(&mut lines, first_footer, inner_width, hint_style);
-    push_wrapped(&mut lines, second_footer, inner_width, hint_style);
+    for hint in footer_lines {
+        lines.push(Line::from(Span::styled(hint, hint_style)));
+    }
     lines
 }
 
@@ -501,23 +592,17 @@ pub(super) fn parametric_equalizer_lines(
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
-    let footers: &[&str] = if param.is_editing() {
-        &[
-            "Numeric edit • digits . -",
-            "Enter confirm • Esc cancel input",
-        ]
-    } else {
-        &[
-            "←/→ band • Tab/ShiftTab field",
-            "↑/↓ adjust • PgUp/PgDn coarse",
-            "Home/End • Enter edit • a/d s sort",
-            "u undo • F2 apply • Esc back",
-        ]
-    };
-    let footer_rows: usize = footers
-        .iter()
-        .map(|hint| wrap_message(hint, inner_width).len())
-        .sum();
+    let reserved_rows = if total == 0 { 2 } else { 4 };
+    let footer_budget = usize::from(inner.height)
+        .saturating_sub(reserved_rows + message_lines.len())
+        .min(MAX_EDITOR_FOOTER_ROWS);
+    let footer_lines = editor_footer_lines(
+        inner_width,
+        footer_budget,
+        param.is_editing(),
+        &PARAMETRIC_FOOTER_DETAILS,
+    );
+    let footer_rows = footer_lines.len();
     let mut lines = Vec::new();
     let header = equalizer_header(
         format!(
@@ -602,8 +687,8 @@ pub(super) fn parametric_equalizer_lines(
         lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
     let hint_style = theme.muted();
-    for hint in footers {
-        push_wrapped(&mut lines, hint, inner_width, hint_style);
+    for hint in footer_lines {
+        lines.push(Line::from(Span::styled(hint, hint_style)));
     }
     lines
 }
@@ -1122,7 +1207,7 @@ mod tests {
             "Q: 1.50",
             "Type: lowshelf",
             "F2 apply",
-            "a/d s sort",
+            "a add • d del • s sort",
             "Esc",
         ] {
             assert!(
@@ -1396,7 +1481,7 @@ mod tests {
             panic!("expected custom equalizer view");
         };
         let theme = theme();
-        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 10), &editor, custom, &[], &theme);
+        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 8), &editor, custom, &[], &theme);
         let compact = lines
             .iter()
             .find(|line| {
@@ -1434,7 +1519,7 @@ mod tests {
         editor.handle_key(key(KeyCode::Enter));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         for expected in [
-            "Band 1/3  [+1.5_]",
+            "Band 1/3  [1.5_]",
             "Numeric edit",
             "Enter confirm",
             "Esc cancel input",
@@ -1448,8 +1533,13 @@ mod tests {
         editor.handle_key(key(KeyCode::Char('x')));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(rendered.contains("Invalid character 'x'"), "{rendered}");
-        assert!(rendered.contains("Band 1/3  [+1.5_]"), "{rendered}");
+        assert!(rendered.contains("Band 1/3  [1.5_]"), "{rendered}");
 
+        editor.handle_key(key(KeyCode::Backspace));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Band 1/3  [1._]"), "{rendered}");
+        editor.handle_key(key(KeyCode::Backspace));
+        editor.handle_key(key(KeyCode::Backspace));
         editor.handle_key(key(KeyCode::Char('-')));
         editor.handle_key(key(KeyCode::Char('2')));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
@@ -1464,6 +1554,8 @@ mod tests {
         // Cancel a fresh input on the original value: no dirty marker, no warning.
         editor.handle_key(key(KeyCode::Char('u')));
         editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Band 1/3  [1.5_]"), "{rendered}");
         editor.handle_key(key(KeyCode::Esc));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(rendered.contains("Band 1/3  +1.5 dB"), "{rendered}");
@@ -1473,8 +1565,7 @@ mod tests {
 
     #[test]
     fn equalizer_editor_footers_fit_40x12() {
-        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
-        custom.message = None;
+        let custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
         let rendered = render_with_device(&state(), &custom, 40, 12);
         assert_eq!(rendered.lines().count(), 12);
         assert!(
@@ -1483,8 +1574,11 @@ mod tests {
         );
         let compact = crate::ui::tests::compact_text(&rendered);
         for hint in [
-            "←/→ band • ↑/↓ gain • PgUp/PgDn ±5 • Home/End",
-            "Enter edit gain • r/R reset • u undo • F2 apply • Esc back",
+            "u undo • F2 apply • Esc back",
+            "←/→ band",
+            "↑/↓ gain",
+            "PgUp/PgDn ±5",
+            "Home/End",
         ] {
             assert!(
                 compact.contains(&crate::ui::tests::compact_text(hint)),
@@ -1493,6 +1587,24 @@ mod tests {
         }
         assert!(rendered.contains("Band 1/3"), "{rendered}");
         assert!(rendered.contains("F2 apply"), "{rendered}");
+        assert!(rendered.contains("Esc back"), "{rendered}");
+
+        let wide = render_with_device(&state(), &custom, WIDTH, HEIGHT);
+        let compact = crate::ui::tests::compact_text(&wide);
+        for hint in [
+            "u undo • F2 apply • Esc back",
+            "←/→ band",
+            "↑/↓ gain",
+            "PgUp/PgDn ±5",
+            "Home/End",
+            "Enter edit gain",
+            "r/R reset",
+        ] {
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(hint)),
+                "missing {hint:?} in:\n{wide}"
+            );
+        }
 
         let mut param = DeviceEditor::new(
             "Test Device",
@@ -1512,10 +1624,11 @@ mod tests {
         );
         let compact = crate::ui::tests::compact_text(&rendered);
         for hint in [
-            "←/→ band • Tab/ShiftTab field",
-            "↑/↓ adjust • PgUp/PgDn coarse",
-            "Home/End • Enter edit • a/d s sort",
             "u undo • F2 apply • Esc back",
+            "←/→ band",
+            "Tab/ShiftTab field",
+            "↑/↓ adjust",
+            "PgUp/PgDn coarse",
         ] {
             assert!(
                 compact.contains(&crate::ui::tests::compact_text(hint)),
@@ -1524,5 +1637,136 @@ mod tests {
         }
         assert!(rendered.contains("Band 1/1"), "{rendered}");
         assert!(rendered.contains("F2 apply"), "{rendered}");
+        assert!(rendered.contains("Esc back"), "{rendered}");
+    }
+
+    #[test]
+    fn equalizer_editor_warnings_keep_essential_footer_visible_at_40x12() {
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.handle_key(key(KeyCode::Up));
+        custom.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            custom.message.as_deref(),
+            Some(crate::device_editor::UNSAVED_CHANGES_WARNING)
+        );
+        let rendered = render_with_device(&state(), &custom, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                crate::device_editor::UNSAVED_CHANGES_WARNING
+            )),
+            "{rendered}"
+        );
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "u undo • F2 apply • Esc back"
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Esc back"), "{rendered}");
+
+        // A 3+ line backend error still leaves the essential footer visible.
+        custom.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &custom, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(LONG_ERROR)),
+            "{rendered}"
+        );
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "u undo • F2 apply • Esc back"
+            )),
+            "{rendered}"
+        );
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(eq_info(3));
+        param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Tab));
+        param.handle_key(key(KeyCode::Up));
+        param.handle_key(key(KeyCode::Esc));
+        assert_eq!(
+            param.message.as_deref(),
+            Some(crate::device_editor::UNSAVED_CHANGES_WARNING)
+        );
+        let rendered = render_with_device(&state(), &param, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                crate::device_editor::UNSAVED_CHANGES_WARNING
+            )),
+            "{rendered}"
+        );
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "u undo • F2 apply • Esc back"
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Esc back"), "{rendered}");
+        assert!(rendered.contains("Band 1/1"), "{rendered}");
+        assert!(rendered.contains("Freq:"), "{rendered}");
+    }
+
+    #[test]
+    fn parametric_editor_keeps_chart_for_small_band_counts_at_40x16() {
+        for count in 1..=6u16 {
+            let bands: Vec<_> = (0..count)
+                .map(|index| {
+                    eq_band(
+                        100 * (index + 1),
+                        8.0,
+                        1.0,
+                        crate::equalizer::ParametricKind::Peaking,
+                    )
+                })
+                .collect();
+            let mut editor = DeviceEditor::new(
+                "Test Device",
+                vec!["parametric equalizer".to_string()],
+                None,
+                None,
+                false,
+            );
+            editor.equalizer_info = Some(eq_info(count as u8));
+            editor.parametric_equalizer = Some(bands);
+            editor.handle_key(key(KeyCode::Enter));
+            editor.handle_key(key(KeyCode::Enter));
+            let rendered = render_with_device(&state(), &editor, 40, 16);
+            assert_eq!(rendered.lines().count(), 16, "count {count}");
+            assert!(
+                rendered.lines().all(|line| line.chars().count() <= 40),
+                "count {count}:\n{rendered}"
+            );
+            assert!(rendered.contains("100Hz"), "count {count}:\n{rendered}");
+            assert!(rendered.contains("█"), "count {count}:\n{rendered}");
+            assert!(
+                rendered.contains("u undo • F2 apply • Esc back"),
+                "count {count}:\n{rendered}"
+            );
+        }
     }
 }
