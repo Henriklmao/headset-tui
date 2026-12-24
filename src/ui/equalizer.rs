@@ -1,5 +1,5 @@
 use crate::device_editor::{
-    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField,
+    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfilePrompt,
 };
 use crate::equalizer::{ParametricBand, parametric_response};
 use ratatui::{
@@ -24,13 +24,15 @@ const EDITOR_INPUT_FOOTER: &str = "Enter confirm • Esc cancel input";
 const EDITOR_INPUT_DETAIL: &str = "Numeric edit • digits . -";
 const MAX_EDITOR_FOOTER_ROWS: usize = 3;
 
-const CUSTOM_FOOTER_DETAILS: [&str; 6] = [
+const CUSTOM_FOOTER_DETAILS: [&str; 8] = [
     "←/→ band",
     "↑/↓ gain",
     "PgUp/PgDn ±5",
     "Home/End",
     "Enter edit gain",
     "r/R reset",
+    "F5 save profile",
+    "F6 load profile",
 ];
 
 const EQ_FREQUENCY_MIN: f64 = 20.0;
@@ -48,7 +50,7 @@ const RESPONSE_CHART_MAX_ROWS: usize = 8;
 /// vertical subcell (top to bottom) within one 2x4 cell.
 const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-const PARAMETRIC_FOOTER_DETAILS: [&str; 10] = [
+const PARAMETRIC_FOOTER_DETAILS: [&str; 12] = [
     "←/→ band",
     "Tab/ShiftTab field",
     "↑/↓ adjust",
@@ -59,6 +61,8 @@ const PARAMETRIC_FOOTER_DETAILS: [&str; 10] = [
     "a add",
     "d del",
     "s sort",
+    "F5 save profile",
+    "F6 load profile",
 ];
 
 /// Build prioritized editor footer lines within `budget` rows.
@@ -114,8 +118,11 @@ fn editor_footer_lines(
     budget: usize,
     editing: bool,
     details: &[&str],
+    prompt: Option<&ProfilePrompt>,
 ) -> Vec<String> {
-    if editing {
+    if let Some(prompt) = prompt {
+        prioritized_footer_lines(width, budget, &[prompt.footer_hint()], &[])
+    } else if editing {
         prioritized_footer_lines(
             width,
             budget,
@@ -125,6 +132,13 @@ fn editor_footer_lines(
     } else {
         prioritized_footer_lines(width, budget, &[EDITOR_ESSENTIAL_FOOTER], details)
     }
+}
+
+fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    wrap_message(&prompt.text(), width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, theme.warning())))
+        .collect()
 }
 
 /// Add the modified marker to an editor header, preferring `modified` when
@@ -782,21 +796,29 @@ pub(super) fn custom_equalizer_lines(
         ]));
     }
 
+    let prompt = custom.profile_prompt();
+    let prompt_lines = prompt
+        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
+        .unwrap_or_default();
+    let prompt_rows = prompt_lines.len();
+    let extra_rows = message_lines.len() + prompt_rows;
     let footer_budget = usize::from(inner.height)
-        .saturating_sub(2 + message_lines.len())
+        .saturating_sub(2 + extra_rows)
         .min(MAX_EDITOR_FOOTER_ROWS);
     let footer_lines = editor_footer_lines(
         inner_width,
         footer_budget,
         custom.is_editing(),
         &CUSTOM_FOOTER_DETAILS,
+        prompt,
     );
     let footer_rows = footer_lines.len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + footer_rows + message_lines.len();
+    let fixed_lines = 2 + footer_rows + extra_rows;
     let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
     let chart_rows = available_rows.saturating_sub(label_rows);
+    lines.extend(prompt_lines);
     if total > 0 {
         if chart_rows >= 3 {
             let (chart_lines, label_lines) = eq_chart_lines(
@@ -854,15 +876,22 @@ pub(super) fn parametric_equalizer_lines(
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
+    let prompt = param.profile_prompt();
+    let prompt_lines = prompt
+        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
+        .unwrap_or_default();
+    let prompt_rows = prompt_lines.len();
+    let extra_rows = message_lines.len() + prompt_rows;
     let reserved_rows = if total == 0 { 2 } else { 4 };
     let footer_budget = usize::from(inner.height)
-        .saturating_sub(reserved_rows + message_lines.len())
+        .saturating_sub(reserved_rows + extra_rows)
         .min(MAX_EDITOR_FOOTER_ROWS);
     let footer_lines = editor_footer_lines(
         inner_width,
         footer_budget,
         param.is_editing(),
         &PARAMETRIC_FOOTER_DETAILS,
+        prompt,
     );
     let footer_rows = footer_lines.len();
     let mut lines = Vec::new();
@@ -878,6 +907,7 @@ pub(super) fn parametric_equalizer_lines(
         inner_width,
     );
     lines.push(Line::from(Span::styled(header, theme.muted())));
+    lines.extend(prompt_lines);
 
     if total == 0 {
         lines.push(Line::from(Span::styled(
@@ -887,7 +917,7 @@ pub(super) fn parametric_equalizer_lines(
     } else {
         // Header, field grid and footer are always visible; the chart,
         // labels and selected-band heading use the remaining rows.
-        let fixed_lines = 1 + 2 + footer_rows + message_lines.len();
+        let fixed_lines = 1 + 2 + footer_rows + extra_rows;
         let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
         let scale = EqScale { min, max, baseline };
         let show_response =
@@ -2539,6 +2569,83 @@ mod tests {
                 "missing {label:?} for {freq} Hz:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn equalizer_editors_render_profile_save_prompt_within_40x12() {
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.set_profiles("unknown", profiles);
+        custom.handle_key(key(KeyCode::F(5)));
+        for character in "Bass".chars() {
+            custom.handle_key(key(KeyCode::Char(character)));
+        }
+        for (width, height) in [(40u16, 12u16), (120, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Profile name: [Bass_]"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                crate::ui::tests::compact_text(&rendered)
+                    .contains(&crate::ui::tests::compact_text("Enter save • Esc cancel")),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
+
+        custom.handle_key(key(KeyCode::Enter));
+        for (width, height) in [(40u16, 12u16), (120, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Overwrite profile \"Bass\"?"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                crate::ui::tests::compact_text(&rendered).contains(
+                    &crate::ui::tests::compact_text("Enter/y overwrite • Esc/n cancel")
+                ),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
+
+        let mut param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        param.handle_key(key(KeyCode::F(5)));
+        for character in "Vocal".chars() {
+            param.handle_key(key(KeyCode::Char(character)));
+        }
+        let rendered = render_with_device(&state(), &param, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Profile name: [Vocal_]"), "{rendered}");
+        assert!(rendered.contains("Enter save"), "{rendered}");
+        assert!(rendered.contains("Band 1/1"), "{rendered}");
     }
 
     #[test]

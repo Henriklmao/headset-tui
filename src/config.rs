@@ -469,7 +469,6 @@ pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
 }
 
 /// Path builder for the named equalizer profiles file inside `dir`.
-#[allow(dead_code)]
 pub fn profiles_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("profiles{}.toml", mode.suffix()))
 }
@@ -485,7 +484,6 @@ pub fn config_path(mode: Mode) -> PathBuf {
 /// Named equalizer profiles file used at runtime.
 ///
 /// Test mode uses `profiles.test.toml`, mirroring [`config_path`].
-#[allow(dead_code)]
 pub fn profiles_path(mode: Mode) -> PathBuf {
     profiles_path_in(&config_dir(), mode)
 }

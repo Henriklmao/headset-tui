@@ -31,6 +31,7 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let state_path = config::state_path(mode);
     let lights_state_path = config::lights_state_path(mode);
     let device_state_path = config::device_state_path(mode);
+    let profiles_path = config::profiles_path(mode);
     let explicit = config::resolve_device(device, &config);
     let (mut headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
 
@@ -63,6 +64,7 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         state: &state_path,
         lights: &lights_state_path,
         device_state: &device_state_path,
+        profiles: &profiles_path,
     };
 
     apply_startup_sidetone(&headset, &mut state, &config, &paths, reported, saved);
@@ -104,6 +106,7 @@ struct CachePaths<'a> {
     /// Legacy lights file, read only as a fallback for older caches.
     lights: &'a Path,
     device_state: &'a Path,
+    profiles: &'a Path,
 }
 
 /// Adopt or re-apply the sidetone level when the TUI starts or switches devices.
@@ -459,8 +462,8 @@ struct HelpState {
 enum Overlay {
     None,
     Help(HelpState),
-    Config(ConfigEditor),
-    Device(DeviceEditor),
+    Config(Box<ConfigEditor>),
+    Device(Box<DeviceEditor>),
     Picker(DevicePicker),
 }
 
@@ -476,9 +479,11 @@ fn draw_overlay(
         Overlay::Help(help) => {
             ui::draw_with_help_scroll(frame, state, keys, None, help.scroll, theme);
         }
-        Overlay::Config(editor) => ui::draw_with_modal(frame, state, keys, Some(editor), theme),
+        Overlay::Config(editor) => {
+            ui::draw_with_modal(frame, state, keys, Some(editor.as_ref()), theme)
+        }
         Overlay::Device(editor) => {
-            ui::draw_with_device(frame, state, keys, None, Some(editor), theme)
+            ui::draw_with_device(frame, state, keys, None, Some(editor.as_ref()), theme)
         }
         Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker), theme),
     }
@@ -779,12 +784,19 @@ impl EventLoop {
                 // Make queued changes visible before the modal opens; nothing
                 // can flush while the modal owns the keyboard.
                 self.flush_pending(state, &*headset);
-                self.overlay =
-                    Overlay::Config(ConfigEditor::new(config::load_or_create(paths.config)));
+                self.overlay = Overlay::Config(Box::new(ConfigEditor::new(
+                    config::load_or_create(paths.config),
+                )));
             }
             Outcome::OpenDevice => {
                 self.flush_pending(state, &*headset);
-                self.overlay = Overlay::Device(DeviceEditor::from_state(state));
+                let mut editor = DeviceEditor::from_state(state);
+                let warnings =
+                    editor.configure_profiles(app::device_key(state.device_id), paths.profiles);
+                if !warnings.is_empty() {
+                    editor.message = Some(warnings.join("; "));
+                }
+                self.overlay = Overlay::Device(Box::new(editor));
             }
             Outcome::OpenPicker => {
                 self.flush_pending(state, &*headset);
@@ -883,6 +895,7 @@ mod tests {
         state: PathBuf,
         lights: PathBuf,
         device_state: PathBuf,
+        profiles: PathBuf,
     }
 
     impl TestPaths {
@@ -893,6 +906,7 @@ mod tests {
                 state: config::state_path_in(dir, Mode::Normal),
                 lights: config::lights_state_path_in(dir, Mode::Normal),
                 device_state: config::device_state_path_in(dir, Mode::Normal),
+                profiles: config::profiles_path_in(dir, Mode::Normal),
             }
         }
 
@@ -903,6 +917,7 @@ mod tests {
                 state: &self.state,
                 lights: &self.lights,
                 device_state: &self.device_state,
+                profiles: &self.profiles,
             }
         }
     }
@@ -1057,7 +1072,7 @@ mod tests {
         let paths = test_paths.cache();
         let mut events = EventLoop::new(&state);
 
-        events.overlay = Overlay::Config(ConfigEditor::new(Config::default()));
+        events.overlay = Overlay::Config(Box::new(ConfigEditor::new(Config::default())));
         assert!(!events.handle_key(
             Some(key(KeyCode::Char('a'))),
             &mut keys,
@@ -1069,7 +1084,7 @@ mod tests {
         assert_eq!(state.sidetone, 50);
         assert!(matches!(events.overlay, Overlay::Config(_)));
 
-        events.overlay = Overlay::Device(DeviceEditor::from_state(&state));
+        events.overlay = Overlay::Device(Box::new(DeviceEditor::from_state(&state)));
         assert!(!events.handle_key(
             Some(key(KeyCode::Char('a'))),
             &mut keys,
@@ -1117,7 +1132,7 @@ mod tests {
         let paths = test_paths.cache();
         let mut events = EventLoop::new(&state);
 
-        events.overlay = Overlay::Config(ConfigEditor::new(Config::default()));
+        events.overlay = Overlay::Config(Box::new(ConfigEditor::new(Config::default())));
         events.handle_key(
             Some(key(KeyCode::Esc)),
             &mut keys,
@@ -1128,7 +1143,7 @@ mod tests {
         );
         assert!(matches!(events.overlay, Overlay::None));
 
-        events.overlay = Overlay::Device(DeviceEditor::from_state(&state));
+        events.overlay = Overlay::Device(Box::new(DeviceEditor::from_state(&state)));
         events.handle_key(
             Some(key(KeyCode::Esc)),
             &mut keys,
