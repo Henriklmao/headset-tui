@@ -407,6 +407,48 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_with_spaces_and_quotes_roundtrip() {
+        let mut profiles = EqProfiles::default();
+        for name in ["Bass Boost", "Rock \"n\" Roll", "Vocal [live]"] {
+            profiles.insert(
+                "1038:12ad",
+                name.to_string(),
+                EqProfile::Custom(vec![1.0, 2.0, 3.0]),
+            );
+        }
+        let text = toml::to_string_pretty(&profiles).unwrap();
+        assert!(
+            text.contains("[devices.\"1038:12ad\".profiles.\"Bass Boost\"]"),
+            "{text}"
+        );
+        let (parsed, warnings) = parse(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed, profiles);
+    }
+
+    #[test]
+    fn invalid_profile_names_are_skipped_with_warnings() {
+        let content = r#"
+[devices."1038:12ad".profiles." Bass"]
+kind = "custom"
+bands = [0.0, 0.0]
+
+[devices."1038:12ad".profiles."Good"]
+kind = "custom"
+bands = [0.0, 0.0]
+"#;
+        let (profiles, warnings) = parse(content);
+
+        assert_eq!(profiles.count_for("1038:12ad"), 1);
+        assert!(profiles.get("1038:12ad", "Good").is_some());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("surrounding whitespace"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn profiles_are_stored_separately_per_device() {
         let mut profiles = EqProfiles::default();
         profiles.insert(
