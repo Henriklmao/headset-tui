@@ -40,7 +40,7 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, v
 - **Optional Waybar Battery Status & Tooltip** — Color-coded Nerd Font icon in Waybar (blue while charging, green >50%, yellow 15–50%, red <15%) with a multiline tooltip showing battery percentage, device name, remaining/full-charge time, and mic mute state. Automatically hides from Waybar when no headset is available.
 - **Interactive Sidetone Gauge (`0–128`)** — Smooth real-time adjustment with debounced device writes: held keys update the TUI immediately and send only the final level to your headset.
 - **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
-- **Named Equalizer Profiles (`F5` / `F6`)** — Save the current custom or parametric equalizer draft under a name and reload or delete saved profiles per device from either editor. Profiles are validated against the device band count and limits, stored atomically in `profiles.toml` (or `profiles.test.toml` with `--test`), and loaded tolerantly so one bad entry never discards the rest.
+- **Named Equalizer Profiles (`F5` / `F6`, `--eq-profile`, `--list-eq-profiles`)** — Save the current custom or parametric equalizer draft under a name and reload or delete saved profiles per device from either editor, or list and apply them from the CLI. Profiles are validated against the device band count and limits, stored atomically in `profiles.toml` (or `profiles.test.toml` with `--test`), and loaded tolerantly so one bad entry never discards the rest.
 - **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set the **light color** (`#RRGGBB`), toggle **notification sound** and **voice prompts**, set **volume** (`0–128`), toggle the **volume limiter**, cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, edit a **custom multi-band equalizer** and a **structured parametric equalizer**, set **microphone volume** (`0–128`), cycle the **microphone noise filter** (`Off` → `Low` → `High`), toggle **rotate to mute**, set **microphone mute LED brightness** (`0–3`), set **inactive time** (`0–90` min), toggle **Bluetooth when powered on**, set **Bluetooth call volume** (`0–100`), cycle **ANC startup mode**, edit **ANC button modes** in a checkbox subview, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
 - **Verbose Diagnostics (`v`)** — View battery state, voltage when reported, active mode, sidetone support and source, remaining/full time, key status, read-only **Chatmix** dial position, and a wrapped list of reported capabilities when available.
 - **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic, scrollable key-help overlay.
@@ -374,6 +374,12 @@ bands = [{ freq = 250, gain = -2.0, q = 1.0, kind = "lowshelf" }]
 - `F5` and `F6` are ignored while numeric decimal input is active; confirm or cancel the input first. On wide terminals the footer includes a combined `F5/F6 profiles` detail hint when space allows, while the essential `u undo • F2 apply • Esc back` controls stay prioritized. Modifier shortcuts such as `Ctrl+Y`, `Ctrl+D`, or `Alt+x` are ignored while a profile prompt or overlay is active. Applying a draft to the headset remains `F2`.
 - Profile loading is tolerant per entry: malformed or invalid profiles are skipped with warnings while valid profiles remain available; a completely unparseable or unreadable file behaves as empty with a warning, and a missing or empty/whitespace-only file is empty without warnings and remains writable. Warnings are shown in the device modal message, with untrusted names escaped. If loading produced any warning, the file is treated as read-only for the session: `F5` save and `F6` delete report an actionable error that names the profile, explain that the file is invalid or unreadable, and leave the existing file untouched. Fix or remove the file and reopen the device modal before saving profiles again. Saves create parent directories, write a fresh temporary file in the same directory without following existing temp paths, sync it, and rename it over the target so a failed write leaves the previous file intact.
 
+Saved profiles are also available from the command line:
+
+- `headset-tui --list-eq-profiles` lists the profiles for the device resolved from `--device` or `config.toml` (falling back to `unknown`), without contacting `headsetcontrol`. It prints one profile per line in name order as `name<TAB>kind<TAB>N bands` (for example `Bass<TAB>custom<TAB>10 bands` or `Vocal<TAB>parametric<TAB>3 bands`); an empty store prints nothing and exits with code 0. Skipped invalid entries or an unreadable/unparseable file produce `headset-tui: warning: ...` lines on stderr while valid profiles are still listed, and the profiles file is never modified. With `--test`, it reads `profiles.test.toml` rather than `profiles.toml`.
+- `headset-tui --eq-profile <name>` (also `--eq-profile=<name>`) applies a saved profile to the active headset. After resolving `--device`/`config.toml` and reading the headset status, the profile is looked up and the per-device cache is updated under the USB ID reported by HeadsetControl (`unknown` if none is reported), matching the TUI; the explicit `--device` only selects which headset is contacted. Names are validated like the TUI prompt (trimmed, non-empty, at most 32 characters, no control characters). Before writing, custom profiles are validated against the reported equalizer metadata (missing metadata is a clear error, not a panic) and snapped/clamped to the device range; parametric profiles are validated against the device gain limits. The profile is written via HeadsetControl (`-e ...` or `--parametric-equalizer ...`) and updates `equalizer_mode`, `equalizer_curve` or `parametric_equalizer` in the per-device cache exactly like a successful editor apply in the TUI, then prints a success line such as `Applied equalizer profile "Bass" (custom, 3 bands)`. Load warnings are reported on stderr.
+- Both flags select a command and conflict with every other command (including each other) with exit code **2**. An unknown profile name, or a profile that cannot be found because the profiles file is unreadable or unparseable, exits with code **2** and a clear error; validation failures, missing equalizer metadata, headset/status errors, backend write failures and cache save failures exit with code **1** and leave the previous file/cache state untouched. `--test` uses `profiles.test.toml` and the isolated `.test` device cache.
+
 #### Equalizer Metadata, Fallbacks and Limits
 
 HeadsetControl's `equalizer` object supplies `bands`, `baseline`, `step`, `min` and `max` (numbers or numeric strings). Missing or invalid fields invalidate the metadata instead of the whole status document. When metadata is missing or invalid but the device reports the `equalizer` capability, the app falls back to `bands` taken from the length of the first non-empty preset curve (otherwise `10`), `baseline = 0`, `step = 1.0`, `min = -12` and `max = 12`; valid metadata only (`step > 0`, `min < max`, `bands >= 1`) is accepted. Without the `equalizer` capability no equalizer metadata is exposed. `equalizer_presets` names and curves are read in JSON object order so they stay aligned with `-p` indices; a missing or malformed curve yields an empty curve for that preset without rejecting the document.
@@ -409,13 +415,15 @@ When multiple headsets are reported by HeadsetControl, press `p` to open the hea
 | `--increase [N]` | Increase sidetone by `N` (`1–128`, default `1`; `--increase=N` supported) |
 | `--decrease [N]` | Decrease sidetone by `N` (`1–128`, default `1`; `--decrease=N` supported) |
 | `--set-sidetone <N>` | Set absolute sidetone level (`0–128`; `--set-sidetone=N` supported) |
+| `--eq-profile <name>` | Validate and apply a saved equalizer profile for the active headset, updating the per-device cache (`--eq-profile=<name>` supported) |
+| `--list-eq-profiles` | List saved equalizer profiles for the selected device as `name<TAB>kind<TAB>N bands` |
 | `--device <VID:PID>` | Target a specific headset by hex USB ID (e.g. `1038:12ad` or `0x1038:0x12ad`) |
 | `--config` | Run interactive terminal configuration wizard |
 | `--install-waybar-config` | Safely add `"custom/headsetcontrol"` to your Waybar config |
 | `--test` | Run against HeadsetControl's simulated device (`--test-device`) |
 | `-h`, `--help` | Show CLI usage and exit |
 
-Unknown arguments, conflicting commands, invalid ranges, and conflicting `--device` values exit with code **2** instead of silently opening the TUI, making typos in Waybar `exec` lines immediately visible.
+Unknown arguments, conflicting commands, invalid ranges, invalid or conflicting `--device` values, unknown equalizer profiles and unusable profiles files exit with code **2** instead of silently opening the TUI, making typos in Waybar `exec` lines immediately visible. Device, validation, write and cache failures exit with code **1**. `--eq-profile` and `--list-eq-profiles` conflict with every other command; `--test` and `--device` remain modifiers.
 
 ### CLI Examples
 
@@ -428,9 +436,15 @@ headset-tui --increase 5
 headset-tui --decrease=10
 headset-tui --set-sidetone 64
 
+# List and apply saved equalizer profiles
+headset-tui --list-eq-profiles
+headset-tui --eq-profile "Bass"
+
 # Target one specific headset when multiple are connected
 headset-tui --device 1038:12ad --waybar-status
 headset-tui --device 0x1038:0x12ad --set-sidetone 64
+headset-tui --device 1038:12ad --eq-profile "Vocal"
+headset-tui --test --device f00b:a00c --list-eq-profiles
 ```
 
 ---
@@ -525,6 +539,8 @@ headset-tui --test --waybar-status    # Print Waybar JSON for simulated device
 headset-tui --toggle-sidetone --test  # Toggle sidetone on simulated device
 headset-tui --increase 5 --test       # Adjust sidetone on simulated device
 headset-tui --config --test           # Edit isolated test config
+headset-tui --test --device f00b:a00c --list-eq-profiles
+headset-tui --test --device f00b:a00c --eq-profile "Bass"
 ```
 
 | File / Target | Normal Mode | `--test` Mode |
@@ -554,7 +570,7 @@ Hardware communication sits behind the `Headset` trait, allowing the entire UI a
 | `src/headset.rs` | HeadsetControl JSON protocol, `Headset` trait, real & mock backends |
 | `src/waybar.rs` | Waybar JSON formatting, battery thresholds, multiline tooltips |
 | `src/waybar_config.rs` | Safe, atomic JSONC Waybar config installer |
-| `src/app.rs` | UI state, debounced sidetone writes, toggle & state persistence |
+| `src/app.rs` | UI state, debounced sidetone writes, device writes, toggle & state persistence, equalizer profile apply |
 | `src/equalizer.rs` | Equalizer metadata/preset parsing, argument formatting, validation |
 | `src/eq_profiles.rs` | Named per-device equalizer profiles, tolerant loading, atomic saving |
 | `src/config.rs` | Config/cache/profile paths, TOML serialization, `--config` wizard |
