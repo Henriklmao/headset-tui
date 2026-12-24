@@ -219,7 +219,6 @@ pub struct ParametricBand {
 /// HeadsetControl does not report the hardware sample rate, so the curve uses
 /// a fixed 48 kHz rate for visualization. This constant never touches the CLI
 /// or write path.
-#[allow(dead_code)]
 pub const DISPLAY_SAMPLE_RATE: f64 = 48_000.0;
 
 const RESPONSE_DB_FLOOR: f64 = -120.0;
@@ -230,7 +229,6 @@ const RESPONSE_MIN_FREQUENCY: f64 = 1e-3;
 ///
 /// Uses the Audio EQ Cookbook formulas with `alpha = sin(w0) / (2 * Q)` for
 /// every filter type and `A = 10^(gain_db / 40)` for peaking/shelf bands.
-#[allow(dead_code)]
 fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     let fs = DISPLAY_SAMPLE_RATE;
     let nyquist_limit = fs * 0.5 * 0.999;
@@ -343,7 +341,6 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
 /// display-only and always finite: invalid sample frequencies are clamped to a
 /// small positive value below Nyquist and near-zero denominators use a dB
 /// floor.
-#[allow(dead_code)]
 pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
     let nyquist_limit = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
     sample_frequencies
