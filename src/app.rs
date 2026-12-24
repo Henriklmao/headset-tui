@@ -1316,12 +1316,13 @@ pub struct AppliedEqProfile {
 
 /// Validate and write a saved equalizer profile, updating the per-device cache.
 ///
-/// Custom profiles require reported equalizer metadata and are snapped/clamped
-/// to the device range before writing; parametric profiles use the reported
-/// gain limits when available. The write goes through [`write_equalizer_curve`]
-/// or [`write_parametric_equalizer`], so the cached curve/bands and
-/// `equalizer_mode` update only after a successful headset write and are rolled
-/// back when saving the cache fails.
+/// Custom profiles require the `equalizer` capability and reported equalizer
+/// metadata, and are snapped/clamped to the device range before writing;
+/// parametric profiles require the `parametric equalizer` capability and use
+/// the reported gain limits when available. The write goes through
+/// [`write_equalizer_curve`] or [`write_parametric_equalizer`], so the cached
+/// curve/bands and `equalizer_mode` update only after a successful headset
+/// write and are rolled back when saving the cache fails.
 pub fn apply_equalizer_profile(
     headset: &dyn Headset,
     name: &str,
@@ -1333,6 +1334,11 @@ pub fn apply_equalizer_profile(
 ) -> Result<AppliedEqProfile, String> {
     match profile {
         EqProfile::Custom(_) => {
+            if !status.has_capability("equalizer") {
+                return Err(format!(
+                    "Profile \"{name}\": device does not support the \"equalizer\" capability"
+                ));
+            }
             let info = status.equalizer_info.as_ref().ok_or_else(|| {
                 format!("Profile \"{name}\": device does not report equalizer information")
             })?;
@@ -1344,6 +1350,11 @@ pub fn apply_equalizer_profile(
             })
         }
         EqProfile::Parametric(_) => {
+            if !status.has_capability("parametric equalizer") {
+                return Err(format!(
+                    "Profile \"{name}\": device does not support the \"parametric equalizer\" capability"
+                ));
+            }
             let bands = validate_parametric_profile(name, profile, status.equalizer_info.as_ref())?;
             write_parametric_equalizer(headset, &bands, states, device, path)?;
             Ok(AppliedEqProfile {
@@ -1548,12 +1559,23 @@ mod tests {
         }
     }
 
-    fn status_with_equalizer(info: Option<EqualizerInfo>) -> HeadsetStatus {
+    fn status_with_capabilities(
+        capabilities: &[&str],
+        info: Option<EqualizerInfo>,
+    ) -> HeadsetStatus {
         HeadsetStatus {
             device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
+            capabilities: capabilities
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect(),
             equalizer_info: info,
             ..status(false)
         }
+    }
+
+    fn status_with_equalizer(info: Option<EqualizerInfo>) -> HeadsetStatus {
+        status_with_capabilities(&["equalizer", "parametric equalizer"], info)
     }
 
     fn parametric_band(freq: u16, gain: f64, q: f64, kind: ParametricKind) -> ParametricBand {
@@ -5173,7 +5195,7 @@ mod tests {
         let dir = temp_dir();
         let path = dir.path().join("device-state");
         let device = Some(DeviceId::new(0xf00b, 0xa00c));
-        let status = status_with_equalizer(None);
+        let status = status_with_capabilities(&["equalizer"], None);
         let headset = MockHeadset::new(Ok(status.clone()));
         let profile = EqProfile::Custom(vec![1.0, 2.0, 3.0]);
         let mut states = DeviceStates::default();
@@ -5196,6 +5218,79 @@ mod tests {
         );
         assert!(headset.equalizer_calls.borrow().is_empty());
         assert_eq!(states, DeviceStates::default());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn apply_custom_profile_requires_equalizer_capability() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_capabilities(&["parametric equalizer"], Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let profile = EqProfile::Custom(vec![1.0, 2.0, 3.0]);
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_mode = Some(EqualizerMode::Preset);
+        let snapshot = states.clone();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Bass",
+            &profile,
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Profile \"Bass\""), "{error}");
+        assert!(
+            error.contains("does not support the \"equalizer\" capability"),
+            "{error}"
+        );
+        assert!(headset.equalizer_calls.borrow().is_empty());
+        assert_eq!(states, snapshot);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn apply_parametric_profile_requires_parametric_equalizer_capability() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_capabilities(&["equalizer"], Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let profile = EqProfile::Parametric(vec![parametric_band(
+            250,
+            -2.0,
+            1.0,
+            ParametricKind::LowShelf,
+        )]);
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_mode = Some(EqualizerMode::Preset);
+        let snapshot = states.clone();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Vocal",
+            &profile,
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Profile \"Vocal\""), "{error}");
+        assert!(
+            error.contains("does not support the \"parametric equalizer\" capability"),
+            "{error}"
+        );
+        assert!(headset.parametric_equalizer_calls.borrow().is_empty());
+        assert_eq!(states, snapshot);
         assert!(!path.exists());
     }
 

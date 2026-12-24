@@ -995,7 +995,7 @@ bands = [1.0, 2.0]
 
 #[cfg(unix)]
 #[test]
-fn eq_profile_missing_device_metadata_exits_one_without_writing() {
+fn eq_profile_unsupported_custom_capability_exits_one_without_writing() {
     let no_eq_status = r#"{
       "devices": [
         {
@@ -1004,7 +1004,7 @@ fn eq_profile_missing_device_metadata_exits_one_without_writing() {
           "product": "Test Device",
           "id_vendor": "0xf00b",
           "id_product": "0xa00c",
-          "capabilities_str": ["sidetone"],
+          "capabilities_str": ["sidetone", "parametric equalizer"],
           "battery": {"status": "BATTERY_AVAILABLE", "level": 42}
         }
       ]
@@ -1027,7 +1027,63 @@ fn eq_profile_missing_device_metadata_exits_one_without_writing() {
     let text = stderr(&output);
     assert!(text.contains("Profile \"Bass\""), "{text}");
     assert!(
-        text.contains("does not report equalizer information"),
+        text.contains("does not support the \"equalizer\" capability"),
+        "{text}"
+    );
+    assert_eq!(
+        fake.invocations(),
+        vec!["--test-device -d f00b:a00c -o json"]
+    );
+    assert!(
+        !home
+            .path()
+            .join(".cache/headset-tui-device-state.test")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eq_profile_unsupported_parametric_capability_exits_one_without_writing() {
+    let no_param_eq_status = r#"{
+      "devices": [
+        {
+          "status": "success",
+          "vendor": "HeadsetControl",
+          "product": "Test Device",
+          "id_vendor": "0xf00b",
+          "id_product": "0xa00c",
+          "capabilities_str": ["sidetone", "equalizer"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 42},
+          "equalizer": {
+            "bands": 3,
+            "baseline": 0,
+            "step": 0.5,
+            "min": -12,
+            "max": 12
+          }
+        }
+      ]
+    }"#;
+    let fake = FakeHeadset::new(no_param_eq_status);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        PARAMETRIC_PROFILES,
+    );
+
+    let output = fake.run(
+        home.path(),
+        &["--eq-profile", "Vocal", "--test", "--device", "f00b:a00c"],
+    );
+
+    assert_eq!(exit_code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    let text = stderr(&output);
+    assert!(text.contains("Profile \"Vocal\""), "{text}");
+    assert!(
+        text.contains("does not support the \"parametric equalizer\" capability"),
         "{text}"
     );
     assert_eq!(
