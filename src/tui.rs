@@ -1892,4 +1892,47 @@ mod tests {
         assert!(events.pending_since.is_none());
         assert!(events.last_change.is_none());
     }
+
+    #[test]
+    fn opening_device_modal_loads_device_profiles_and_surfaces_warnings() {
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        state.capabilities = vec!["equalizer".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        std::fs::write(
+            paths.profiles,
+            r#"
+[devices."f00b:a00c".profiles.Bass]
+kind = "custom"
+bands = [1.0, 2.0]
+
+[devices."f00b:a00c".profiles.Broken]
+kind = "custom"
+bands = "not numbers"
+"#,
+        )
+        .unwrap();
+        let mut events = EventLoop::new(&state);
+
+        events.handle_key(
+            Some(key(KeyCode::Char('m'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        );
+
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device editor overlay");
+        };
+        assert_eq!(editor.profile_count(), 1);
+        let message = editor.message.as_deref().expect("load warning");
+        assert!(message.contains("Profiles: skipped"), "{message}");
+        assert!(message.contains("Broken"), "{message}");
+    }
 }

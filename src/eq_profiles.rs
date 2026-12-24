@@ -1,6 +1,3 @@
-// Temporary allowance until the TUI integration uses every helper.
-#![allow(dead_code)]
-
 //! Named equalizer profiles stored per device.
 //!
 //! Profiles live in `~/.config/headset-tui/profiles.toml` (or
