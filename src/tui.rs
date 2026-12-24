@@ -90,16 +90,28 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         &mut device_states,
     );
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    // Restore terminal. Disable mouse capture first, then attempt every
+    // remaining cleanup step even if an earlier one fails so raw mode, the
+    // alternate screen and the cursor are restored best-effort.
+    let mut cleanup_error: Option<io::Error> = None;
+    if let Err(err) = execute!(terminal.backend_mut(), DisableMouseCapture) {
+        cleanup_error = Some(err);
+    }
+    if let Err(err) = disable_raw_mode() {
+        cleanup_error.get_or_insert(err);
+    }
+    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
+        cleanup_error.get_or_insert(err);
+    }
+    if let Err(err) = terminal.show_cursor() {
+        cleanup_error.get_or_insert(err);
+    }
 
-    result
+    match (result, cleanup_error) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(err)) => Err(err.into()),
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 /// Cache file paths used by the interactive event loop.
