@@ -37,6 +37,15 @@ pub const PARAMETRIC_FREQ_MAX: u16 = 20_000;
 pub const PARAMETRIC_Q_MIN: f64 = 0.1;
 pub const PARAMETRIC_Q_MAX: f64 = 20.0;
 
+/// Fallback gain metadata used by the parametric editor when device info is missing.
+const PARAMETRIC_FALLBACK_GAIN_INFO: EqualizerInfo = EqualizerInfo {
+    bands: 1,
+    baseline: 0.0,
+    step: 0.5,
+    min: -12.0,
+    max: 12.0,
+};
+
 /// Warning shown when leaving an equalizer editor with unsaved changes.
 pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc again to discard";
 
@@ -531,12 +540,8 @@ impl ParametricEditor {
         self.input.as_ref().map(|input| input.value.buffer())
     }
 
-    fn gain_bounds(&self) -> (f64, f64) {
-        self.info.map_or((-12.0, 12.0), |info| (info.min, info.max))
-    }
-
-    fn gain_step(&self) -> f64 {
-        self.info.map_or(0.5, |info| info.step)
+    fn gain_info(&self) -> EqualizerInfo {
+        self.info.unwrap_or(PARAMETRIC_FALLBACK_GAIN_INFO)
     }
 
     fn next_band(&mut self) {
@@ -560,8 +565,7 @@ impl ParametricEditor {
 
     fn adjust_selected(&mut self, direction: i8) {
         let field = self.selected_field();
-        let bounds = self.gain_bounds();
-        let step = self.gain_step();
+        let gain_info = self.gain_info();
         let before = self.bands.clone();
         let Some(band) = self.bands.get_mut(self.selected_band) else {
             return;
@@ -576,8 +580,7 @@ impl ParametricEditor {
                 band.freq = value as u16;
             }
             ParametricField::Gain => {
-                let value = band.gain + f64::from(direction) * step;
-                band.gain = normalize_f64(value.clamp(bounds.0, bounds.1));
+                band.gain = gain_info.snap_gain(band.gain + f64::from(direction) * gain_info.step);
             }
             ParametricField::Q => {
                 let value = band.q + f64::from(direction) * 0.1;
@@ -641,7 +644,7 @@ impl ParametricEditor {
         let value = input.value.parse(input.field.label())?;
         let field = input.field;
         let band_index = input.band;
-        let bounds = self.gain_bounds();
+        let gain_info = self.gain_info();
         self.input = None;
         let before = self.bands.clone();
         let Some(band) = self.bands.get_mut(band_index) else {
@@ -658,7 +661,7 @@ impl ParametricEditor {
                 band.freq = clamped as u16;
             }
             ParametricField::Gain => {
-                band.gain = normalize_f64(value.clamp(bounds.0, bounds.1));
+                band.gain = gain_info.snap_gain(value);
             }
             ParametricField::Q => {
                 band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX));
@@ -4575,7 +4578,7 @@ mod tests {
         assert_eq!(param.bands[0].freq, 432);
         assert!(!param.is_editing());
 
-        // Gain accepts a negative decimal and clamps to device bounds.
+        // Gain accepts a negative decimal, then snaps to the device step.
         if let DeviceView::Parametric(param) = &mut editor.view {
             param.selected_field = 1;
         }
@@ -4587,7 +4590,7 @@ mod tests {
         let DeviceView::Parametric(param) = editor.view() else {
             unreachable!();
         };
-        assert_eq!(param.bands[0].gain, -3.25);
+        assert_eq!(param.bands[0].gain, -3.5);
 
         // Q typed above bounds is clamped.
         if let DeviceView::Parametric(param) = &mut editor.view {
@@ -5201,6 +5204,56 @@ mod tests {
         };
         assert_eq!(param.bands.len(), 1);
         assert!(!param.is_dirty());
+    }
+
+    #[test]
+    fn parametric_editor_snaps_gain_to_step_relative_to_baseline() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.equalizer_info = Some(EqualizerInfo::new(3, 1.0, 0.5, -12.0, 12.0).unwrap());
+        editor.parametric_equalizer = Some(vec![band(1000, 1.3, 1.0, ParametricKind::Peaking)]);
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::Right));
+
+        // Adjustment snaps relative to the 1.0 dB baseline: 1.3 + 0.5 = 1.8
+        // rounds to the 2.0 step.
+        editor.handle_key(press(KeyCode::Char('+')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 2.0);
+
+        // Confirmed numeric input snaps to the same baseline-relative grid:
+        // 1.3 rounds to 1.5.
+        editor.handle_key(press(KeyCode::Enter));
+        for character in ['1', '.', '3'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 1.5);
+
+        // Missing metadata falls back to a 0.5 dB step around 0.0 dB.
+        let mut fallback = eq_editor(&["parametric equalizer"]);
+        fallback.equalizer_info = None;
+        fallback.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        open_parametric(&mut fallback);
+        fallback.handle_key(press(KeyCode::Right));
+        fallback.handle_key(press(KeyCode::Char('+')));
+        let DeviceView::Parametric(param) = fallback.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+        fallback.handle_key(press(KeyCode::Enter));
+        for character in ['0', '.', '3'] {
+            fallback.handle_key(press(KeyCode::Char(character)));
+        }
+        fallback.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = fallback.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
     }
 
     #[test]

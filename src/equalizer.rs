@@ -726,6 +726,13 @@ mod tests {
         assert_eq!(validate_parametric_bands(&fallback, None), Ok(()));
 
         let info = EqualizerInfo::new(10, 0.0, 0.5, -6.0, 6.0).unwrap();
+        // Hardware validation accepts finite values anywhere in min..max,
+        // including gains that are not aligned to the device step.
+        let unsnapped = [
+            band(1000, 1.23, 1.5, ParametricKind::Peaking),
+            band(5000, -0.37, 0.33, ParametricKind::HighShelf),
+        ];
+        assert_eq!(validate_parametric_bands(&unsnapped, Some(&info)), Ok(()));
         let band = band(1000, 6.0, 2.0, ParametricKind::Peaking);
         assert_eq!(
             validate_parametric_bands(std::slice::from_ref(&band), Some(&info)),
