@@ -1,12 +1,16 @@
 use crate::app::{BT_CALL_VOLUME_MAX, INACTIVE_TIME_MAX, UiState};
+use crate::color_picker::{
+    ColorPicker, ColorPickerLayout, PICKER_COLS, PICKER_ROWS, contrast_color, palette_color,
+};
 use crate::device_editor::{
     ButtonModesEditor, DeviceEditor, DeviceRow, DeviceView, ProfileOverlay,
 };
 use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
+use crate::headset::Rgb;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -90,7 +94,7 @@ fn is_read_only(row: DeviceRow) -> bool {
 fn row_action_hint(row: DeviceRow) -> &'static str {
     match row {
         DeviceRow::Volume => "Enter: edit volume 0-128",
-        DeviceRow::LightColor => "Enter: edit light color #RRGGBB",
+        DeviceRow::LightColor => "Enter/Space: choose light color",
         DeviceRow::Lights
         | DeviceRow::NotificationSound
         | DeviceRow::VoicePrompts
@@ -278,6 +282,157 @@ pub(super) fn draw_device_modal(
         }
         _ => {}
     }
+
+    if editor.is_color_picker_open()
+        && let Some(picker) = editor.color_picker()
+    {
+        draw_light_color_picker(f, area, picker, theme);
+    }
+}
+
+fn swatch_style(color: Rgb, theme: &Theme) -> Style {
+    if theme.colors_enabled() {
+        let contrast = contrast_color(color);
+        Style::default()
+            .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
+            .bg(Color::Rgb(color.r, color.g, color.b))
+    } else {
+        Style::default()
+    }
+}
+
+fn swatch_cell_style(color: Rgb, selected: bool, theme: &Theme) -> Style {
+    let base = swatch_style(color, theme);
+    if selected {
+        if theme.colors_enabled() {
+            base.add_modifier(theme.selected().add_modifier)
+        } else {
+            theme.selected()
+        }
+    } else {
+        base
+    }
+}
+
+fn preview_swatch_span(color: Rgb, width: usize, theme: &Theme) -> Span<'static> {
+    let hex = format!("#{}", color.to_hex());
+    if theme.colors_enabled() {
+        let contrast = contrast_color(color);
+        let style = Style::default()
+            .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
+            .bg(Color::Rgb(color.r, color.g, color.b));
+        Span::styled(format!("{hex:^width$}"), style)
+    } else {
+        Span::raw(format!("[{hex}]"))
+    }
+}
+
+fn light_color_picker_preview_line(
+    picker: &ColorPicker,
+    inner_width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let (prefix, swatch_color, spaced) = if picker.is_hex_mode() {
+        (
+            format!("Hex #[{}_]", picker.hex_buffer()),
+            picker.hex_preview(),
+            true,
+        )
+    } else {
+        (
+            "Preview ".to_string(),
+            Some(picker.highlighted_color()),
+            false,
+        )
+    };
+    let prefix_width = prefix.chars().count();
+    let separator = usize::from(spaced && swatch_color.is_some());
+    let rendered_swatch_width = match swatch_color {
+        Some(_) if theme.colors_enabled() => {
+            inner_width.saturating_sub(prefix_width + separator).min(18)
+        }
+        Some(_) => 9,
+        None => 0,
+    };
+    let total_width = prefix_width + separator + rendered_swatch_width;
+    let pad = inner_width.saturating_sub(total_width) / 2;
+    let mut spans = Vec::new();
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.push(Span::raw(prefix));
+    if spaced && swatch_color.is_some() {
+        spans.push(Span::raw(" "));
+    }
+    if let Some(color) = swatch_color {
+        spans.push(preview_swatch_span(color, rendered_swatch_width, theme));
+    }
+    Line::from(spans)
+}
+
+fn light_color_picker_grid_line(
+    row: usize,
+    layout: &ColorPickerLayout,
+    picker: &ColorPicker,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    if layout.grid_pad > 0 {
+        spans.push(Span::raw(" ".repeat(usize::from(layout.grid_pad))));
+    }
+    let selected_row = row == picker.row();
+    if selected_row {
+        spans.push(Span::styled("›".to_string(), theme.selected()));
+    } else {
+        spans.push(Span::raw(" "));
+    }
+    for column in 0..PICKER_COLS {
+        let selected = selected_row && column == picker.col();
+        let color = palette_color(row, column);
+        let glyph = if selected { "▓▓▓" } else { "███" };
+        spans.push(Span::styled(
+            glyph.to_string(),
+            swatch_cell_style(color, selected, theme),
+        ));
+        if column + 1 < PICKER_COLS {
+            spans.push(Span::raw(" "));
+        }
+    }
+    Line::from(spans)
+}
+
+fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, theme: &Theme) {
+    let layout = ColorPickerLayout::new(area);
+    let modal = ModalFrame::from_rect(layout.modal, " Light color ", theme);
+    let inner = modal.render(f);
+    debug_assert_eq!(inner, layout.inner);
+    let inner_width = usize::from(layout.inner.width);
+    let inner_height = usize::from(layout.inner.height);
+    let mut lines = vec![Line::default(); inner_height];
+    let preview_row = usize::from(layout.preview_row);
+    if preview_row < inner_height {
+        lines[preview_row] = light_color_picker_preview_line(picker, inner_width, theme);
+    }
+    for row in 0..PICKER_ROWS {
+        let line_index = usize::from(layout.grid_row) + row;
+        if line_index < inner_height {
+            lines[line_index] = light_color_picker_grid_line(row, &layout, picker, theme);
+        }
+    }
+    if let Some(error) = picker.error() {
+        let error_row = usize::from(layout.error_row);
+        if error_row < inner_height {
+            let text: String = error.chars().take(inner_width).collect();
+            let pad = inner_width.saturating_sub(text.chars().count()) / 2;
+            let mut spans = Vec::new();
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            spans.push(Span::styled(text, theme.error()));
+            lines[error_row] = Line::from(spans);
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_profile_overlay<F>(
@@ -417,10 +572,6 @@ fn device_list_hints(editor: &DeviceEditor) -> (&'static str, &'static str) {
             "BT call volume edit • digits 0-100",
             "Enter confirm • Esc cancel edit",
         ),
-        _ if editor.is_editing_light_color() => (
-            "Light color edit • hex digits RRGGBB",
-            "Enter confirm • Esc cancel edit",
-        ),
         _ => {
             let context = editor
                 .selected_row()
@@ -503,11 +654,7 @@ fn device_list_lines(
                     format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
                 }
                 DeviceRow::LightColor => {
-                    if editor.is_editing_light_color() {
-                        format!("Light color: #[{}_]", editor.light_color_buffer())
-                    } else {
-                        format!("Light color: #{}", editor.current_light_color())
-                    }
+                    format!("Light color: #{}", editor.current_light_color())
                 }
                 DeviceRow::NotificationSound => format!(
                     "Notification sound: {}",
@@ -935,8 +1082,42 @@ mod tests {
         assert!(rendered.contains("Light color: #ffffff"));
     }
 
+    fn open_light_color_picker(editor: &mut DeviceEditor) {
+        let index = editor
+            .rows()
+            .iter()
+            .position(|row| *row == DeviceRow::LightColor)
+            .expect("light color row exists");
+        editor.handle_key(key(KeyCode::Home));
+        for _ in 0..index {
+            editor.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(editor.selected_row(), Some(DeviceRow::LightColor));
+        editor.handle_key(key(KeyCode::Enter));
+        assert!(editor.is_color_picker_open());
+    }
+
+    fn render_device_with_theme(
+        editor: &DeviceEditor,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+    ) -> ratatui::buffer::Buffer {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_device_modal(frame, &state(), editor, theme);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
     #[test]
-    fn device_modal_shows_the_light_color_edit_buffer_and_footer() {
+    fn light_color_picker_renders_at_supported_sizes_without_overflow() {
         let mut editor = DeviceEditor::new(
             "Test Device",
             vec!["light color".to_string()],
@@ -944,17 +1125,202 @@ mod tests {
             None,
             false,
         );
+        open_light_color_picker(&mut editor);
+        for (width, height) in [(40u16, 12u16), (40, 16), (80, 24), (120, 24)] {
+            let buffer = render_with_device_buffer(&state(), &editor, width, height);
+            let rendered = crate::ui::tests::buffer_to_string(&buffer);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            for expected in ["Light color", "Preview", "#ffffff", "›", "▓▓▓", "███"] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+            assert_eq!(rendered.matches("▓▓▓").count(), 1, "{rendered}");
+            assert!(
+                rendered.contains("›███ ███ ███ ███ ███ ███ ███ ▓▓▓"),
+                "{rendered}"
+            );
+            assert!(
+                rendered
+                    .lines()
+                    .filter(|line| line.contains("███") || line.contains("▓▓▓"))
+                    .count()
+                    >= 5,
+                "all five grid rows should be rendered:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("Enter/Space apply"),
+                "picker hints live outside the popup:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_color_picker_preview_updates_on_navigation_and_hover_state() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        open_light_color_picker(&mut editor);
+        let initial = render_with_device(&state(), &editor, 120, 24);
+        assert!(initial.contains("#ffffff"), "{initial}");
+
+        editor.handle_key(key(KeyCode::Home));
+        let black = render_with_device(&state(), &editor, 120, 24);
+        assert!(black.contains("Preview"), "{black}");
+        assert!(black.contains("#000000"), "{black}");
+        assert!(!black.contains("#ffffff"), "{black}");
+
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Down));
+        let red = render_with_device(&state(), &editor, 120, 24);
+        assert!(red.contains("#ff0000"), "{red}");
+        assert!(red.contains("›"), "{red}");
+
+        editor.handle_key(key(KeyCode::Right));
+        let orange = render_with_device(&state(), &editor, 120, 24);
+        assert!(orange.contains("#ff8000"), "{orange}");
+    }
+
+    #[test]
+    fn light_color_picker_hex_mode_shows_buffer_preview_and_error() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        open_light_color_picker(&mut editor);
+        editor.handle_key(key(KeyCode::Tab));
+        let prefill = render_with_device(&state(), &editor, 120, 24);
+        assert!(prefill.contains("Hex #[ffffff_]"), "{prefill}");
+        assert!(prefill.contains("#ffffff"), "{prefill}");
+
+        editor.handle_key(key(KeyCode::Char('1')));
         editor.handle_key(key(KeyCode::Enter));
-        for character in ['f', 'f', '0', '0', 'a', 'a'] {
-            editor.handle_key(key(KeyCode::Char(character)));
+        for (width, height) in [(40u16, 12u16), (40, 16), (80, 24), (120, 24)] {
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Hex #[1_]"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(crate::device_editor::LIGHT_COLOR_ERROR),
+                "{width}x{height}:\n{rendered}"
+            );
         }
 
-        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        editor.handle_key(key(KeyCode::Char('2')));
+        editor.handle_key(key(KeyCode::Char('3')));
+        editor.handle_key(key(KeyCode::Char('4')));
+        editor.handle_key(key(KeyCode::Char('5')));
+        editor.handle_key(key(KeyCode::Char('6')));
+        let valid = render_with_device(&state(), &editor, 120, 24);
+        assert!(valid.contains("Hex #[123456_]"), "{valid}");
+        assert!(valid.contains("#123456"), "{valid}");
+        assert!(
+            !valid.contains(crate::device_editor::LIGHT_COLOR_ERROR),
+            "{valid}"
+        );
+    }
 
-        assert!(rendered.contains("Light color: #[ff00aa_]"), "{rendered}");
-        assert!(rendered.contains("Light color edit"));
-        assert!(rendered.contains("Enter confirm"));
-        assert!(rendered.contains("Esc cancel edit"));
+    #[test]
+    fn light_color_picker_uses_rgb_swatches_and_contrast_text() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        open_light_color_picker(&mut editor);
+        let buffer = render_with_device_buffer(&state(), &editor, 120, 24);
+        let preview = crate::ui::tests::cell_at(&buffer, "#ffffff");
+        assert_eq!(preview.bg, Color::Rgb(255, 255, 255));
+        assert_eq!(preview.fg, Color::Rgb(0, 0, 0));
+
+        let layout = ColorPickerLayout::new(Rect::new(0, 0, 120, 24));
+        let mut saw_black_swatch = false;
+        let mut saw_gray_swatch = false;
+        for y in layout.modal.top()..layout.modal.bottom() {
+            for x in layout.modal.left()..layout.modal.right() {
+                let cell = &buffer[(x, y)];
+                if cell.symbol() != "█" && cell.symbol() != "▓" {
+                    continue;
+                }
+                assert!(
+                    matches!(cell.bg, Color::Rgb(_, _, _)),
+                    "grid swatch should have an RGB background: {cell:?}"
+                );
+                assert!(
+                    matches!(cell.fg, Color::Rgb(_, _, _)),
+                    "grid swatch should have an RGB foreground: {cell:?}"
+                );
+                saw_black_swatch |= cell.bg == Color::Rgb(0, 0, 0);
+                saw_gray_swatch |= cell.bg == Color::Rgb(0x24, 0x24, 0x24);
+            }
+        }
+        assert!(saw_black_swatch, "expected black grayscale swatch style");
+        assert!(saw_gray_swatch, "expected dark grayscale swatch style");
+    }
+
+    #[test]
+    fn light_color_picker_no_color_omits_rgb_and_keeps_glyph_cues() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        open_light_color_picker(&mut editor);
+        let theme = Theme::no_color();
+        let buffer = render_device_with_theme(&editor, 120, 24, &theme);
+        let rendered = crate::ui::tests::buffer_to_string(&buffer);
+        for expected in ["Light color", "Preview", "[#ffffff]", "›", "▓▓▓", "███"] {
+            assert!(rendered.contains(expected), "{expected:?}:\n{rendered}");
+        }
+        for cell in buffer.content() {
+            assert!(
+                !matches!(cell.fg, Color::Rgb(_, _, _)),
+                "NO_COLOR must not emit RGB foreground: {cell:?}"
+            );
+            assert!(
+                !matches!(cell.bg, Color::Rgb(_, _, _)),
+                "NO_COLOR must not emit RGB background: {cell:?}"
+            );
+        }
+        let selected = crate::ui::tests::cell_at(&buffer, "▓");
+        assert_eq!(selected.fg, Color::Reset);
+        assert_eq!(selected.bg, Color::Reset);
+        assert!(
+            selected
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
+        let gutter = crate::ui::tests::cell_at(&buffer, "›");
+        assert_eq!(gutter.fg, Color::Reset);
+        assert_eq!(gutter.bg, Color::Reset);
+        assert!(gutter.modifier.contains(ratatui::style::Modifier::REVERSED));
     }
 
     #[test]
@@ -1032,8 +1398,9 @@ mod tests {
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Enter));
         let rendered = render_with_device(&state(), &editor, 40, 20);
-        assert!(rendered.contains("Light color: #[0000ff_]"), "{rendered}");
-        assert!(rendered.contains("Esc cancel edit"));
+        assert!(rendered.contains("Light color"), "{rendered}");
+        assert!(rendered.contains("Preview"), "{rendered}");
+        assert!(rendered.contains("▓▓▓"), "{rendered}");
     }
 
     #[test]
@@ -1726,7 +2093,7 @@ mod tests {
         assert_eq!(editor.selected_row(), Some(DeviceRow::LightColor));
         let rendered = render_with_device(&state(), &editor, WIDTH, 40);
         assert!(
-            rendered.contains("Enter: edit light color #RRGGBB"),
+            rendered.contains("Enter/Space: choose light color"),
             "{rendered}"
         );
         editor.handle_key(key(KeyCode::End));
@@ -1796,7 +2163,7 @@ mod tests {
         let mut editor = all_capabilities_editor();
         for (row, expected_context) in [
             (DeviceRow::Lights, "Enter/Space: toggle"),
-            (DeviceRow::LightColor, "Enter: edit light color #RRGGBB"),
+            (DeviceRow::LightColor, "Enter/Space: choose light color"),
             (DeviceRow::NotificationSound, "Enter/Space: toggle"),
             (DeviceRow::VoicePrompts, "Enter/Space: toggle"),
             (DeviceRow::Volume, "Enter: edit volume 0-128"),

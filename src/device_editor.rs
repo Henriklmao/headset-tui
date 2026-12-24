@@ -11,6 +11,7 @@ use crate::app::{
     BT_CALL_VOLUME_MAX, DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME,
     INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState, device_key,
 };
+use crate::color_picker::{ColorPicker, ColorPickerAction};
 use crate::eq_profiles::{
     self, EqProfile, EqProfiles, MAX_PROFILE_NAME_CHARS, validate_custom_profile,
     validate_parametric_profile, validate_profile_name,
@@ -31,7 +32,7 @@ pub const DEFAULT_BT_CALL_VOLUME: u8 = 50;
 pub const DEFAULT_LIGHT_COLOR: Rgb = Rgb::new(255, 255, 255);
 
 /// Message shown when the hex color input cannot be parsed.
-pub const LIGHT_COLOR_ERROR: &str = "Light color must be 6 hex digits (RRGGBB)";
+pub const LIGHT_COLOR_ERROR: &str = "Light color must be 6 hex digits";
 
 /// Upper bound for parametric equalizer bands (guards against typos).
 pub const MAX_PARAMETRIC_BANDS: usize = 16;
@@ -1154,11 +1155,7 @@ pub struct DeviceEditor {
     pub equalizer_mode: Option<EqualizerMode>,
     numeric_edit: Option<NumericEdit>,
     view: DeviceView,
-    editing_light_color: bool,
-    light_color_buffer: String,
-    /// True when the buffer was prefilled with Enter and the first hex digit
-    /// should replace it instead of appending.
-    light_color_fresh: bool,
+    color_picker: Option<ColorPicker>,
     selected: usize,
     profile_context: Box<ProfileContext>,
     pub message: Option<String>,
@@ -1205,9 +1202,7 @@ impl DeviceEditor {
             equalizer_mode: None,
             numeric_edit: None,
             view: DeviceView::List,
-            editing_light_color: false,
-            light_color_buffer: String::new(),
-            light_color_fresh: false,
+            color_picker: None,
             selected: 0,
             profile_context: Box::new(ProfileContext::default()),
             message: None,
@@ -1738,14 +1733,14 @@ impl DeviceEditor {
         }
     }
 
-    /// Whether the light color value is currently being typed.
-    pub fn is_editing_light_color(&self) -> bool {
-        self.editing_light_color
+    /// Open light color picker popup, if any.
+    pub(crate) fn color_picker(&self) -> Option<&ColorPicker> {
+        self.color_picker.as_ref()
     }
 
-    /// Current light color edit buffer (hex digits without `#`).
-    pub fn light_color_buffer(&self) -> &str {
-        &self.light_color_buffer
+    /// Whether the light color picker popup is open.
+    pub(crate) fn is_color_picker_open(&self) -> bool {
+        self.color_picker.is_some()
     }
 
     /// Effective light color shown and compared, defaulting to white.
@@ -1952,6 +1947,10 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
+        if self.color_picker.is_some() {
+            return self.handle_color_picker_key(key);
+        }
+
         if matches!(self.view, DeviceView::AncButtonModes(_)) {
             return self.handle_button_modes_key(key);
         }
@@ -1967,10 +1966,6 @@ impl DeviceEditor {
 
         if self.is_editing_numeric() {
             return self.handle_numeric_edit(key);
-        }
-
-        if self.editing_light_color {
-            return self.handle_light_color_edit(key);
         }
 
         self.handle_list_key(key)
@@ -2088,7 +2083,7 @@ impl DeviceEditor {
         match self.selected_row() {
             Some(DeviceRow::Lights) => DeviceOutcome::SetLights(!self.lights_on),
             Some(DeviceRow::LightColor) => {
-                self.begin_light_color_edit();
+                self.open_color_picker();
                 DeviceOutcome::Continue
             }
             Some(DeviceRow::NotificationSound) => {
@@ -2141,6 +2136,7 @@ impl DeviceEditor {
         match self.selected_row() {
             Some(
                 DeviceRow::Lights
+                | DeviceRow::LightColor
                 | DeviceRow::NotificationSound
                 | DeviceRow::VoicePrompts
                 | DeviceRow::VolumeLimiter
@@ -2154,8 +2150,7 @@ impl DeviceEditor {
                 | DeviceRow::AncButtonModes,
             ) => self.activate(),
             Some(
-                DeviceRow::LightColor
-                | DeviceRow::Volume
+                DeviceRow::Volume
                 | DeviceRow::MicVolume
                 | DeviceRow::InactiveTime
                 | DeviceRow::BtCallVolume
@@ -2321,12 +2316,31 @@ impl DeviceEditor {
         }
     }
 
-    fn begin_light_color_edit(&mut self) {
-        self.editing_light_color = true;
-        self.light_color_buffer = self.current_light_color().to_hex();
-        // Let the first typed hex digit replace the prefilled color.
-        self.light_color_fresh = true;
+    fn open_color_picker(&mut self) {
+        self.color_picker = Some(ColorPicker::new(self.current_light_color()));
         self.message = None;
+    }
+
+    fn handle_color_picker_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+        if has_shortcut_modifier(key.modifiers) {
+            return DeviceOutcome::Continue;
+        }
+        let Some(picker) = self.color_picker.as_mut() else {
+            return DeviceOutcome::Continue;
+        };
+        match picker.handle_key_code(key.code) {
+            ColorPickerAction::Continue => DeviceOutcome::Continue,
+            ColorPickerAction::Close => {
+                self.color_picker = None;
+                self.message = None;
+                DeviceOutcome::Continue
+            }
+            ColorPickerAction::Apply(color) => {
+                self.color_picker = None;
+                self.message = None;
+                DeviceOutcome::SetLightColor(color)
+            }
+        }
     }
 
     fn handle_custom_equalizer_key(&mut self, key: KeyEvent) -> DeviceOutcome {
@@ -2655,59 +2669,6 @@ impl DeviceEditor {
             self.view = DeviceView::Parametric(editor);
         }
         outcome
-    }
-
-    fn handle_light_color_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
-        match key.code {
-            KeyCode::Char(character) if character.is_ascii_hexdigit() => {
-                let buffer = if self.light_color_fresh {
-                    self.light_color_fresh = false;
-                    String::new()
-                } else {
-                    self.light_color_buffer.clone()
-                };
-
-                if buffer.len() < 6 {
-                    self.light_color_buffer = format!("{buffer}{}", character.to_ascii_lowercase());
-                    self.message = None;
-                }
-                DeviceOutcome::Continue
-            }
-            // An optional leading `#` and non-hex input are ignored while typing.
-            KeyCode::Char(_) => DeviceOutcome::Continue,
-            KeyCode::Backspace => {
-                self.light_color_buffer.pop();
-                self.light_color_fresh = false;
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Enter => match Rgb::parse(&self.light_color_buffer) {
-                Some(color) => {
-                    self.editing_light_color = false;
-                    self.light_color_fresh = false;
-                    self.light_color_buffer.clear();
-                    self.message = None;
-
-                    if color == self.current_light_color() {
-                        DeviceOutcome::Continue
-                    } else {
-                        DeviceOutcome::SetLightColor(color)
-                    }
-                }
-                None => {
-                    self.message = Some(LIGHT_COLOR_ERROR.to_string());
-                    DeviceOutcome::Continue
-                }
-            },
-            KeyCode::Esc => {
-                self.editing_light_color = false;
-                self.light_color_fresh = false;
-                self.light_color_buffer.clear();
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            _ => DeviceOutcome::Continue,
-        }
     }
 
     fn begin_numeric_edit(&mut self, row: DeviceRow) {
@@ -4222,59 +4183,127 @@ mod tests {
         DeviceEditor::new("Device", vec!["light color".to_string()], None, None, false)
     }
 
-    #[test]
-    fn light_color_defaults_to_white_and_enter_prefills_the_hex_edit() {
-        let mut editor = light_color_editor();
-
-        assert_eq!(editor.current_light_color(), Rgb::new(255, 255, 255));
+    fn open_picker(editor: &mut DeviceEditor) {
+        select_row(editor, DeviceRow::LightColor);
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
-        assert!(editor.is_editing_light_color());
-        assert_eq!(editor.light_color_buffer(), "ffffff");
+        assert!(editor.is_color_picker_open());
     }
 
     #[test]
-    fn space_does_not_start_light_color_editing() {
-        let mut editor = light_color_editor();
-
+    fn light_color_defaults_to_white_and_enter_or_space_opens_the_picker() {
         assert_eq!(
-            editor.handle_key(press(KeyCode::Char(' '))),
+            light_color_editor().current_light_color(),
+            Rgb::new(255, 255, 255)
+        );
+
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        let picker = editor.color_picker().expect("picker open");
+        assert_eq!(picker.highlighted_color(), Rgb::new(255, 255, 255));
+        assert_eq!((picker.row(), picker.col()), (0, 7));
+        assert!(!picker.is_hex_mode());
+
+        let mut space = light_color_editor();
+        assert_eq!(
+            space.handle_key(press(KeyCode::Char(' '))),
             DeviceOutcome::Continue
         );
-        assert!(!editor.is_editing_light_color());
+        assert!(space.is_color_picker_open());
+        assert_eq!(space.current_light_color(), Rgb::new(255, 255, 255));
     }
 
     #[test]
-    fn light_color_edit_replaces_the_prefill_and_accepts_an_optional_hash() {
+    fn picker_navigation_applies_with_enter_or_space_and_closes_first() {
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Home));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        let outcome = editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetLightColor(Rgb::new(255, 0, 0)));
+        assert!(!editor.is_color_picker_open());
+
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Home));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Right));
+        let outcome = editor.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(outcome, DeviceOutcome::SetLightColor(Rgb::new(255, 128, 0)));
+        assert!(!editor.is_color_picker_open());
+    }
+
+    #[test]
+    fn picker_ignores_other_keys_and_blocks_the_list_while_open() {
+        let mut editor = DeviceEditor::new(
+            "Device",
+            vec!["lights".to_string(), "light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        open_picker(&mut editor);
+        let selected_before = editor.selected();
+        assert_eq!(editor.selected_row(), Some(DeviceRow::LightColor));
+
+        for character in ['x', 'm', 'q', '1', '#'] {
+            assert_eq!(
+                editor.handle_key(press(KeyCode::Char(character))),
+                DeviceOutcome::Continue
+            );
+        }
+        assert_eq!(editor.selected(), selected_before);
+        assert!(editor.is_color_picker_open());
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(!editor.is_color_picker_open());
+        assert_eq!(editor.selected_row(), Some(DeviceRow::LightColor));
+        assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn picker_hex_mode_replaces_prefill_and_accepts_optional_hash() {
         let mut editor = light_color_editor();
         editor.light_color = Some(Rgb::new(0, 0, 255));
-        editor.handle_key(press(KeyCode::Enter));
-        assert_eq!(editor.light_color_buffer(), "0000ff");
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
+        assert!(editor.color_picker().unwrap().is_hex_mode());
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "0000ff");
 
         for character in ['#', '1', 'A', '2', 'b', '3', 'C'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }
-        assert_eq!(editor.light_color_buffer(), "1a2b3c");
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "1a2b3c");
+        assert_eq!(
+            editor.color_picker().unwrap().hex_preview(),
+            Some(Rgb::new(0x1a, 0x2b, 0x3c))
+        );
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::SetLightColor(Rgb::new(0x1a, 0x2b, 0x3c))
         );
-        assert!(!editor.is_editing_light_color());
+        assert!(!editor.is_color_picker_open());
     }
 
     #[test]
-    fn light_color_edit_without_hash_replaces_the_prefill_on_the_first_digit() {
+    fn picker_hex_mode_replaces_prefill_on_the_first_digit() {
         let mut editor = light_color_editor();
         editor.light_color = Some(Rgb::new(0, 0, 255));
-        editor.handle_key(press(KeyCode::Enter));
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
 
         for character in ['f', 'f', '0', '0', 'a', 'a'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }
 
-        assert_eq!(editor.light_color_buffer(), "ff00aa");
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "ff00aa");
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::SetLightColor(Rgb::new(0xff, 0x00, 0xaa))
@@ -4282,34 +4311,33 @@ mod tests {
     }
 
     #[test]
-    fn light_color_edit_ignores_hash_and_non_hex_input_while_typing() {
+    fn picker_hex_mode_ignores_hash_and_non_hex_and_supports_backspace() {
         let mut editor = light_color_editor();
-        editor.handle_key(press(KeyCode::Enter));
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
 
         for character in ['#', 'g', 'Z', ' ', '-', '!'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }
-        assert_eq!(editor.light_color_buffer(), "ffffff");
-        assert_eq!(editor.message, None);
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "ffffff");
 
-        editor.handle_key(press(KeyCode::Backspace));
-        editor.handle_key(press(KeyCode::Backspace));
-        editor.handle_key(press(KeyCode::Backspace));
-        editor.handle_key(press(KeyCode::Backspace));
-        editor.handle_key(press(KeyCode::Backspace));
-        editor.handle_key(press(KeyCode::Backspace));
-        assert_eq!(editor.light_color_buffer(), "");
+        for _ in 0..6 {
+            editor.handle_key(press(KeyCode::Backspace));
+        }
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "");
+        assert_eq!(editor.color_picker().unwrap().hex_preview(), None);
 
         for character in ['a', 'b', 'c', 'd', 'e', 'f', '9'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }
-        assert_eq!(editor.light_color_buffer(), "abcdef");
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "abcdef");
     }
 
     #[test]
-    fn light_color_edit_rejects_incomplete_input_with_a_message() {
+    fn picker_hex_mode_rejects_incomplete_and_empty_input_and_stays_open() {
         let mut editor = light_color_editor();
-        editor.handle_key(press(KeyCode::Enter));
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
 
         for character in ['f', 'f', 'f'] {
             editor.handle_key(press(KeyCode::Char(character)));
@@ -4318,84 +4346,145 @@ mod tests {
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
-        assert!(editor.is_editing_light_color());
-        assert_eq!(editor.message.as_deref(), Some(LIGHT_COLOR_ERROR));
-        assert_eq!(editor.light_color_buffer(), "fff");
+        assert!(editor.is_color_picker_open());
+        assert!(editor.color_picker().unwrap().is_hex_mode());
+        assert_eq!(
+            editor.color_picker().unwrap().error(),
+            Some(LIGHT_COLOR_ERROR)
+        );
+        assert_eq!(editor.color_picker().unwrap().hex_buffer(), "fff");
 
         for character in ['0', '0', '0'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }
+        assert_eq!(editor.color_picker().unwrap().error(), None);
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::SetLightColor(Rgb::new(0xff, 0xf0, 0x00))
         );
-        assert_eq!(editor.message, None);
-    }
 
-    #[test]
-    fn light_color_edit_rejects_an_empty_buffer() {
-        let mut editor = light_color_editor();
-        editor.handle_key(press(KeyCode::Enter));
+        let mut empty = light_color_editor();
+        open_picker(&mut empty);
+        empty.handle_key(press(KeyCode::Tab));
         for _ in 0..6 {
-            editor.handle_key(press(KeyCode::Backspace));
+            empty.handle_key(press(KeyCode::Backspace));
         }
-
         assert_eq!(
-            editor.handle_key(press(KeyCode::Enter)),
+            empty.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
-        assert!(editor.is_editing_light_color());
-        assert_eq!(editor.message.as_deref(), Some(LIGHT_COLOR_ERROR));
+        assert!(empty.is_color_picker_open());
+        assert_eq!(
+            empty.color_picker().unwrap().error(),
+            Some(LIGHT_COLOR_ERROR)
+        );
     }
 
     #[test]
-    fn committing_the_same_light_color_is_a_noop() {
+    fn committing_the_same_light_color_closes_picker_without_write() {
         let mut editor = light_color_editor();
-        editor.light_color = Some(Rgb::new(0x1a, 0x2b, 0x3c));
-        editor.handle_key(press(KeyCode::Enter));
-
+        editor.light_color = Some(Rgb::new(0, 0, 255));
+        open_picker(&mut editor);
+        assert_eq!(
+            editor.color_picker().unwrap().highlighted_color(),
+            Rgb::new(0, 0, 255)
+        );
         assert_eq!(
             editor.handle_key(press(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
-        assert!(!editor.is_editing_light_color());
+        assert!(!editor.is_color_picker_open());
 
         // The white fallback is also unchanged when the cache has no color.
         let mut white = light_color_editor();
-        white.handle_key(press(KeyCode::Enter));
-        for character in ['f', 'f', 'f', 'f', 'f', 'f'] {
-            white.handle_key(press(KeyCode::Char(character)));
-        }
+        open_picker(&mut white);
         assert_eq!(
-            white.handle_key(press(KeyCode::Enter)),
+            white.handle_key(press(KeyCode::Char(' '))),
             DeviceOutcome::Continue
         );
+        assert!(!white.is_color_picker_open());
+
+        // An unchanged hex value closes without writing too.
+        let mut hex = light_color_editor();
+        hex.light_color = Some(Rgb::new(0, 0, 255));
+        open_picker(&mut hex);
+        hex.handle_key(press(KeyCode::Tab));
+        for character in ['0', '0', '0', '0', 'f', 'f'] {
+            hex.handle_key(press(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            hex.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(!hex.is_color_picker_open());
     }
 
     #[test]
-    fn escape_cancels_light_color_editing_without_closing_the_modal() {
+    fn escape_closes_the_picker_without_closing_the_device_modal() {
         let mut editor = light_color_editor();
-        editor.handle_key(press(KeyCode::Enter));
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
         editor.handle_key(press(KeyCode::Char('1')));
         editor.handle_key(press(KeyCode::Enter));
-        assert!(editor.message.is_some());
+        assert!(editor.color_picker().unwrap().error().is_some());
 
         assert_eq!(
             editor.handle_key(press(KeyCode::Esc)),
             DeviceOutcome::Continue
         );
-        assert!(!editor.is_editing_light_color());
-        assert_eq!(editor.light_color_buffer(), "");
+        assert!(!editor.is_color_picker_open());
         assert_eq!(editor.message, None);
-
         assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
+    }
+
+    #[test]
+    fn picker_ignores_unsupported_shortcut_modifiers() {
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        let modifiers = [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ];
+        for modifier in modifiers {
+            editor.handle_key(KeyEvent::new(KeyCode::Left, modifier));
+            assert_eq!(editor.color_picker().unwrap().col(), 7, "{modifier:?}");
+            editor.handle_key(KeyEvent::new(KeyCode::Tab, modifier));
+            assert!(
+                !editor.color_picker().unwrap().is_hex_mode(),
+                "{modifier:?}"
+            );
+            editor.handle_key(KeyEvent::new(KeyCode::Enter, modifier));
+            assert!(editor.is_color_picker_open(), "{modifier:?}");
+            assert_eq!(
+                editor.handle_key(KeyEvent::new(KeyCode::Esc, modifier)),
+                DeviceOutcome::Continue,
+                "{modifier:?}"
+            );
+            assert!(editor.is_color_picker_open(), "{modifier:?}");
+        }
+
+        editor.handle_key(press(KeyCode::Tab));
+        for modifier in modifiers {
+            editor.handle_key(KeyEvent::new(KeyCode::Char('a'), modifier));
+            assert_eq!(editor.color_picker().unwrap().hex_buffer(), "ffffff");
+            editor.handle_key(KeyEvent::new(KeyCode::Backspace, modifier));
+            assert_eq!(editor.color_picker().unwrap().hex_buffer(), "ffffff");
+            editor.handle_key(KeyEvent::new(KeyCode::Tab, modifier));
+            assert!(editor.color_picker().unwrap().is_hex_mode());
+            editor.handle_key(KeyEvent::new(KeyCode::Enter, modifier));
+            assert!(editor.is_color_picker_open());
+        }
     }
 
     #[test]
     fn applying_the_light_color_outcome_turns_lights_on_in_the_modal() {
         let mut editor = light_color_editor();
         assert!(!editor.lights_on);
-        editor.handle_key(press(KeyCode::Enter));
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
         for character in ['f', 'f', '0', '0', 'a', 'a'] {
             editor.handle_key(press(KeyCode::Char(character)));
         }

@@ -1,5 +1,6 @@
 mod app;
 mod cli;
+mod color_picker;
 mod config;
 mod config_editor;
 mod device_editor;
