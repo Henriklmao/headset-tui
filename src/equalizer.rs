@@ -214,6 +214,159 @@ pub struct ParametricBand {
     pub kind: ParametricKind,
 }
 
+/// Sample rate used only for the display frequency response chart.
+///
+/// HeadsetControl does not report the hardware sample rate, so the curve uses
+/// a fixed 48 kHz rate for visualization. This constant never touches the CLI
+/// or write path.
+#[allow(dead_code)]
+pub const DISPLAY_SAMPLE_RATE: f64 = 48_000.0;
+
+const RESPONSE_DB_FLOOR: f64 = -120.0;
+const RESPONSE_DB_CEILING: f64 = 120.0;
+const RESPONSE_MIN_FREQUENCY: f64 = 1e-3;
+
+/// Compute the RBJ biquad magnitude of one band in dB at `freq`.
+///
+/// Uses the Audio EQ Cookbook formulas with `alpha = sin(w0) / (2 * Q)` for
+/// every filter type and `A = 10^(gain_db / 40)` for peaking/shelf bands.
+#[allow(dead_code)]
+fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
+    let fs = DISPLAY_SAMPLE_RATE;
+    let nyquist_limit = fs * 0.5 * 0.999;
+    if band.freq == 0 || !band.gain.is_finite() || !band.q.is_finite() || band.q <= 0.0 {
+        return 0.0;
+    }
+
+    let f0 = f64::from(band.freq).clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
+    let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * band.q.max(f64::MIN_POSITIVE));
+    let a = 10f64.powf(band.gain / 40.0);
+    let sqrt_a = a.sqrt();
+    if !a.is_finite() || a <= 0.0 || !alpha.is_finite() {
+        return 0.0;
+    }
+
+    let (b0, b1, b2, a0, a1, a2) = match band.kind {
+        ParametricKind::LowPass => (
+            (1.0 - cos_w0) / 2.0,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        ParametricKind::HighPass => (
+            (1.0 + cos_w0) / 2.0,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        ParametricKind::Peaking => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
+        ParametricKind::Notch => (
+            1.0,
+            -2.0 * cos_w0,
+            1.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        ParametricKind::LowShelf => (
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+            (a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+            (a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        ),
+        ParametricKind::HighShelf => (
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+            (a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+            (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        ),
+    };
+
+    if !a0.is_finite() || a0.abs() < 1e-12 {
+        return 0.0;
+    }
+    let b0 = b0 / a0;
+    let b1 = b1 / a0;
+    let b2 = b2 / a0;
+    let a1 = a1 / a0;
+    let a2 = a2 / a0;
+
+    let f = freq.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
+    let w = 2.0 * std::f64::consts::PI * f / fs;
+    let (sin_w, cos_w) = w.sin_cos();
+    let cos_2w = (2.0 * w).cos();
+    let sin_2w = (2.0 * w).sin();
+
+    let num_re = b0 + b1 * cos_w + b2 * cos_2w;
+    let num_im = -(b1 * sin_w + b2 * sin_2w);
+    let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
+    let den_im = -(a1 * sin_w + a2 * sin_2w);
+    let num_sq = num_re * num_re + num_im * num_im;
+    let den_sq = den_re * den_re + den_im * den_im;
+    if !num_sq.is_finite() || !den_sq.is_finite() || den_sq <= 1e-24 {
+        return RESPONSE_DB_FLOOR;
+    }
+
+    let ratio_sq = num_sq / den_sq;
+    if !ratio_sq.is_finite() || ratio_sq <= 1e-12 {
+        return RESPONSE_DB_FLOOR;
+    }
+    let db = 10.0 * ratio_sq.log10();
+    if db.is_finite() {
+        db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
+    } else {
+        RESPONSE_DB_FLOOR
+    }
+}
+
+/// Evaluate the combined frequency response of parametric bands in dB.
+///
+/// Each band is an RBJ biquad; the cascade multiplies magnitudes, which is a
+/// sum of the per-band dB values at each sample frequency. The result is
+/// display-only and always finite: invalid sample frequencies are clamped to a
+/// small positive value below Nyquist and near-zero denominators use a dB
+/// floor.
+#[allow(dead_code)]
+pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
+    let nyquist_limit = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
+    sample_frequencies
+        .iter()
+        .map(|sample| {
+            let freq = if sample.is_finite() && *sample > 0.0 {
+                sample.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit)
+            } else {
+                RESPONSE_MIN_FREQUENCY
+            };
+            let mut total = 0.0;
+            for band in bands {
+                total += response_band_db(band, freq);
+            }
+            if total.is_finite() {
+                total
+            } else {
+                RESPONSE_DB_FLOOR
+            }
+        })
+        .collect()
+}
+
 fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     match value? {
         serde_json::Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
@@ -815,5 +968,138 @@ mod tests {
         ];
         let error = validate_parametric_bands(&second_bad, None).unwrap_err();
         assert!(error.contains("Band 2"), "{error}");
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
+        assert!(
+            actual.is_finite(),
+            "{label}: expected finite value, got {actual}"
+        );
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{label}: expected {expected} ± {tolerance}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn parametric_response_empty_and_flat_bands_are_zero_db() {
+        let samples = [20.0, 100.0, 1000.0, 5000.0, 20_000.0];
+        assert_eq!(parametric_response(&[], &samples), vec![0.0; samples.len()]);
+
+        let flat = [band(1000, 0.0, 1.0, ParametricKind::Peaking)];
+        for value in parametric_response(&flat, &samples) {
+            assert_close(value, 0.0, 1e-9, "flat peaking band");
+        }
+
+        let zero_gain_shelf = [
+            band(200, 0.0, 0.707, ParametricKind::LowShelf),
+            band(4000, 0.0, 0.707, ParametricKind::HighShelf),
+        ];
+        for value in parametric_response(&zero_gain_shelf, &samples) {
+            assert_close(value, 0.0, 1e-9, "zero gain shelf");
+        }
+    }
+
+    #[test]
+    fn parametric_response_peaking_reaches_gain_at_center() {
+        for gain in [6.0, -6.0, 3.0] {
+            let bands = [band(1000, gain, 1.0, ParametricKind::Peaking)];
+            let response = parametric_response(&bands, &[1000.0]);
+            assert_close(response[0], gain, 0.01, "peaking at f0");
+        }
+
+        let bands = [band(1000, 6.0, 1.0, ParametricKind::Peaking)];
+        let response = parametric_response(&bands, &[20.0, 1000.0, 20_000.0]);
+        assert!(response[0].abs() < 0.5, "low out-of-band: {}", response[0]);
+        assert_close(response[1], 6.0, 0.01, "peak");
+        assert!(response[2].abs() < 0.5, "high out-of-band: {}", response[2]);
+    }
+
+    #[test]
+    fn parametric_response_lowpass_and_highpass_match_cookbook() {
+        let butterworth = 1.0 / 2.0f64.sqrt();
+        let lowpass = [band(1000, 0.0, butterworth, ParametricKind::LowPass)];
+        let response = parametric_response(&lowpass, &[20.0, 1000.0, 20_000.0]);
+        assert!(response[0] > -0.1, "lowpass passband: {}", response[0]);
+        assert_close(response[1], -3.0103, 0.02, "lowpass at f0");
+        assert!(response[2] < -30.0, "lowpass stopband: {}", response[2]);
+
+        let highpass = [band(1000, 0.0, butterworth, ParametricKind::HighPass)];
+        let response = parametric_response(&highpass, &[20.0, 1000.0, 20_000.0]);
+        assert!(response[0] < -30.0, "highpass stopband: {}", response[0]);
+        assert_close(response[1], -3.0103, 0.02, "highpass at f0");
+        assert!(response[2] > -0.1, "highpass passband: {}", response[2]);
+    }
+
+    #[test]
+    fn parametric_response_shelves_reach_gain_and_flat_side() {
+        let lowshelf = [band(200, 6.0, 0.707, ParametricKind::LowShelf)];
+        let response = parametric_response(&lowshelf, &[20.0, 200_000.0]);
+        assert_close(response[0], 6.0, 0.2, "lowshelf low side");
+        assert_close(response[1], 0.0, 0.1, "lowshelf high side");
+
+        let highshelf = [band(5000, -6.0, 0.707, ParametricKind::HighShelf)];
+        let response = parametric_response(&highshelf, &[20.0, 20_000.0]);
+        assert_close(response[0], 0.0, 0.1, "highshelf low side");
+        assert_close(response[1], -6.0, 0.2, "highshelf high side");
+    }
+
+    #[test]
+    fn parametric_response_notch_attenuates_center_and_recovers_outside() {
+        let notch = [band(1000, 0.0, 4.0, ParametricKind::Notch)];
+        let response = parametric_response(&notch, &[100.0, 1000.0, 10_000.0]);
+        assert!(
+            response[1] < -30.0 && response[1].is_finite(),
+            "notch center: {}",
+            response[1]
+        );
+        assert_close(response[0], 0.0, 0.5, "notch low side");
+        assert_close(response[2], 0.0, 0.5, "notch high side");
+    }
+
+    #[test]
+    fn parametric_response_cascades_bands_by_summing_db() {
+        let first = band(1000, 3.0, 1.0, ParametricKind::Peaking);
+        let second = band(1000, 3.0, 1.0, ParametricKind::Peaking);
+        let samples = [100.0, 1000.0, 5000.0];
+        let single = parametric_response(std::slice::from_ref(&first), &samples);
+        let cascade = parametric_response(&[first.clone(), second.clone()], &samples);
+        for (index, value) in cascade.iter().enumerate() {
+            assert_close(*value, single[index] * 2.0, 1e-9, "cascade sum");
+        }
+        assert_close(cascade[1], 6.0, 0.02, "cascade at center");
+
+        let other = band(250, -4.0, 2.0, ParametricKind::HighShelf);
+        let combined = parametric_response(&[first.clone(), other.clone()], &samples);
+        let a = parametric_response(&[first], &samples);
+        let b = parametric_response(&[other], &samples);
+        for index in 0..samples.len() {
+            assert_close(combined[index], a[index] + b[index], 1e-9, "band sum");
+        }
+    }
+
+    #[test]
+    fn parametric_response_handles_invalid_inputs_without_nan() {
+        let bands = [
+            band(1000, 6.0, 1.0, ParametricKind::Peaking),
+            band(0, 6.0, 1.0, ParametricKind::Peaking),
+            band(1000, f64::NAN, 1.0, ParametricKind::Peaking),
+            band(1000, 6.0, 0.0, ParametricKind::Peaking),
+        ];
+        let samples = [
+            0.0,
+            -10.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            20.0,
+            48_000.0,
+            1.0e9,
+        ];
+        let response = parametric_response(&bands, &samples);
+        assert_eq!(response.len(), samples.len());
+        assert!(response.iter().all(|value| value.is_finite()));
+        assert_eq!(parametric_response(&bands, &[]), Vec::<f64>::new());
+        assert_close(DISPLAY_SAMPLE_RATE, 48_000.0, 0.0, "display rate");
     }
 }
