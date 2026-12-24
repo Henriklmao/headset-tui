@@ -244,7 +244,7 @@ fn list_eq_profiles(
     mode: Mode,
     device: Option<DeviceId>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let config = config::load(mode);
+    let config = config::read(&config::config_path(mode)).unwrap_or_default();
     let key = resolve_profile_device_key(mode, device, &config);
     let loaded = eq_profiles::load(&config::profiles_path(mode));
     print_profile_warnings(&loaded.warnings);
@@ -272,7 +272,7 @@ fn apply_eq_profile(
     device: Option<DeviceId>,
     name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let config = config::load(mode);
+    let config = config::read(&config::config_path(mode)).unwrap_or_default();
     let explicit = config::resolve_device(device, &config);
     let (headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
     let status = match initial_status {

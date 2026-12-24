@@ -80,6 +80,14 @@ struct FakeHeadset {
 #[cfg(unix)]
 impl FakeHeadset {
     fn new(status_json: &str) -> Self {
+        Self::with_write_exit(status_json, 0)
+    }
+
+    fn with_write_failure(status_json: &str) -> Self {
+        Self::with_write_exit(status_json, 1)
+    }
+
+    fn with_write_exit(status_json: &str, write_exit: i32) -> Self {
         let bin = temp_dir();
         let log = bin.path().join("invocations.log");
         let status = bin.path().join("status.json");
@@ -87,7 +95,9 @@ impl FakeHeadset {
         let script = bin.path().join("headsetcontrol");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-o\" ]; then\n    cat \"$FAKE_STATUS\"\n    exit 0\n  fi\ndone\nexit 0\n",
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-o\" ]; then\n    cat \"$FAKE_STATUS\"\n    exit 0\n  fi\ndone\nexit {write_exit}\n"
+            ),
         )
         .unwrap();
         let mut permissions = fs::metadata(&script).unwrap().permissions();
@@ -663,6 +673,13 @@ fn list_eq_profiles_empty_or_missing_file_prints_nothing() {
         read_home_file(home.path(), ".config/headset-tui/profiles.test.toml"),
         "  \n"
     );
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists(),
+        "listing profiles must not create config.test.toml"
+    );
 }
 
 #[test]
@@ -930,6 +947,97 @@ fn eq_profile_custom_writes_curve_and_updates_cache() {
     assert_eq!(
         read_home_file(home.path(), ".config/headset-tui/profiles.toml"),
         "# sentinel\n"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists(),
+        "applying a profile must not create config.test.toml"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eq_profile_implicit_test_device_applies_and_updates_cache() {
+    let fake = FakeHeadset::new(EQ_STATUS_JSON);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        CUSTOM_PROFILES,
+    );
+
+    let output = fake.run(home.path(), &["--eq-profile", "Bass", "--test"]);
+
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Applied equalizer profile \"Bass\" (custom, 3 bands)\n"
+    );
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(
+        fake.invocations(),
+        vec![
+            "--test-device -o json",
+            "--test-device -d f00b:a00c -e 4,2,0",
+        ]
+    );
+
+    let cache = read_toml(home.path(), ".cache/headset-tui-device-state.test");
+    let device = &cache["devices"]["f00b:a00c"];
+    assert_eq!(device["equalizer_mode"].as_str(), Some("custom"));
+    assert_eq!(float_array(&device["equalizer_curve"]), vec![4.0, 2.0, 0.0]);
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eq_profile_backend_write_failure_exits_one_and_keeps_cache() {
+    let fake = FakeHeadset::with_write_failure(EQ_STATUS_JSON);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        CUSTOM_PROFILES,
+    );
+    let cached =
+        "[devices.\"f00b:a00c\"]\nequalizer_mode = \"preset\"\nequalizer_curve = [1.0, 1.0, 1.0]\n";
+    write_home_file(home.path(), ".cache/headset-tui-device-state.test", cached);
+
+    let output = fake.run(
+        home.path(),
+        &["--eq-profile", "Bass", "--test", "--device", "f00b:a00c"],
+    );
+
+    assert_eq!(exit_code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    let text = stderr(&output);
+    assert!(
+        text.contains("headsetcontrol exited with status 1"),
+        "{text}"
+    );
+    assert_eq!(
+        fake.invocations(),
+        vec![
+            "--test-device -d f00b:a00c -o json",
+            "--test-device -d f00b:a00c -e 4,2,0",
+        ]
+    );
+    assert_eq!(
+        read_home_file(home.path(), ".cache/headset-tui-device-state.test"),
+        cached
+    );
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists()
     );
 }
 

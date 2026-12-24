@@ -1040,7 +1040,6 @@ fn sanitize_device_state(state: &mut DeviceState) {
 /// migrated into `active_device`'s entry at load time. Missing or corrupt
 /// files yield an empty cache. Out-of-range volumes and microphone values are
 /// clamped; invalid fields are ignored per field.
-#[allow(dead_code)]
 pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> DeviceStates {
     load_device_states_migrating(path, active_device).0
 }
