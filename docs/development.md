@@ -19,7 +19,9 @@ Hardware calls sit behind the `Headset` trait in `src/headset.rs`, so the CLI an
 | `src/config_editor.rs` | Configuration modal state and live key capture |
 | `src/device_editor.rs` | Device controls modal, EQ hub/editors, and profile overlays |
 | `src/device_picker.rs` | Headset picker modal state |
-| `src/ui/` | `ratatui` renderers: main view, footer, modals, charts, theme (`NO_COLOR`) |
+| `src/color_picker.rs` | Light color palette, keyboard/mouse state, and shared hit-test geometry |
+| `src/ui/` | `ratatui` renderers: main view, dynamic footer (`footer.rs`), modals, charts, theme (`NO_COLOR`) |
+| `src/tui.rs` | Terminal setup, mouse capture handling, and safe cleanup |
 | `src/main.rs` | Entry point, CLI dispatch, and terminal event loop |
 
 ## Checks

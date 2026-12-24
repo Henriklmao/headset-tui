@@ -11,7 +11,7 @@ Background status refreshes pause while the modal or any subview is open. Long l
 | Section | Control | Input | Notes |
 |---|---|---|---|
 | Lights & sound | Lights | `Enter` / `Space` | Toggle `On` / `Off` |
-| Lights & sound | Light color | `Enter` | Hex edit (`#rrggbb`); first digit replaces prefill; writing turns Lights `On` |
+| Lights & sound | Light color | `Enter` / `Space` | Opens RGB palette picker (`Tab` toggles `#RRGGBB` hex); mouse hover/click in grid mode; writing turns Lights `On` |
 | Lights & sound | Notification sound | `Enter` / `Space` | Toggle (`-n 0\|1`) |
 | Lights & sound | Voice prompts | `Enter` / `Space` | Toggle (`-v 0\|1`) |
 | Audio | Volume | `Enter` | Digit edit `0–128`; prefers live device reading |
@@ -32,6 +32,16 @@ Background status refreshes pause while the modal or any subview is open. Long l
 Navigation inside the modal: `↑`/`↓` or `Tab`/`Shift+Tab` move rows, `PgUp`/`PgDn` jump 5 rows, `Home`/`End` jump to ends, and `Esc` closes the modal (or cancels an active edit / returns from a subview).
 
 Unchanged values skip backend writes, and failed writes leave the cache unchanged. Chatmix is shown in Verbose mode (`v`).
+
+## Light Color Picker
+
+<img src="images/tui-color-picker.png" alt="headset-tui interactive RGB light color picker with 8x5 palette grid and live preview swatch" width="760" />
+
+Opened from **Light color** with `Enter` or `Space` (defaults to `#ffffff` when uncached). The popup shows an 8×5 RGB palette: grayscale on row 0, and light, vivid, dark, and deep variants of red, orange, yellow, green, cyan, blue, violet, and magenta on rows 1–4.
+
+- **Grid mode:** navigate with `←`/`→`/`↑`/`↓` (wraps) or `Home`/`End`; hover updates the preview without writing, and left-click selects and applies. `Enter`/`Space` applies, `Tab` switches to hex mode, and `Esc` closes only the popup.
+- **Hex mode:** prefills the highlighted color (`Hex #[rrggbb_]`). Typing a hex digit replaces the prefill; `Backspace` deletes, `Enter` applies a valid 6-digit color, `Tab` returns to the grid, and `Esc` cancels. Mouse events are ignored in hex mode so the buffer and preview stay in sync.
+- **Side effect & `NO_COLOR`:** writing a color also turns Lights `On` (HeadsetControl prioritizes `--light-color` over `-l`). Under `NO_COLOR`, no RGB sequences are emitted and the picker keeps `███`/`▓▓▓` glyphs, the `›` gutter, reverse-video/bold selection, and `[#rrggbb]` preview text.
 
 ## Equalizer Hub
 

@@ -50,11 +50,13 @@ quit = "q"
 - **Key Help (`?`):** shows fixed shortcuts and active bindings; scrolls on short terminals. Close with `Esc`, `?`, or `Enter`.
 - **Headset Picker (`p`):** lists reported devices with `*` on the active headset, `[vid:pid]`, battery state, and `[mock]` in `--test` mode. Selecting a device updates `device` in `config.toml` while keeping other settings intact (`--device` still overrides for a single run). If the config is unreadable or invalid, it is left untouched and the switch applies for the current session only.
 
-## Terminal Size & Colors
+## Terminal Size, Dynamic Footer & Colors
 
 - Minimum terminal size is `40x12`; smaller windows show `Terminal too small — need at least 40x12`.
-- The TUI uses standard ANSI terminal colors through a semantic theme (accent, heading, muted, read-only, error/success/warning, axis, and an Okabe-Ito-inspired 6-color equalizer band palette) so it works on both light and dark themes.
-- Set `NO_COLOR=1` (any non-empty value) to disable all colors while keeping bold, dim, reverse-video, Braille, and `◆` cues.
+- When any modal, popup, or Key Help overlay is open, the main footer is replaced by centered, state-specific dynamic hints reserved below the modal (optional hints drop from the end on narrow/short terminals so essential `Enter`/`Esc` hints stay visible without wrapping bullets).
+- The TUI uses standard ANSI terminal colors through a semantic theme (accent, heading, muted, read-only, error/success/warning, axis, and an Okabe-Ito-inspired 6-color equalizer band palette) so it works on both light and dark themes. Only the light color picker emits explicit RGB colors.
+- Set `NO_COLOR=1` (any non-empty value) to disable all colors while keeping bold, dim, reverse-video, Braille, `◆`, and picker swatch glyph cues.
+- Terminal mouse capture is enabled while the TUI runs (used by the light color picker grid mode) and restored before raw-mode and alternate-screen cleanup on exit.
 
 ## Per-Device State Cache
 

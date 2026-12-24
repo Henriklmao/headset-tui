@@ -18,7 +18,7 @@ Control **sidetone, volume, ANC, custom and parametric equalizers, equalizer pro
 
 <br />
 
-<img src="docs/images/demo.gif" alt="headset-tui in action adjusting sidetone, toggling verbose diagnostics, opening device controls, editing a parametric EQ Braille response curve, and switching to the custom 10-band equalizer" width="880" />
+<img src="docs/images/demo.gif" alt="headset-tui in action adjusting sidetone, toggling verbose diagnostics, opening device controls, picking an RGB light color, editing a parametric EQ Braille response curve, and switching to the custom 10-band equalizer" width="880" />
 
 </div>
 
@@ -29,7 +29,7 @@ Works with USB and wireless gaming headsets supported by [HeadsetControl](https:
 ## Features
 
 - **Real-time sidetone gauge (`0–128`)** — smooth debounced writes with 5 configurable presets (`1`–`5`).
-- **Capability-aware device controls (`m`)** — lights, hex light color, notification sound, voice prompts, volume, volume limiter, ANC modes, mic volume, noise filter, rotate-to-mute, mute LED, inactive timer, Bluetooth settings, ANC startup/button modes, and read-only mic status. Unsupported controls stay hidden.
+- **Capability-aware device controls (`m`)** — lights, interactive RGB light color picker (palette + `#RRGGBB` hex, keyboard & mouse), notification sound, voice prompts, volume, volume limiter, ANC modes, mic volume, noise filter, rotate-to-mute, mute LED, inactive timer, Bluetooth settings, ANC startup/button modes, and read-only mic status. Unsupported controls stay hidden.
 - **Custom & parametric equalizers** — 10-band bar chart and structured RBJ biquad parametric editor with a live Unicode Braille frequency response curve.
 - **Saved equalizer profiles (`F5`/`F6`, CLI)** — per-device profiles stored in `profiles.toml`, with `--list-eq-profiles` and `--eq-profile <name>` for scripts.
 - **Multi-device support (`p`, `--device`)** — switch headsets interactively or pin a USB `VID:PID`.
@@ -68,17 +68,27 @@ Works with USB and wireless gaming headsets supported by [HeadsetControl](https:
   </tr>
   <tr>
     <td width="50%" align="center">
+      <strong>Light Color Picker</strong><br />
+      <img src="docs/images/tui-color-picker.png" alt="headset-tui interactive RGB light color picker showing an 8x5 palette grid, live hex preview swatch, and mouse support" />
+    </td>
+    <td width="50%" align="center">
       <strong>Verbose Status (<code>v</code>)</strong><br />
       <img src="docs/images/tui-verbose.png" alt="headset-tui verbose status panel showing battery voltage, sidetone source, Chatmix, and wrapped capabilities" />
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <strong>Configuration (<code>c</code>)</strong><br />
       <img src="docs/images/tui-config.png" alt="headset-tui configuration modal for default sidetone, presets, and keybindings" />
     </td>
+    <td width="50%" align="center">
+      <strong>Key Help (<code>?</code>)</strong><br />
+      <img src="docs/images/tui-help.png" alt="headset-tui dynamic key help overlay listing fixed shortcuts and configured bindings" />
+    </td>
   </tr>
 </table>
 
-See [Key Help](docs/images/tui-help.png) and [Headset Picker](docs/images/tui-picker.png) as well.
+See [Headset Picker](docs/images/tui-picker.png) as well.
 
 ## Requirements
 
