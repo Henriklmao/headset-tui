@@ -24,15 +24,14 @@ const EDITOR_INPUT_FOOTER: &str = "Enter confirm • Esc cancel input";
 const EDITOR_INPUT_DETAIL: &str = "Numeric edit • digits . -";
 const MAX_EDITOR_FOOTER_ROWS: usize = 3;
 
-const CUSTOM_FOOTER_DETAILS: [&str; 8] = [
+const CUSTOM_FOOTER_DETAILS: [&str; 7] = [
     "←/→ band",
     "↑/↓ gain",
     "PgUp/PgDn ±5",
     "Home/End",
     "Enter edit gain",
     "r/R reset",
-    "F5 save profile",
-    "F6 load profile",
+    "F5/F6 profiles",
 ];
 
 const EQ_FREQUENCY_MIN: f64 = 20.0;
@@ -50,7 +49,7 @@ const RESPONSE_CHART_MAX_ROWS: usize = 8;
 /// vertical subcell (top to bottom) within one 2x4 cell.
 const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-const PARAMETRIC_FOOTER_DETAILS: [&str; 12] = [
+const PARAMETRIC_FOOTER_DETAILS: [&str; 11] = [
     "←/→ band",
     "Tab/ShiftTab field",
     "↑/↓ adjust",
@@ -61,8 +60,7 @@ const PARAMETRIC_FOOTER_DETAILS: [&str; 12] = [
     "a add",
     "d del",
     "s sort",
-    "F5 save profile",
-    "F6 load profile",
+    "F5/F6 profiles",
 ];
 
 /// Build prioritized editor footer lines within `budget` rows.
@@ -2622,6 +2620,54 @@ mod tests {
             assert!(
                 rendered.contains(label),
                 "missing {label:?} for {freq} Hz:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn equalizer_editors_wide_footer_shows_profile_shortcuts() {
+        let custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        for (width, height) in [(120u16, 24u16), (200, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5/F6 profiles"),
+                "{width}x{height} missing profile shortcut hint:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5") && rendered.contains("F6"),
+                "{rendered}"
+            );
+        }
+
+        let param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        for (width, height) in [(120u16, 24u16), (200, 24)] {
+            let rendered = render_with_device(&state(), &param, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5/F6 profiles"),
+                "{width}x{height} missing profile shortcut hint:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5") && rendered.contains("F6"),
+                "{rendered}"
             );
         }
     }

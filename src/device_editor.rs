@@ -21,7 +21,7 @@ use crate::equalizer::{
 };
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crate::input::PAGE_STEP;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
 
 /// Default shown for Bluetooth call volume when the cache has no value.
@@ -56,6 +56,16 @@ pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc aga
 
 /// Maximum number of undo snapshots kept per equalizer editor.
 pub const UNDO_HISTORY_LIMIT: usize = 16;
+
+fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
+}
 
 /// Inline prompt used while saving an equalizer profile with `F5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1433,7 +1443,7 @@ impl DeviceEditor {
             None => return,
         };
         match action {
-            ProfileOverlayAction::Continue => {}
+            ProfileOverlayAction::Continue => self.message = None,
             ProfileOverlayAction::Close => {
                 editor.profile_overlay = None;
                 self.message = None;
@@ -1476,7 +1486,7 @@ impl DeviceEditor {
             None => return,
         };
         match action {
-            ProfileOverlayAction::Continue => {}
+            ProfileOverlayAction::Continue => self.message = None,
             ProfileOverlayAction::Close => {
                 editor.profile_overlay = None;
                 self.message = None;
@@ -2357,12 +2367,16 @@ impl DeviceEditor {
         }
 
         if editor.profile_prompt.is_some() {
-            self.handle_custom_profile_prompt_key(&mut editor, key.code);
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_custom_profile_prompt_key(&mut editor, key.code);
+            }
             self.view = DeviceView::EqualizerCurve(editor);
             return DeviceOutcome::Continue;
         }
         if editor.profile_overlay.is_some() {
-            self.handle_custom_profile_overlay_key(&mut editor, key.code);
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_custom_profile_overlay_key(&mut editor, key.code);
+            }
             self.view = DeviceView::EqualizerCurve(editor);
             return DeviceOutcome::Continue;
         }
@@ -2529,9 +2543,13 @@ impl DeviceEditor {
                 _ => {}
             }
         } else if editor.profile_prompt.is_some() {
-            self.handle_parametric_profile_prompt_key(&mut editor, key.code);
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_parametric_profile_prompt_key(&mut editor, key.code);
+            }
         } else if editor.profile_overlay.is_some() {
-            self.handle_parametric_profile_overlay_key(&mut editor, key.code);
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_parametric_profile_overlay_key(&mut editor, key.code);
+            }
         } else {
             match key.code {
                 KeyCode::Esc => {
@@ -7735,6 +7753,10 @@ bands = []
         assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
         assert!(!custom.is_dirty());
 
+        // Navigation clears the stale load error.
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(editor.message, None);
+        editor.handle_key(press(KeyCode::Down));
         editor.handle_key(press(KeyCode::Down));
         editor.handle_key(press(KeyCode::Enter));
         let message = editor.message.as_deref().unwrap();
@@ -7746,12 +7768,118 @@ bands = []
         assert!(custom.profile_overlay().is_some());
         assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
 
+        // Opening and cancelling delete confirmation also clears the message.
+        editor.handle_key(press(KeyCode::Char('d')));
+        assert_eq!(editor.message, None);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            custom.profile_overlay().unwrap().delete_confirm(),
+            Some("Vocal")
+        );
+        editor.handle_key(press(KeyCode::Char('n')));
+        assert_eq!(editor.message, None);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().delete_confirm(), None);
+
         editor.handle_key(press(KeyCode::Esc));
         let DeviceView::EqualizerCurve(custom) = editor.view() else {
             unreachable!();
         };
         assert!(custom.profile_overlay().is_none());
         assert_eq!(editor.message, None);
+    }
+
+    #[test]
+    fn profile_prompt_and_overlay_ignore_shortcut_modifiers_in_both_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = saved_profiles(&[
+            ("Bass", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            (
+                "Vocal",
+                EqProfile::Parametric(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]),
+            ),
+        ]);
+        let (mut custom, _) = open_custom_with_profiles(dir.path(), profiles.clone());
+        custom.handle_key(press(KeyCode::F(5)));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert_eq!(editor.profile_prompt().unwrap().text(), "Profile name: [_]");
+        type_profile_name(&mut custom, "Bass");
+        custom.handle_key(press(KeyCode::Enter));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert!(matches!(
+            editor.profile_prompt(),
+            Some(ProfilePrompt::ConfirmOverwrite { name }) if name == "Bass"
+        ));
+        custom.handle_key(press(KeyCode::Char('n')));
+        custom.handle_key(press(KeyCode::F(6)));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert!(editor.profile_overlay().is_some());
+        assert_eq!(editor.profile_overlay().unwrap().delete_confirm(), None);
+        custom.handle_key(press(KeyCode::Char('d')));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            editor.profile_overlay().unwrap().delete_confirm(),
+            Some("Bass")
+        );
+        assert_eq!(custom.profile_count(), 2);
+        custom.handle_key(press(KeyCode::Char('n')));
+
+        let mut par = eq_editor(&["parametric equalizer"]);
+        par.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        par.configure_profiles("1038:12ad", &dir.path().join("param-profiles.toml"));
+        par.set_profiles("1038:12ad", profiles);
+        open_parametric(&mut par);
+        par.handle_key(press(KeyCode::F(5)));
+        par.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert_eq!(editor.profile_prompt().unwrap().text(), "Profile name: [_]");
+        type_profile_name(&mut par, "Vocal");
+        par.handle_key(press(KeyCode::Enter));
+        par.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert!(matches!(
+            editor.profile_prompt(),
+            Some(ProfilePrompt::ConfirmOverwrite { name }) if name == "Vocal"
+        ));
+        par.handle_key(press(KeyCode::Char('n')));
+        par.handle_key(press(KeyCode::F(6)));
+        par.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert!(editor.profile_overlay().is_some());
+        assert_eq!(editor.profile_overlay().unwrap().delete_confirm(), None);
+        par.handle_key(press(KeyCode::Char('d')));
+        par.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            editor.profile_overlay().unwrap().delete_confirm(),
+            Some("Bass")
+        );
+        assert_eq!(par.profile_count(), 2);
+        par.handle_key(press(KeyCode::Char('n')));
     }
 
     #[test]
