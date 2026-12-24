@@ -11,7 +11,7 @@ use crate::app::{
     BT_CALL_VOLUME_MAX, DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME,
     INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState, device_key,
 };
-use crate::color_picker::{ColorPicker, ColorPickerAction};
+use crate::color_picker::{ColorPicker, ColorPickerAction, ColorPickerLayout};
 use crate::eq_profiles::{
     self, EqProfile, EqProfiles, MAX_PROFILE_NAME_CHARS, validate_custom_profile,
     validate_parametric_profile, validate_profile_name,
@@ -22,7 +22,10 @@ use crate::equalizer::{
 };
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crate::input::PAGE_STEP;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use std::path::{Path, PathBuf};
 
 /// Default shown for Bluetooth call volume when the cache has no value.
@@ -2343,6 +2346,48 @@ impl DeviceEditor {
         }
     }
 
+    /// Route a terminal mouse event to the open light color picker.
+    ///
+    /// `area` is the popup layout area in terminal coordinates. Hover updates
+    /// the highlighted swatch without writing; a left click selects and
+    /// applies the swatch through the same outcome path as Enter/Space.
+    pub(crate) fn handle_picker_mouse(&mut self, mouse: MouseEvent, area: Rect) -> DeviceOutcome {
+        if !self.is_color_picker_open() {
+            return DeviceOutcome::Continue;
+        }
+        let layout = ColorPickerLayout::new(area);
+        let Some((row, col)) = layout.cell_at(mouse.column, mouse.row) else {
+            return DeviceOutcome::Continue;
+        };
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                if let Some(picker) = self.color_picker.as_mut() {
+                    picker.hover_cell(row, col);
+                }
+                DeviceOutcome::Continue
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(picker) = self.color_picker.as_mut() else {
+                    return DeviceOutcome::Continue;
+                };
+                match picker.click_cell(row, col) {
+                    ColorPickerAction::Continue => DeviceOutcome::Continue,
+                    ColorPickerAction::Close => {
+                        self.color_picker = None;
+                        self.message = None;
+                        DeviceOutcome::Continue
+                    }
+                    ColorPickerAction::Apply(color) => {
+                        self.color_picker = None;
+                        self.message = None;
+                        DeviceOutcome::SetLightColor(color)
+                    }
+                }
+            }
+            _ => DeviceOutcome::Continue,
+        }
+    }
+
     fn handle_custom_equalizer_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         let view = std::mem::replace(&mut self.view, DeviceView::List);
         let DeviceView::EqualizerCurve(mut editor) = view else {
@@ -2880,7 +2925,9 @@ fn normalize_f64(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -4477,6 +4524,94 @@ mod tests {
             editor.handle_key(KeyEvent::new(KeyCode::Enter, modifier));
             assert!(editor.is_color_picker_open());
         }
+    }
+
+    #[test]
+    fn picker_mouse_hover_updates_selection_without_writing() {
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        let area = Rect::new(0, 0, 40, 12);
+        let layout = ColorPickerLayout::new(area);
+        let column = layout.grid_x + 1 + 4;
+        let row = layout.grid_y + 2;
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            editor.handle_picker_mouse(mouse, area),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_color_picker_open());
+        assert_eq!(
+            editor.color_picker().unwrap().highlighted_color(),
+            Rgb::new(255, 128, 0)
+        );
+    }
+
+    #[test]
+    fn picker_mouse_left_click_applies_and_ignores_outside_and_other_buttons() {
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        let area = Rect::new(0, 0, 40, 12);
+        let layout = ColorPickerLayout::new(area);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+        let click = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+        ] {
+            assert_eq!(
+                editor.handle_picker_mouse(click(kind, column, row), area),
+                DeviceOutcome::Continue,
+                "{kind:?}"
+            );
+            assert!(editor.is_color_picker_open());
+            assert_eq!(
+                editor.color_picker().unwrap().highlighted_color(),
+                Rgb::new(255, 0, 0)
+            );
+        }
+
+        assert_eq!(
+            editor.handle_picker_mouse(click(MouseEventKind::Down(MouseButton::Left), 0, 0), area),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_color_picker_open());
+
+        assert_eq!(
+            editor.handle_picker_mouse(
+                click(MouseEventKind::Down(MouseButton::Left), column, row),
+                area
+            ),
+            DeviceOutcome::SetLightColor(Rgb::new(255, 0, 0))
+        );
+        assert!(!editor.is_color_picker_open());
+
+        let mut handled = light_color_editor();
+        handled.light_color = Some(Rgb::new(255, 0, 0));
+        open_picker(&mut handled);
+        assert_eq!(
+            handled.handle_picker_mouse(
+                click(MouseEventKind::Down(MouseButton::Left), column, row),
+                area
+            ),
+            DeviceOutcome::Continue
+        );
+        assert!(!handled.is_color_picker_open());
     }
 
     #[test]

@@ -259,6 +259,25 @@ impl ColorPicker {
         }
     }
 
+    /// Update the highlighted swatch on mouse hover without applying it.
+    pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
+        if row < PICKER_ROWS && col < PICKER_COLS {
+            self.row = row;
+            self.col = col;
+        }
+    }
+
+    /// Select a palette cell and return the click apply action.
+    pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
+        if row >= PICKER_ROWS || col >= PICKER_COLS {
+            return ColorPickerAction::Continue;
+        }
+        self.row = row;
+        self.col = col;
+        self.error = None;
+        self.apply(palette_color(row, col))
+    }
+
     fn move_selection(&mut self, code: KeyCode) -> bool {
         match code {
             KeyCode::Left => self.col = (self.col + PICKER_COLS - 1) % PICKER_COLS,
@@ -338,6 +357,8 @@ pub(crate) struct ColorPickerLayout {
     pub(crate) grid_row: u16,
     pub(crate) error_row: u16,
     pub(crate) grid_pad: u16,
+    pub(crate) grid_x: u16,
+    pub(crate) grid_y: u16,
 }
 
 impl ColorPickerLayout {
@@ -359,6 +380,8 @@ impl ColorPickerLayout {
         let grid_row = preview_row.saturating_add(1).saturating_add(mid_gap);
         let error_row = inner.height.saturating_sub(1);
         let grid_pad = inner.width.saturating_sub(PICKER_GRID_WIDTH) / 2;
+        let grid_x = inner.x.saturating_add(grid_pad);
+        let grid_y = inner.y.saturating_add(grid_row);
         Self {
             modal,
             inner,
@@ -366,7 +389,30 @@ impl ColorPickerLayout {
             grid_row,
             error_row,
             grid_pad,
+            grid_x,
+            grid_y,
         }
+    }
+
+    /// Palette `(row, column)` under terminal cell `(column, row)`.
+    pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
+        if row < self.grid_y || row >= grid_bottom {
+            return None;
+        }
+        let cells_start = self.grid_x.saturating_add(1);
+        if column < cells_start {
+            return None;
+        }
+        let offset = column - cells_start;
+        let cells_width = PICKER_GRID_WIDTH.saturating_sub(1);
+        if offset >= cells_width {
+            return None;
+        }
+        let grid_row = usize::from(row - self.grid_y);
+        let column_step = PICKER_GLYPH_WIDTH + PICKER_GAP_WIDTH;
+        let grid_col = (usize::from(offset) / usize::from(column_step)).min(PICKER_COLS - 1);
+        Some((grid_row, grid_col))
     }
 }
 
@@ -637,6 +683,52 @@ mod tests {
         assert_eq!(contrast_color(Rgb::new(255, 255, 0)), Rgb::new(0, 0, 0));
         assert_eq!(contrast_color(Rgb::new(0, 0, 0)), Rgb::new(255, 255, 255));
         assert_eq!(contrast_color(Rgb::new(0, 0, 255)), Rgb::new(255, 255, 255));
+    }
+
+    #[test]
+    fn hover_and_click_cells_update_and_ignore_out_of_bounds() {
+        let mut picker = make_picker(Rgb::new(255, 255, 255));
+        picker.hover_cell(2, 0);
+        assert_eq!((picker.row(), picker.col()), (2, 0));
+        assert_eq!(picker.highlighted_color(), Rgb::new(255, 0, 0));
+        picker.hover_cell(99, 99);
+        assert_eq!((picker.row(), picker.col()), (2, 0));
+
+        assert_eq!(
+            picker.click_cell(2, 0),
+            ColorPickerAction::Apply(Rgb::new(255, 0, 0))
+        );
+        assert_eq!((picker.row(), picker.col()), (2, 0));
+
+        let mut unchanged = make_picker(Rgb::new(255, 255, 255));
+        assert_eq!(unchanged.click_cell(0, 7), ColorPickerAction::Close);
+        assert_eq!(unchanged.click_cell(99, 0), ColorPickerAction::Continue);
+    }
+
+    #[test]
+    fn layout_cell_at_maps_grid_slots_and_ignores_gutter_padding_and_error() {
+        let layout = ColorPickerLayout::new(Rect::new(0, 0, 40, 9));
+        assert_eq!(layout.grid_x, 4);
+        assert_eq!(layout.grid_y, 2);
+        assert_eq!(layout.cell_at(0, 2), None);
+        assert_eq!(layout.cell_at(4, 2), None, "gutter is not a swatch");
+        assert_eq!(layout.cell_at(5, 2), Some((0, 0)));
+        assert_eq!(
+            layout.cell_at(8, 2),
+            Some((0, 0)),
+            "gap belongs to the previous slot"
+        );
+        assert_eq!(layout.cell_at(9, 2), Some((0, 1)));
+        assert_eq!(layout.cell_at(35, 2), Some((0, 7)));
+        assert_eq!(layout.cell_at(36, 2), None, "right padding is not a swatch");
+        assert_eq!(layout.cell_at(5, 6), Some((4, 0)));
+        assert_eq!(layout.cell_at(5, 7), None, "error row is not a swatch");
+        assert_eq!(layout.cell_at(5, 8), None, "error row is not a swatch");
+        assert_eq!(layout.cell_at(5, 1), None, "preview row is not a swatch");
+
+        let tall = ColorPickerLayout::new(Rect::new(0, 0, 120, 21));
+        let hit = tall.cell_at(tall.grid_x + 1 + 4 + 2, tall.grid_y + 3);
+        assert_eq!(hit, Some((3, 1)));
     }
 
     #[test]

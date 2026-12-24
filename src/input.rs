@@ -1,6 +1,6 @@
 use crate::config::{KeyConfig, KeyField};
 use crate::keybinding::{KeyBinding, SpecialKey, normalise_char};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,20 +41,32 @@ impl KeyField {
     }
 }
 
-/// Poll the terminal for up to 100 ms and return a raw key event.
+/// One raw terminal input event relevant to the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+}
+
+fn input_event_from(event: Event) -> Option<InputEvent> {
+    match event {
+        Event::Key(key) => Some(InputEvent::Key(key)),
+        Event::Mouse(mouse) => Some(InputEvent::Mouse(mouse)),
+        _ => None,
+    }
+}
+
+/// Poll the terminal for up to `timeout` and return a raw key or mouse event.
 ///
-/// The configuration modal needs the raw event, while the main screen maps it
-/// to an [`Action`] with [`key_to_action`].
-/// Poll the terminal for up to `timeout` and return a raw key event.
-pub fn poll_key(timeout: Duration) -> Option<KeyEvent> {
+/// Resize and other terminal events are ignored. The configuration modal and
+/// device controls need raw events, while the main screen maps keys to an
+/// [`Action`] with [`key_to_action`].
+pub fn poll_event(timeout: Duration) -> Option<InputEvent> {
     if !event::poll(timeout).unwrap_or(false) {
         return None;
     }
 
-    match event::read() {
-        Ok(Event::Key(key)) => Some(key),
-        _ => None,
-    }
+    input_event_from(event::read().ok()?)
 }
 
 fn has_unsupported_modifiers(modifiers: KeyModifiers) -> bool {
@@ -842,6 +854,30 @@ mod tests {
         };
 
         assert_eq!(key_to_action(repeat, &keys), Action::DecBy1);
+    }
+
+    #[test]
+    fn input_events_keep_keys_and_mouse_and_ignore_other_terminal_events() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let key_event = key(KeyCode::Enter);
+        assert_eq!(
+            input_event_from(Event::Key(key_event)),
+            Some(InputEvent::Key(key_event))
+        );
+        let mouse_event = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            input_event_from(Event::Mouse(mouse_event)),
+            Some(InputEvent::Mouse(mouse_event))
+        );
+        assert_eq!(input_event_from(Event::Resize(80, 24)), None);
+        assert_eq!(input_event_from(Event::FocusGained), None);
+        assert_eq!(input_event_from(Event::FocusLost), None);
     }
 
     #[test]
