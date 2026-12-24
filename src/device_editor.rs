@@ -37,6 +37,9 @@ pub const PARAMETRIC_FREQ_MAX: u16 = 20_000;
 pub const PARAMETRIC_Q_MIN: f64 = 0.1;
 pub const PARAMETRIC_Q_MAX: f64 = 20.0;
 
+/// Warning shown when leaving an equalizer editor with unsaved changes.
+pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc again to discard";
+
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRow {
@@ -260,11 +263,28 @@ pub struct CustomEqEditor {
     pub info: EqualizerInfo,
     pub bands: Vec<f64>,
     selected: usize,
+    original: Vec<f64>,
+    discard_warned: bool,
 }
 
 impl CustomEqEditor {
+    fn new(info: EqualizerInfo, bands: Vec<f64>) -> Self {
+        Self {
+            info,
+            original: bands.clone(),
+            bands,
+            selected: 0,
+            discard_warned: false,
+        }
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
+    }
+
+    /// Whether the draft differs from the values loaded when the editor opened.
+    pub fn is_dirty(&self) -> bool {
+        self.bands != self.original
     }
 }
 
@@ -330,11 +350,30 @@ pub struct ParametricEditor {
     selected_band: usize,
     selected_field: usize,
     input: Option<NumericInput>,
+    original: Vec<ParametricBand>,
+    discard_warned: bool,
 }
 
 impl ParametricEditor {
+    fn new(info: Option<EqualizerInfo>, bands: Vec<ParametricBand>) -> Self {
+        Self {
+            info,
+            original: bands.clone(),
+            bands,
+            selected_band: 0,
+            selected_field: 0,
+            input: None,
+            discard_warned: false,
+        }
+    }
+
     pub fn selected_band(&self) -> usize {
         self.selected_band
+    }
+
+    /// Whether the draft differs from the bands loaded when the editor opened.
+    pub fn is_dirty(&self) -> bool {
+        self.bands != self.original
     }
 
     pub fn selected_field(&self) -> ParametricField {
@@ -1028,11 +1067,7 @@ impl DeviceEditor {
             let value = source.get(index).copied().unwrap_or(baseline);
             bands.push(info.clamp_gain(value));
         }
-        self.view = DeviceView::EqualizerCurve(CustomEqEditor {
-            info,
-            bands,
-            selected: 0,
-        });
+        self.view = DeviceView::EqualizerCurve(CustomEqEditor::new(info, bands));
         self.message = None;
     }
 
@@ -1042,13 +1077,7 @@ impl DeviceEditor {
             .clone()
             .filter(|bands| !bands.is_empty())
             .unwrap_or_else(|| vec![default_parametric_band(self.equalizer_info.as_ref())]);
-        self.view = DeviceView::Parametric(ParametricEditor {
-            info: self.equalizer_info,
-            bands,
-            selected_band: 0,
-            selected_field: 0,
-            input: None,
-        });
+        self.view = DeviceView::Parametric(ParametricEditor::new(self.equalizer_info, bands));
         self.message = None;
     }
 
@@ -1476,10 +1505,27 @@ impl DeviceEditor {
         let DeviceView::EqualizerCurve(mut editor) = view else {
             return DeviceOutcome::Continue;
         };
+        if key.code != KeyCode::Esc && editor.discard_warned {
+            editor.discard_warned = false;
+            if self.message.as_deref() == Some(UNSAVED_CHANGES_WARNING) {
+                self.message = None;
+            }
+        }
 
         match key.code {
             KeyCode::Esc => {
-                self.message = None;
+                if !editor.is_dirty() {
+                    editor.discard_warned = false;
+                    self.message = None;
+                } else if editor.discard_warned {
+                    editor.discard_warned = false;
+                    self.message = None;
+                    return DeviceOutcome::Continue;
+                } else {
+                    editor.discard_warned = true;
+                    self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+                    self.view = DeviceView::EqualizerCurve(editor);
+                }
                 DeviceOutcome::Continue
             }
             KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
@@ -1549,6 +1595,12 @@ impl DeviceEditor {
         let DeviceView::Parametric(mut editor) = view else {
             return DeviceOutcome::Continue;
         };
+        if key.code != KeyCode::Esc && editor.discard_warned {
+            editor.discard_warned = false;
+            if self.message.as_deref() == Some(UNSAVED_CHANGES_WARNING) {
+                self.message = None;
+            }
+        }
 
         let mut outcome = DeviceOutcome::Continue;
         let mut keep_view = true;
@@ -1571,6 +1623,7 @@ impl DeviceEditor {
                 },
                 KeyCode::Esc => {
                     editor.input = None;
+                    editor.discard_warned = false;
                     self.message = None;
                 }
                 _ => {}
@@ -1578,8 +1631,14 @@ impl DeviceEditor {
         } else {
             match key.code {
                 KeyCode::Esc => {
-                    self.message = None;
-                    keep_view = false;
+                    if !editor.is_dirty() || editor.discard_warned {
+                        editor.discard_warned = false;
+                        self.message = None;
+                        keep_view = false;
+                    } else {
+                        editor.discard_warned = true;
+                        self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+                    }
                 }
                 KeyCode::F(2) => {
                     match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
@@ -4117,8 +4176,14 @@ mod tests {
         };
         assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
 
-        // Esc discards session edits and returns to the list.
+        // Esc warns once and discards on the second press.
         editor.handle_key(press(KeyCode::Up));
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
         assert_eq!(
             editor.handle_key(press(KeyCode::Esc)),
             DeviceOutcome::Continue
@@ -4126,6 +4191,7 @@ mod tests {
         assert_eq!(editor.view(), &DeviceView::List);
         assert_eq!(editor.equalizer_curve, Some(vec![1.0, 0.0, 0.0]));
         assert_eq!(editor.selected_row(), Some(DeviceRow::Equalizer));
+        assert_eq!(editor.message, None);
         assert_eq!(editor.handle_key(press(KeyCode::Esc)), DeviceOutcome::Close);
     }
 
@@ -4541,10 +4607,16 @@ mod tests {
         assert!(matches!(editor.view(), DeviceView::Parametric(_)));
         assert!(editor.message.as_deref().unwrap().contains("frequency"));
 
-        // Esc discards session edits and returns to the list.
+        // Esc warns once and discards on the second press.
         if let DeviceView::Parametric(param) = &mut editor.view {
             param.bands[0].freq = 500;
         }
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
         assert_eq!(
             editor.handle_key(press(KeyCode::Esc)),
             DeviceOutcome::Continue
@@ -4556,6 +4628,229 @@ mod tests {
             panic!("expected parametric editor");
         };
         assert_eq!(param.bands[0].gain, 0.5);
+    }
+
+    fn open_custom(editor: &mut DeviceEditor) {
+        let row_index = editor
+            .rows()
+            .iter()
+            .position(|row| *row == DeviceRow::Equalizer)
+            .expect("equalizer row");
+        editor.selected = row_index;
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Enter));
+    }
+
+    #[test]
+    fn equalizer_editors_track_dirty_state_and_ignore_selection_changes() {
+        let mut custom = eq_editor(&["equalizer"]);
+        open_custom(&mut custom);
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!editor.is_dirty());
+
+        // Selection and navigation do not mark the draft as modified.
+        custom.handle_key(press(KeyCode::Left));
+        custom.handle_key(press(KeyCode::Right));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!editor.is_dirty());
+
+        custom.handle_key(press(KeyCode::Up));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(editor.is_dirty());
+        custom.handle_key(press(KeyCode::Down));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!editor.is_dirty());
+        custom.handle_key(press(KeyCode::Char('R')));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!editor.is_dirty(), "resetting unchanged bands stays clean");
+
+        let mut param = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut param);
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(!editor.is_dirty());
+        param.handle_key(press(KeyCode::Down));
+        param.handle_key(press(KeyCode::Right));
+        param.handle_key(press(KeyCode::Left));
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(!editor.is_dirty());
+
+        // Moving to Gain and adjusting marks the draft dirty, and the reverse
+        // adjustment returns it to clean.
+        param.handle_key(press(KeyCode::Right));
+        param.handle_key(press(KeyCode::Char('+')));
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(editor.is_dirty());
+        param.handle_key(press(KeyCode::Char('-')));
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(!editor.is_dirty());
+
+        // Opening and cancelling numeric input without a change keeps it clean.
+        param.handle_key(press(KeyCode::Enter));
+        param.handle_key(press(KeyCode::Esc));
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn equalizer_editors_warn_once_before_discarding_unsaved_changes() {
+        for parametric in [false, true] {
+            let mut editor = eq_editor(&[if parametric {
+                "parametric equalizer"
+            } else {
+                "equalizer"
+            }]);
+            if parametric {
+                open_parametric(&mut editor);
+            } else {
+                open_custom(&mut editor);
+            }
+
+            // Clean drafts close immediately without a warning.
+            assert_eq!(
+                editor.handle_key(press(KeyCode::Esc)),
+                DeviceOutcome::Continue
+            );
+            assert_eq!(editor.view(), &DeviceView::List);
+            assert_eq!(editor.message, None);
+
+            if parametric {
+                open_parametric(&mut editor);
+                editor.handle_key(press(KeyCode::Right));
+                editor.handle_key(press(KeyCode::Char('+')));
+            } else {
+                open_custom(&mut editor);
+                editor.handle_key(press(KeyCode::Up));
+            }
+            assert!(matches!(
+                editor.view(),
+                DeviceView::Parametric(_) | DeviceView::EqualizerCurve(_)
+            ));
+
+            // First Esc warns and keeps the draft open.
+            assert_eq!(
+                editor.handle_key(press(KeyCode::Esc)),
+                DeviceOutcome::Continue
+            );
+            assert!(matches!(
+                editor.view(),
+                DeviceView::Parametric(_) | DeviceView::EqualizerCurve(_)
+            ));
+            assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
+
+            // Another key disarms the warning and clears only the warning text.
+            editor.handle_key(press(KeyCode::Up));
+            assert_eq!(editor.message, None);
+            assert!(matches!(
+                editor.view(),
+                DeviceView::Parametric(_) | DeviceView::EqualizerCurve(_)
+            ));
+
+            // A single Esc warns again instead of discarding.
+            assert_eq!(
+                editor.handle_key(press(KeyCode::Esc)),
+                DeviceOutcome::Continue
+            );
+            assert!(matches!(
+                editor.view(),
+                DeviceView::Parametric(_) | DeviceView::EqualizerCurve(_)
+            ));
+            assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
+
+            // The second Esc while armed discards and returns to the list.
+            assert_eq!(
+                editor.handle_key(press(KeyCode::Esc)),
+                DeviceOutcome::Continue
+            );
+            assert_eq!(editor.view(), &DeviceView::List);
+            assert_eq!(editor.message, None);
+        }
+    }
+
+    #[test]
+    fn parametric_numeric_input_escape_cancels_without_discard_warning() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Char('+')));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(param.is_editing());
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(!param.is_editing());
+        assert!(param.is_dirty());
+        assert_eq!(editor.message, None);
+
+        // Now that input is closed, Esc warns before discarding the draft.
+        editor.handle_key(press(KeyCode::Esc));
+        assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
+        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        editor.handle_key(press(KeyCode::Esc));
+        assert_eq!(editor.view(), &DeviceView::List);
+    }
+
+    #[test]
+    fn failed_f2_keeps_eq_draft_dirty_and_error_visible() {
+        let mut custom = eq_editor(&["equalizer"]);
+        open_custom(&mut custom);
+        custom.handle_key(press(KeyCode::Up));
+        if let DeviceView::EqualizerCurve(editor) = custom.view_mut() {
+            editor.bands[1] = f64::NAN;
+        }
+        assert_eq!(
+            custom.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            panic!("expected custom editor to stay open");
+        };
+        assert!(editor.is_dirty());
+        assert!(custom.message.as_deref().unwrap().contains("finite"));
+
+        let mut param = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut param);
+        param.handle_key(press(KeyCode::Right));
+        param.handle_key(press(KeyCode::Char('+')));
+        if let DeviceView::Parametric(editor) = param.view_mut() {
+            editor.bands[0].freq = 0;
+        }
+        assert_eq!(
+            param.handle_key(press(KeyCode::F(2))),
+            DeviceOutcome::Continue
+        );
+        let DeviceView::Parametric(editor) = param.view() else {
+            panic!("expected parametric editor to stay open");
+        };
+        assert!(editor.is_dirty());
+        assert!(param.message.as_deref().unwrap().contains("frequency"));
     }
 
     #[test]

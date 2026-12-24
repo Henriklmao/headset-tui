@@ -18,6 +18,29 @@ fn format_eq_number(value: f64) -> String {
     }
 }
 
+/// Add the modified marker to an editor header, preferring `modified` when
+/// it fits and falling back to a `*` suffix on narrow terminals.
+fn equalizer_header(wide: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
+    let mut text = if wide.chars().count() > width {
+        narrow.unwrap_or(wide)
+    } else {
+        wide
+    };
+    if dirty {
+        let with_word = format!("{text} · modified");
+        if with_word.chars().count() <= width {
+            text = with_word;
+        } else if format!("{text} *").chars().count() <= width {
+            text = format!("{text} *");
+        } else {
+            let suffix = " *";
+            let budget = width.saturating_sub(suffix.chars().count());
+            text = format!("{}{suffix}", text.chars().take(budget).collect::<String>());
+        }
+    }
+    text
+}
+
 /// Palette slot used for each parametric field, keeping field focus colors
 /// aligned with the semantic band palette.
 fn parametric_field_index(field: ParametricField) -> usize {
@@ -364,24 +387,24 @@ pub(super) fn custom_equalizer_lines(
     let selected = custom.selected().min(total.saturating_sub(1));
     let inner_width = usize::from(inner.width);
     let mut lines = Vec::new();
-    let header = format!(
-        "{} bands · step {} dB · range {}..{}",
-        info.bands,
-        format_eq_number(info.step),
-        format_eq_number(info.min),
-        format_eq_number(info.max)
-    );
-    let header = if header.chars().count() > inner_width {
+    let header = equalizer_header(
         format!(
+            "{} bands · step {} dB · range {}..{}",
+            info.bands,
+            format_eq_number(info.step),
+            format_eq_number(info.min),
+            format_eq_number(info.max)
+        ),
+        Some(format!(
             "{} bands · {}..{} dB · step {}",
             info.bands,
             format_eq_number(info.min),
             format_eq_number(info.max),
             format_eq_number(info.step)
-        )
-    } else {
-        header
-    };
+        )),
+        custom.is_dirty(),
+        inner_width,
+    );
     lines.push(Line::from(Span::styled(header, theme.muted())));
 
     if total == 0 {
@@ -477,15 +500,18 @@ pub(super) fn parametric_equalizer_lines(
     let footer_rows = wrap_message(first_footer, inner_width).len()
         + wrap_message(second_footer, inner_width).len();
     let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled(
+    let header = equalizer_header(
         format!(
             "{} bands · gain {}..{} dB",
             total,
             format_eq_number(min),
             format_eq_number(max)
         ),
-        theme.muted(),
-    )));
+        None,
+        param.is_dirty(),
+        inner_width,
+    );
+    lines.push(Line::from(Span::styled(header, theme.muted())));
 
     if total == 0 {
         lines.push(Line::from(Span::styled(
@@ -806,6 +832,55 @@ mod tests {
         assert!(
             rendered.contains("Esc back") || rendered.contains("Esc"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn equalizer_editor_headers_mark_modified_drafts() {
+        let info = crate::equalizer::EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let mut custom = custom_editor_with_curve(vec![0.0, 0.0, 0.0], Some(info));
+        let clean = render_with_device(&state(), &custom, WIDTH, HEIGHT);
+        assert!(!clean.contains("modified"), "{clean}");
+        assert!(!clean.contains(" *"), "{clean}");
+
+        custom.handle_key(key(KeyCode::Up));
+        let dirty = render_with_device(&state(), &custom, WIDTH, HEIGHT);
+        assert!(dirty.contains(" · modified"), "{dirty}");
+        let narrow = render_with_device(&state(), &custom, 40, 16);
+        assert!(narrow.contains(" *"), "{narrow}");
+        assert!(!narrow.contains("modified"), "{narrow}");
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 40),
+            "{narrow}"
+        );
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(info);
+        param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Enter));
+        let clean = render_with_device(&state(), &param, WIDTH, HEIGHT);
+        assert!(!clean.contains("modified"), "{clean}");
+        assert!(!clean.contains(" *"), "{clean}");
+
+        param.handle_key(key(KeyCode::Right));
+        param.handle_key(key(KeyCode::Char('+')));
+        let dirty = render_with_device(&state(), &param, WIDTH, HEIGHT);
+        assert!(
+            dirty.contains("1 bands · gain -12..12 dB · modified"),
+            "{dirty}"
+        );
+        let narrow = render_with_device(&state(), &param, 40, 16);
+        assert!(narrow.contains(" *"), "{narrow}");
+        assert!(!narrow.contains("modified"), "{narrow}");
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 40),
+            "{narrow}"
         );
     }
 
