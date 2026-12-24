@@ -259,17 +259,22 @@ impl ColorPicker {
         }
     }
 
-    /// Update the highlighted swatch on mouse hover without applying it.
+    /// Update the highlighted swatch on grid-mode mouse hover without
+    /// applying it; hex mode ignores mouse events.
     pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
+        if self.is_hex_mode() {
+            return;
+        }
         if row < PICKER_ROWS && col < PICKER_COLS {
             self.row = row;
             self.col = col;
         }
     }
 
-    /// Select a palette cell and return the click apply action.
+    /// Select a grid palette cell and return the click apply action; hex mode
+    /// ignores mouse events.
     pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
-        if row >= PICKER_ROWS || col >= PICKER_COLS {
+        if self.is_hex_mode() || row >= PICKER_ROWS || col >= PICKER_COLS {
             return ColorPickerAction::Continue;
         }
         self.row = row;
@@ -716,6 +721,27 @@ mod tests {
         let mut unchanged = make_picker(Rgb::new(255, 255, 255));
         assert_eq!(unchanged.click_cell(0, 7), ColorPickerAction::Close);
         assert_eq!(unchanged.click_cell(99, 0), ColorPickerAction::Continue);
+    }
+
+    #[test]
+    fn hover_and_click_ignore_hex_mode_buffers() {
+        let mut picker = make_picker(Rgb::new(255, 255, 255));
+        picker.handle_key_code(KeyCode::Tab);
+        for character in ['1', '2', '3'] {
+            picker.handle_key_code(KeyCode::Char(character));
+        }
+        assert_eq!((picker.row(), picker.col()), (0, 7));
+        picker.hover_cell(2, 0);
+        assert_eq!(
+            picker.click_cell(2, 0),
+            ColorPickerAction::Continue,
+            "hex mode must not apply a palette cell"
+        );
+        assert_eq!((picker.row(), picker.col()), (0, 7));
+        assert!(picker.is_hex_mode());
+        assert_eq!(picker.hex_buffer(), "123");
+        assert_eq!(picker.hex_preview(), None);
+        assert_eq!(picker.error(), None);
     }
 
     #[test]
