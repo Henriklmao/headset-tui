@@ -846,6 +846,27 @@ impl EventLoop {
         false
     }
 
+    /// Process one mouse event, then run the normal idle tick fallback.
+    ///
+    /// Continuous mouse motion is delivered while mouse capture is active.
+    /// Routing it through the same `handle_key(None)` path keeps debounced
+    /// sidetone writes and status refreshes alive on the main screen; modal
+    /// overlays return early there and are not refreshed twice.
+    fn handle_mouse_or_idle<H: Backend>(
+        &mut self,
+        mouse: MouseEvent,
+        keys: &mut KeyConfig,
+        state: &mut UiState,
+        headset: &mut H,
+        paths: &CachePaths<'_>,
+        device_states: &mut app::DeviceStates,
+    ) -> bool {
+        if self.handle_mouse(mouse, state, headset, paths, device_states) {
+            return true;
+        }
+        self.handle_key(None, keys, state, headset, paths, device_states)
+    }
+
     /// Process one mouse event, routing it to the light color picker when the
     /// device modal has the popup open.
     fn handle_mouse<H: Backend>(
@@ -900,7 +921,7 @@ fn run_app(
                 events.handle_key(Some(key), keys, state, headset, paths, device_states)
             }
             Some(InputEvent::Mouse(mouse)) => {
-                events.handle_mouse(mouse, state, headset, paths, device_states)
+                events.handle_mouse_or_idle(mouse, keys, state, headset, paths, device_states)
             }
             None => events.handle_key(None, keys, state, headset, paths, device_states),
         };
@@ -2240,6 +2261,77 @@ mod tests {
             editor.color_picker().unwrap().highlighted_color(),
             crate::headset::Rgb::new(255, 255, 255)
         );
+    }
+
+    #[test]
+    fn mouse_motion_does_not_starve_idle_writes_and_refreshes() {
+        use crossterm::event::MouseEventKind;
+
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('d'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 51);
+        assert!(events.writer.has_pending());
+        let old = Instant::now() - Duration::from_secs(5);
+        events.pending_since = Some(old);
+        events.last_change = Some(old);
+        events.last_refresh = Instant::now();
+        assert_eq!(state.battery, None);
+
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(headset.calls(), vec![51]);
+        assert!(!events.writer.has_pending());
+        assert_eq!(state.battery, None);
+
+        events.last_refresh = old;
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.battery, Some(42));
+        assert!(events.last_refresh.elapsed() < Duration::from_secs(1));
+
+        // Modal overlays own the keyboard and must not be double-refreshed by
+        // mouse motion routed through the idle fallback.
+        events.overlay = Overlay::Device(Box::new(DeviceEditor::from_state(&state)));
+        state.battery = None;
+        events.last_refresh = old;
+        let refresh_before = events.last_refresh;
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.battery, None);
+        assert_eq!(events.last_refresh, refresh_before);
     }
 
     #[test]
