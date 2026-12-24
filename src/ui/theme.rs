@@ -30,7 +30,9 @@
 //! keeps only its modifiers. Bold headings/keys, reversed+bold text selection
 //! and bold selected equalizer bars remain, along with `DIM` on read-only
 //! rows, axes and separators; muted hints and labels lose their gray color and
-//! become plain text (they have no modifier cue).
+//! become plain text (they have no modifier cue). RGB color swatches in the
+//! light color picker are also disabled under `NO_COLOR`, keeping only the
+//! preview hex text, block glyphs and selection gutter/modifiers as cues.
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -74,6 +76,11 @@ impl Theme {
     /// modifiers, used when `NO_COLOR` is set and in tests.
     pub const fn no_color() -> Self {
         Self { no_color: true }
+    }
+
+    /// Whether explicit RGB colors are allowed (false under `NO_COLOR`).
+    pub(crate) const fn colors_enabled(&self) -> bool {
+        !self.no_color
     }
 
     fn fg(&self, color: Color) -> Style {
@@ -190,6 +197,14 @@ mod tests {
         assert_eq!(theme.success().add_modifier, Modifier::empty());
         assert_eq!(theme.warning().add_modifier, Modifier::empty());
         assert_eq!(theme.accent().add_modifier, Modifier::empty());
+    }
+
+    #[test]
+    fn colors_enabled_tracks_no_color_state() {
+        assert!(Theme::default().colors_enabled());
+        assert!(Theme::from_no_color(None).colors_enabled());
+        assert!(!Theme::no_color().colors_enabled());
+        assert!(!Theme::from_no_color(Some(std::ffi::OsStr::new("1"))).colors_enabled());
     }
 
     #[test]

@@ -27,7 +27,10 @@ impl ModalFrame {
         let height = desired_height.min(area.height);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
-        let rect = Rect::new(x, y, width, height);
+        Self::from_rect(Rect::new(x, y, width, height), title, theme)
+    }
+
+    pub(super) fn from_rect(rect: Rect, title: impl Into<Line<'static>>, theme: &Theme) -> Self {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)

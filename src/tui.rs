@@ -8,9 +8,9 @@ use crate::device_editor::{DeviceEditor, DeviceOutcome};
 use crate::device_picker::{DevicePicker, PickerOutcome};
 use crate::equalizer::EqualizerMode;
 use crate::headset::{self, DeviceId, Headset, HeadsetControl};
-use crate::input::{self, Action};
+use crate::input::{self, Action, InputEvent};
 use crate::ui::{self, Theme};
-use crossterm::event::KeyEvent;
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyEvent, MouseEvent};
 use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -76,7 +76,7 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -90,12 +90,28 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         &mut device_states,
     );
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // Restore terminal. Disable mouse capture first, then attempt every
+    // remaining cleanup step even if an earlier one fails so raw mode, the
+    // alternate screen and the cursor are restored best-effort.
+    let mut cleanup_error: Option<io::Error> = None;
+    if let Err(err) = execute!(terminal.backend_mut(), DisableMouseCapture) {
+        cleanup_error = Some(err);
+    }
+    if let Err(err) = disable_raw_mode() {
+        cleanup_error.get_or_insert(err);
+    }
+    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
+        cleanup_error.get_or_insert(err);
+    }
+    if let Err(err) = terminal.show_cursor() {
+        cleanup_error.get_or_insert(err);
+    }
 
-    result
+    match (result, cleanup_error) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(err)) => Err(err.into()),
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 /// Cache file paths used by the interactive event loop.
@@ -540,7 +556,8 @@ impl EventLoop {
         self.terminal_size = (area.width, area.height);
         if let Overlay::Help(help) = &mut self.overlay {
             let total = ui::help_overlay_line_count(keys, &state.presets, area.width);
-            let visible = ui::help_visible_lines(total, area.height).max(1);
+            let visible =
+                ui::help_overlay_visible_lines(state, keys, area.width, area.height).max(1);
             let max_scroll = total.saturating_sub(visible);
             help.scroll = help.scroll.min(max_scroll);
         }
@@ -724,7 +741,13 @@ impl EventLoop {
                     } else if let Some(action) = input::help_overlay_scroll(key) {
                         let total =
                             ui::help_overlay_line_count(keys, &state.presets, terminal_width);
-                        let visible = ui::help_visible_lines(total, terminal_height).max(1);
+                        let visible = ui::help_overlay_visible_lines(
+                            state,
+                            keys,
+                            terminal_width,
+                            terminal_height,
+                        )
+                        .max(1);
                         let max_scroll = total.saturating_sub(visible);
                         let current = help.scroll.min(max_scroll);
                         help.scroll = match action {
@@ -834,6 +857,57 @@ impl EventLoop {
 
         false
     }
+
+    /// Process one mouse event, then run the normal idle tick fallback.
+    ///
+    /// Continuous mouse motion is delivered while mouse capture is active.
+    /// Routing it through the same `handle_key(None)` path keeps debounced
+    /// sidetone writes and status refreshes alive on the main screen; modal
+    /// overlays return early there and are not refreshed twice.
+    fn handle_mouse_or_idle<H: Backend>(
+        &mut self,
+        mouse: MouseEvent,
+        keys: &mut KeyConfig,
+        state: &mut UiState,
+        headset: &mut H,
+        paths: &CachePaths<'_>,
+        device_states: &mut app::DeviceStates,
+    ) -> bool {
+        if self.handle_mouse(mouse, state, headset, paths, device_states) {
+            return true;
+        }
+        self.handle_key(None, keys, state, headset, paths, device_states)
+    }
+
+    /// Process one mouse event, routing it to the light color picker when the
+    /// device modal has the popup open.
+    fn handle_mouse<H: Backend>(
+        &mut self,
+        mouse: MouseEvent,
+        state: &mut UiState,
+        headset: &mut H,
+        paths: &CachePaths<'_>,
+        device_states: &mut app::DeviceStates,
+    ) -> bool {
+        let Overlay::Device(active) = &mut self.overlay else {
+            return false;
+        };
+        if !active.is_color_picker_open() {
+            return false;
+        }
+        let (width, height) = self.terminal_size;
+        if width < ui::MIN_TERMINAL_WIDTH || height < ui::MIN_TERMINAL_HEIGHT {
+            return false;
+        }
+        let overlay_area = ui::device_overlay_area(active, state, width, height);
+        let outcome = active.handle_picker_mouse(mouse, overlay_area);
+        let close = handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
+        if close {
+            self.overlay = Overlay::None;
+            self.last_refresh = Instant::now();
+        }
+        false
+    }
 }
 
 fn run_app(
@@ -854,9 +928,17 @@ fn run_app(
         } else {
             Duration::from_millis(100)
         };
-        let key = input::poll_key(poll_timeout);
+        let quit = match input::poll_event(poll_timeout) {
+            Some(InputEvent::Key(key)) => {
+                events.handle_key(Some(key), keys, state, headset, paths, device_states)
+            }
+            Some(InputEvent::Mouse(mouse)) => {
+                events.handle_mouse_or_idle(mouse, keys, state, headset, paths, device_states)
+            }
+            None => events.handle_key(None, keys, state, headset, paths, device_states),
+        };
 
-        if events.handle_key(key, keys, state, headset, paths, device_states) {
+        if quit {
             break;
         }
     }
@@ -1301,7 +1383,9 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        let visible_80_16 = ui::help_overlay_visible_lines(&state, &keys, 80, 16).max(1);
+        let max_scroll_80_16 = 22 - visible_80_16;
+        assert_eq!(scroll(&events), max_scroll_80_16);
         press(
             &mut events,
             key(KeyCode::Down),
@@ -1310,7 +1394,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        assert_eq!(scroll(&events), max_scroll_80_16);
         press(
             &mut events,
             key(KeyCode::PageUp),
@@ -1423,11 +1507,14 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        let visible_80_16 = ui::help_overlay_visible_lines(&state, &keys, 80, 16).max(1);
+        assert_eq!(scroll(&events), 11.min(22 - visible_80_16));
 
-        // At 18 rows the maximum scroll offset is 7; Up must clamp the stale
-        // offset first and move the visible position immediately.
+        // Resizing taller shrinks the maximum scroll offset; Up must clamp the
+        // stale offset first and move the visible position immediately.
         events.terminal_size = (80, 18);
+        let visible_80_18 = ui::help_overlay_visible_lines(&state, &keys, 80, 18).max(1);
+        let max_scroll_80_18 = 22 - visible_80_18;
         press(
             &mut events,
             key(KeyCode::Up),
@@ -1436,7 +1523,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 6);
+        assert_eq!(scroll(&events), max_scroll_80_18 - 1);
 
         press(
             &mut events,
@@ -1446,7 +1533,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 7);
+        assert_eq!(scroll(&events), max_scroll_80_18);
 
         // When every line fits there is no scroll offset left.
         events.terminal_size = (120, 24);
@@ -1470,7 +1557,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        assert_eq!(scroll(&events), 11.min(22 - visible_80_16));
         events.terminal_size = (80, 18);
         press(
             &mut events,
@@ -1891,6 +1978,415 @@ mod tests {
         assert!(!events.writer.has_pending());
         assert!(events.pending_since.is_none());
         assert!(events.last_change.is_none());
+    }
+
+    fn mouse_event(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn picker_overlay(light_color: Option<crate::headset::Rgb>) -> EventLoop {
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.light_color = light_color;
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(editor.is_color_picker_open());
+        let mut events = EventLoop::new(&state);
+        events.terminal_size = (40, 12);
+        events.overlay = Overlay::Device(Box::new(editor));
+        events
+    }
+
+    fn picker_layout(events: &EventLoop) -> crate::color_picker::ColorPickerLayout {
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        let (width, height) = events.terminal_size;
+        let state = state();
+        let area = ui::device_overlay_area(editor, &state, width, height);
+        crate::color_picker::ColorPickerLayout::new(area)
+    }
+
+    #[test]
+    fn picker_mouse_hover_updates_highlight_and_preview_without_writing() {
+        use crossterm::event::MouseEventKind;
+
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        let layout = picker_layout(&events);
+        let column = layout.grid_x + 1 + 4;
+        let row = layout.grid_y + 2;
+        assert!(!events.handle_mouse(
+            mouse_event(MouseEventKind::Moved, column, row),
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+
+        assert!(headset.light_color_calls.borrow().is_empty());
+        assert!(state.device_state.light_color.is_none());
+        assert!(!state.lights_on);
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(editor.is_color_picker_open());
+        assert_eq!(
+            editor.color_picker().unwrap().highlighted_color(),
+            crate::headset::Rgb::new(255, 128, 0)
+        );
+    }
+
+    #[test]
+    fn picker_hex_mode_ignores_mouse_hover_and_click() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Tab)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        let layout = picker_layout(&events);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+        ] {
+            assert!(!events.handle_mouse(
+                mouse_event(kind, column, row),
+                &mut state,
+                &mut headset,
+                &paths,
+                &mut device_states,
+            ));
+        }
+        assert!(headset.light_color_calls.borrow().is_empty());
+        assert!(state.device_state.light_color.is_none());
+        assert!(!state.lights_on);
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(editor.is_color_picker_open());
+        let picker = editor.color_picker().unwrap();
+        assert!(picker.is_hex_mode());
+        assert_eq!(picker.hex_buffer(), "ffffff");
+        assert_eq!(
+            picker.highlighted_color(),
+            crate::headset::Rgb::new(255, 255, 255)
+        );
+    }
+
+    #[test]
+    fn picker_mouse_tracks_state_dependent_footer_geometry() {
+        use crossterm::event::MouseEventKind;
+
+        for (width, height) in [(40u16, 12u16), (50, 24), (55, 24), (60, 24), (62, 24)] {
+            let mut state = state();
+            state.capabilities = vec!["light color".to_string()];
+            let mut headset = MockHeadset::available();
+            let mut device_states = app::DeviceStates::default();
+            let dir = TempDir::new().unwrap();
+            let test_paths = TestPaths::new(dir.path());
+            let paths = test_paths.cache();
+            let mut events = picker_overlay(None);
+            events.terminal_size = (width, height);
+            let layout = picker_layout(&events);
+            let column = layout.grid_x + 1 + 4;
+            let row = layout.grid_y + 2;
+            assert!(!events.handle_mouse(
+                mouse_event(MouseEventKind::Moved, column, row),
+                &mut state,
+                &mut headset,
+                &paths,
+                &mut device_states,
+            ));
+            let Overlay::Device(editor) = &events.overlay else {
+                panic!("expected device overlay");
+            };
+            assert_eq!(
+                editor.color_picker().unwrap().highlighted_color(),
+                crate::headset::Rgb::new(255, 128, 0),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_mouse_left_click_applies_writes_cache_and_turns_lights_on() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        let layout = picker_layout(&events);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+        assert!(!events.handle_mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), column, row),
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+
+        let red = crate::headset::Rgb::new(255, 0, 0);
+        assert_eq!(*headset.light_color_calls.borrow(), vec![red]);
+        assert_eq!(state.device_state.light_color, Some(red));
+        assert!(state.lights_on);
+        assert!(paths.device_state.exists());
+        assert_eq!(
+            device_states
+                .get(state.device_id)
+                .and_then(|entry| entry.light_color),
+            Some(red)
+        );
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(!editor.is_color_picker_open());
+        assert_eq!(editor.light_color, Some(red));
+        assert!(editor.lights_on);
+        assert_eq!(editor.message, None);
+    }
+
+    #[test]
+    fn picker_mouse_click_on_unchanged_color_closes_without_write() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        let layout = picker_layout(&events);
+        // Row 0, column 7 is white, the default displayed color.
+        let column = layout.grid_x + 1 + 7 * 4;
+        let row = layout.grid_y;
+        assert!(!events.handle_mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), column, row),
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+
+        assert!(headset.light_color_calls.borrow().is_empty());
+        assert!(state.device_state.light_color.is_none());
+        assert!(!state.lights_on);
+        assert!(!paths.device_state.exists());
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(!editor.is_color_picker_open());
+        assert_eq!(editor.light_color, None);
+    }
+
+    #[test]
+    fn picker_mouse_ignores_outside_clicks_and_other_buttons() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        let layout = picker_layout(&events);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), 0, 0),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                column,
+                layout.inner.y,
+            ),
+            (MouseEventKind::Down(MouseButton::Left), layout.grid_x, row),
+            (MouseEventKind::Down(MouseButton::Right), column, row),
+            (MouseEventKind::Down(MouseButton::Middle), column, row),
+            (MouseEventKind::Up(MouseButton::Left), column, row),
+            (MouseEventKind::Drag(MouseButton::Left), column, row),
+            (MouseEventKind::ScrollUp, column, row),
+            (MouseEventKind::ScrollDown, column, row),
+            (MouseEventKind::ScrollLeft, column, row),
+            (MouseEventKind::ScrollRight, column, row),
+        ] {
+            assert!(!events.handle_mouse(
+                mouse_event(kind, column, row),
+                &mut state,
+                &mut headset,
+                &paths,
+                &mut device_states,
+            ));
+        }
+
+        assert!(headset.light_color_calls.borrow().is_empty());
+        assert!(state.device_state.light_color.is_none());
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(editor.is_color_picker_open());
+        assert_eq!(
+            editor.color_picker().unwrap().highlighted_color(),
+            crate::headset::Rgb::new(255, 255, 255)
+        );
+    }
+
+    #[test]
+    fn mouse_motion_does_not_starve_idle_writes_and_refreshes() {
+        use crossterm::event::MouseEventKind;
+
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Char('d'))),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.sidetone, 51);
+        assert!(events.writer.has_pending());
+        let old = Instant::now() - Duration::from_secs(5);
+        events.pending_since = Some(old);
+        events.last_change = Some(old);
+        events.last_refresh = Instant::now();
+        assert_eq!(state.battery, None);
+
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(headset.calls(), vec![51]);
+        assert!(!events.writer.has_pending());
+        assert_eq!(state.battery, None);
+
+        events.last_refresh = old;
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.battery, Some(42));
+        assert!(events.last_refresh.elapsed() < Duration::from_secs(1));
+
+        // Modal overlays own the keyboard and must not be double-refreshed by
+        // mouse motion routed through the idle fallback.
+        events.overlay = Overlay::Device(Box::new(DeviceEditor::from_state(&state)));
+        state.battery = None;
+        events.last_refresh = old;
+        let refresh_before = events.last_refresh;
+        assert!(!events.handle_mouse_or_idle(
+            mouse_event(MouseEventKind::Moved, 0, 0),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert_eq!(state.battery, None);
+        assert_eq!(events.last_refresh, refresh_before);
+    }
+
+    #[test]
+    fn mouse_events_are_ignored_without_an_open_picker() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut state = state();
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+        events.terminal_size = (40, 12);
+        let layout = picker_layout(&picker_overlay(None));
+        let click = mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            layout.grid_x + 1,
+            layout.grid_y + 2,
+        );
+
+        assert!(!events.handle_mouse(click, &mut state, &mut headset, &paths, &mut device_states));
+        assert!(matches!(events.overlay, Overlay::None));
+
+        let editor = DeviceEditor::new(
+            "Test Device",
+            vec!["light color".to_string()],
+            None,
+            None,
+            false,
+        );
+        events.overlay = Overlay::Device(Box::new(editor));
+        assert!(!events.handle_mouse(click, &mut state, &mut headset, &paths, &mut device_states));
+        assert!(headset.light_color_calls.borrow().is_empty());
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(!editor.is_color_picker_open());
+
+        events.overlay = Overlay::Config(Box::new(ConfigEditor::new(Config::default())));
+        assert!(!events.handle_mouse(click, &mut state, &mut headset, &paths, &mut device_states));
+        assert!(headset.light_color_calls.borrow().is_empty());
     }
 
     #[test]
