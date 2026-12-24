@@ -863,7 +863,7 @@ fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::device_editor::DeviceView;
+    use crate::device_editor::{DeviceRow, DeviceView};
     use crate::equalizer::{ParametricBand, ParametricKind};
     use crate::headset::mock::MockHeadset;
     use crate::headset::{BatteryState, DeviceSummary};
@@ -1624,6 +1624,11 @@ mod tests {
             editor.handle_key(key(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
         assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
 
         assert!(!handle_device_outcome(
@@ -1635,12 +1640,18 @@ mod tests {
             &mut device_states,
         ));
         assert!(matches!(editor.view(), DeviceView::List));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Equalizer));
         assert_eq!(editor.equalizer_curve, Some(new.clone()));
         assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Custom));
         assert_eq!(*headset.equalizer_calls.borrow(), vec![new.clone()]);
         assert_eq!(state.device_state.equalizer_curve, Some(new));
 
         editor.equalizer_curve = Some(old.clone());
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
         assert_eq!(
             editor.handle_key(key(KeyCode::Enter)),
             DeviceOutcome::Continue
@@ -1684,6 +1695,11 @@ mod tests {
             editor.handle_key(key(KeyCode::Enter)),
             DeviceOutcome::Continue
         );
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
         assert!(matches!(editor.view(), DeviceView::Parametric(_)));
 
         assert!(!handle_device_outcome(
@@ -1695,6 +1711,7 @@ mod tests {
             &mut device_states,
         ));
         assert!(matches!(editor.view(), DeviceView::List));
+        assert_eq!(editor.selected_row(), Some(DeviceRow::Equalizer));
         assert_eq!(editor.parametric_equalizer, Some(new.clone()));
         assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Parametric));
         assert_eq!(
@@ -1703,6 +1720,11 @@ mod tests {
         );
         assert_eq!(state.device_state.parametric_equalizer, Some(new.clone()));
 
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
         assert_eq!(
             editor.handle_key(key(KeyCode::Enter)),
             DeviceOutcome::Continue
@@ -1722,6 +1744,52 @@ mod tests {
         assert_eq!(editor.parametric_equalizer, Some(new));
         assert_eq!(editor.message, state.last_error);
         assert!(editor.message.is_some());
+    }
+
+    #[test]
+    fn equalizer_hub_preset_write_updates_mode_and_stays_in_hub() {
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut state = state();
+        let mut device_states = app::DeviceStates::default();
+        let headset = MockHeadset::available();
+        let mut editor = DeviceEditor::new(
+            "EQ Device",
+            vec!["equalizer preset".to_string(), "equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string()];
+        editor.equalizer_presets_count = Some(1);
+        editor.equalizer_mode = Some(EqualizerMode::Custom);
+
+        assert_eq!(
+            editor.handle_key(key(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
+        editor.handle_key(key(KeyCode::Home));
+        let outcome = editor.handle_key(key(KeyCode::Enter));
+        assert_eq!(outcome, DeviceOutcome::SetEqualizerPreset(0));
+
+        assert!(!handle_device_outcome(
+            outcome,
+            &mut editor,
+            &mut state,
+            &headset,
+            &paths,
+            &mut device_states,
+        ));
+        assert!(matches!(editor.view(), DeviceView::EqualizerHub(_)));
+        assert_eq!(editor.equalizer_mode, Some(EqualizerMode::Preset));
+        assert_eq!(editor.equalizer_preset, 0);
+        assert_eq!(*headset.equalizer_preset_calls.borrow(), vec![0]);
+        assert_eq!(
+            state.device_state.equalizer_mode,
+            Some(EqualizerMode::Preset)
+        );
     }
 
     #[test]

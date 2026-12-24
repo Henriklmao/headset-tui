@@ -84,7 +84,6 @@ pub enum EqualizerMode {
 
 impl EqualizerMode {
     /// UI label for the mode.
-    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Preset => "Preset",
