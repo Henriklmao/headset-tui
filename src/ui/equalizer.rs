@@ -1,5 +1,6 @@
 use crate::device_editor::{
-    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfilePrompt,
+    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfileOverlay,
+    ProfilePrompt,
 };
 use crate::equalizer::{ParametricBand, parametric_response};
 use ratatui::{
@@ -9,6 +10,7 @@ use ratatui::{
 };
 
 use super::Theme;
+use super::footer::FooterHint;
 use super::modal::wrap_message;
 
 fn format_eq_number(value: f64) -> String {
@@ -18,11 +20,6 @@ fn format_eq_number(value: f64) -> String {
         value.to_string()
     }
 }
-
-const EDITOR_ESSENTIAL_FOOTER: &str = "u undo • F2 apply • Esc back";
-const EDITOR_INPUT_FOOTER: &str = "Enter confirm • Esc cancel input";
-const EDITOR_INPUT_DETAIL: &str = "Numeric edit • digits . -";
-const MAX_EDITOR_FOOTER_ROWS: usize = 3;
 
 const CUSTOM_FOOTER_DETAILS: [&str; 7] = [
     "←/→ band",
@@ -62,75 +59,6 @@ const PARAMETRIC_FOOTER_DETAILS: [&str; 11] = [
     "s sort",
     "F5/F6 profiles",
 ];
-
-/// Build prioritized editor footer lines within `budget` rows.
-///
-/// The essential hints are wrapped first so they lead the footer and cannot
-/// be clipped by later detail hints. Detail hints are appended in priority
-/// order only while they fit within the remaining budget.
-fn prioritized_footer_lines(
-    width: usize,
-    budget: usize,
-    essential: &[&str],
-    details: &[&str],
-) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for hint in essential {
-        lines.extend(wrap_message(hint, width));
-    }
-    let limit = budget.max(lines.len()).max(1);
-    let detail_limit = limit.saturating_sub(lines.len());
-    let mut detail_lines: Vec<String> = Vec::new();
-    for detail in details {
-        let wrapped = wrap_message(detail, width);
-        if wrapped.is_empty() {
-            continue;
-        }
-        if wrapped.len() == 1 {
-            let token = &wrapped[0];
-            if let Some(last) = detail_lines.last_mut() {
-                let candidate = format!("{last} • {token}");
-                if candidate.chars().count() <= width {
-                    *last = candidate;
-                    continue;
-                }
-            }
-            if detail_lines.len() < detail_limit {
-                detail_lines.push(token.clone());
-                continue;
-            }
-            break;
-        }
-        if detail_lines.len() + wrapped.len() <= detail_limit {
-            detail_lines.extend(wrapped);
-            continue;
-        }
-        break;
-    }
-    lines.extend(detail_lines);
-    lines
-}
-
-fn editor_footer_lines(
-    width: usize,
-    budget: usize,
-    editing: bool,
-    details: &[&str],
-    prompt: Option<&ProfilePrompt>,
-) -> Vec<String> {
-    if let Some(prompt) = prompt {
-        prioritized_footer_lines(width, budget, &[prompt.footer_hint()], &[])
-    } else if editing {
-        prioritized_footer_lines(
-            width,
-            budget,
-            &[EDITOR_INPUT_FOOTER],
-            &[EDITOR_INPUT_DETAIL],
-        )
-    } else {
-        prioritized_footer_lines(width, budget, &[EDITOR_ESSENTIAL_FOOTER], details)
-    }
-}
 
 fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     wrap_message(&prompt.text(), width)
@@ -668,8 +596,90 @@ fn compact_param_band_row(
 /// Note shown in the equalizer hub because the device cannot report its mode.
 pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
 
-/// Footer hint shown in the equalizer hub.
-pub(super) const EQUALIZER_HUB_HINT: &str = "↑/↓ select • Enter/Space choose • Esc back";
+/// Dynamic footer hints for the equalizer hub.
+pub(super) fn hub_footer_hints() -> Vec<FooterHint> {
+    vec![
+        FooterHint::optional("↑/↓ select"),
+        FooterHint::essential("Enter/Space choose"),
+        FooterHint::essential("Esc back"),
+    ]
+}
+
+fn editor_profile_footer_hints(
+    prompt: Option<&ProfilePrompt>,
+    overlay: Option<&ProfileOverlay>,
+) -> Option<Vec<FooterHint>> {
+    if let Some(prompt) = prompt {
+        return Some(
+            prompt
+                .footer_hint()
+                .split(" • ")
+                .map(FooterHint::essential)
+                .collect(),
+        );
+    }
+    if let Some(overlay) = overlay {
+        if overlay.delete_confirm().is_some() {
+            return Some(vec![
+                FooterHint::essential("Enter/y delete"),
+                FooterHint::essential("Esc/n cancel"),
+            ]);
+        }
+        return Some(vec![
+            FooterHint::optional("↑/↓ select"),
+            FooterHint::essential("Enter load"),
+            FooterHint::essential("d delete"),
+            FooterHint::essential("Esc close"),
+        ]);
+    }
+    None
+}
+
+fn editor_footer_hints(
+    editing: bool,
+    details: &[&str],
+    prompt: Option<&ProfilePrompt>,
+    overlay: Option<&ProfileOverlay>,
+) -> Vec<FooterHint> {
+    if let Some(hints) = editor_profile_footer_hints(prompt, overlay) {
+        return hints;
+    }
+    if editing {
+        return vec![
+            FooterHint::essential("Enter confirm"),
+            FooterHint::essential("Esc cancel input"),
+            FooterHint::optional("Numeric edit"),
+            FooterHint::optional("digits . -"),
+        ];
+    }
+    let mut hints = vec![
+        FooterHint::essential("u undo"),
+        FooterHint::essential("F2 apply"),
+        FooterHint::essential("Esc back"),
+    ];
+    hints.extend(details.iter().map(|detail| FooterHint::optional(*detail)));
+    hints
+}
+
+/// Dynamic footer hints for the custom equalizer editor.
+pub(super) fn custom_footer_hints(custom: &CustomEqEditor) -> Vec<FooterHint> {
+    editor_footer_hints(
+        custom.is_editing(),
+        &CUSTOM_FOOTER_DETAILS,
+        custom.profile_prompt(),
+        custom.profile_overlay(),
+    )
+}
+
+/// Dynamic footer hints for the parametric equalizer editor.
+pub(super) fn parametric_footer_hints(param: &ParametricEditor) -> Vec<FooterHint> {
+    editor_footer_hints(
+        param.is_editing(),
+        &PARAMETRIC_FOOTER_DETAILS,
+        param.profile_prompt(),
+        param.profile_overlay(),
+    )
+}
 
 pub(super) fn equalizer_hub_lines(
     inner: Rect,
@@ -680,7 +690,6 @@ pub(super) fn equalizer_hub_lines(
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
     let max_rows = usize::from(inner.height);
-    let hint_style = theme.muted();
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled("Equalizer", theme.heading())));
     let active = editor.active_equalizer_mode();
@@ -716,34 +725,26 @@ pub(super) fn equalizer_hub_lines(
         )));
     }
 
-    let mut hint_lines: Vec<Line<'static>> = wrap_message(EQUALIZER_HUB_HINT, inner_width)
-        .into_iter()
-        .map(|line| Line::from(Span::styled(line, hint_style)))
-        .collect();
-    let fixed_rows = lines.len();
-    if fixed_rows + hint_lines.len() > max_rows {
-        let available_hint = max_rows.saturating_sub(fixed_rows);
-        hint_lines.truncate(available_hint);
-    }
-    let available_rows = max_rows.saturating_sub(fixed_rows + hint_lines.len());
+    let available_rows = max_rows.saturating_sub(lines.len());
 
-    // Messages take priority over the note; keep the hint reserved above.
+    // Messages take priority over the note.
     let rendered_messages: Vec<Line<'static>> =
         message_lines.iter().take(available_rows).cloned().collect();
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
     let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
-    let rendered_note: Vec<Line<'static>> = if note_lines.len() <= remaining_rows {
-        note_lines
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, hint_style)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let muted = theme.muted();
+    let rendered_note: Vec<Line<'static>> =
+        if rendered_messages.is_empty() && note_lines.len() <= remaining_rows {
+            note_lines
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, muted)))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     lines.extend(rendered_messages);
     lines.extend(rendered_note);
-    lines.extend(hint_lines);
     lines
 }
 
@@ -805,20 +806,9 @@ pub(super) fn custom_equalizer_lines(
         .unwrap_or_default();
     let prompt_rows = prompt_lines.len();
     let extra_rows = message_lines.len() + prompt_rows;
-    let footer_budget = usize::from(inner.height)
-        .saturating_sub(2 + extra_rows)
-        .min(MAX_EDITOR_FOOTER_ROWS);
-    let footer_lines = editor_footer_lines(
-        inner_width,
-        footer_budget,
-        custom.is_editing(),
-        &CUSTOM_FOOTER_DETAILS,
-        prompt,
-    );
-    let footer_rows = footer_lines.len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + footer_rows + extra_rows;
+    let fixed_lines = 2 + extra_rows;
     let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
     let chart_rows = available_rows.saturating_sub(label_rows);
     lines.extend(prompt_lines);
@@ -856,10 +846,6 @@ pub(super) fn custom_equalizer_lines(
     }
 
     lines.extend(message_lines.iter().cloned());
-    let hint_style = theme.muted();
-    for hint in footer_lines {
-        lines.push(Line::from(Span::styled(hint, hint_style)));
-    }
     lines
 }
 
@@ -883,18 +869,6 @@ pub(super) fn parametric_equalizer_lines(
         .unwrap_or_default();
     let prompt_rows = prompt_lines.len();
     let extra_rows = message_lines.len() + prompt_rows;
-    let reserved_rows = if total == 0 { 2 } else { 4 };
-    let footer_budget = usize::from(inner.height)
-        .saturating_sub(reserved_rows + extra_rows)
-        .min(MAX_EDITOR_FOOTER_ROWS);
-    let footer_lines = editor_footer_lines(
-        inner_width,
-        footer_budget,
-        param.is_editing(),
-        &PARAMETRIC_FOOTER_DETAILS,
-        prompt,
-    );
-    let footer_rows = footer_lines.len();
     let mut lines = Vec::new();
     let header = equalizer_header(
         format!(
@@ -916,9 +890,9 @@ pub(super) fn parametric_equalizer_lines(
             theme.muted(),
         )));
     } else {
-        // Header, field grid and footer are always visible; the chart,
+        // Header, field grid and messages are always visible; the chart,
         // labels and selected-band heading use the remaining rows.
-        let fixed_lines = 1 + 2 + footer_rows + extra_rows;
+        let fixed_lines = 1 + 2 + extra_rows;
         let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
         let scale = EqScale { min, max, baseline };
         let show_response =
@@ -996,10 +970,6 @@ pub(super) fn parametric_equalizer_lines(
     }
 
     lines.extend(message_lines.iter().cloned());
-    let hint_style = theme.muted();
-    for hint in footer_lines {
-        lines.push(Line::from(Span::styled(hint, hint_style)));
-    }
     lines
 }
 
@@ -1898,7 +1868,7 @@ mod tests {
             panic!("expected custom equalizer view");
         };
         let theme = theme();
-        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 8), &editor, custom, &[], &theme);
+        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 6), &editor, custom, &[], &theme);
         let compact = lines
             .iter()
             .find(|line| {
@@ -2850,7 +2820,7 @@ mod tests {
             eq_band(8000, 8.0, 1.0, crate::equalizer::ParametricKind::HighShelf),
         ];
         let editor = parametric_editor_with_bands(bands);
-        for (width, height) in [(120u16, 16u16), (100, 14)] {
+        for (width, height) in [(120u16, 14u16), (100, 12)] {
             let buffer = render_with_device_buffer(&state(), &editor, width, height);
             let rendered = buffer_to_string(&buffer);
             assert_eq!(rendered.lines().count(), height as usize);

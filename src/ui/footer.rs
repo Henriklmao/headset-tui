@@ -1,3 +1,4 @@
+use super::modal::wrap_message;
 use crate::app::UiState;
 use crate::config::{KeyConfig, format_presets};
 use crate::headset::SIDETONE_MAX;
@@ -450,6 +451,119 @@ pub(super) fn build_footer_lines(
     lines.into_iter().take(max_lines).collect()
 }
 
+/// One prioritized dynamic footer hint used while a modal or popup is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FooterHint {
+    pub(super) text: String,
+    pub(super) essential: bool,
+}
+
+impl FooterHint {
+    pub(super) fn essential(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            essential: true,
+        }
+    }
+
+    pub(super) fn optional(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            essential: false,
+        }
+    }
+}
+
+impl FooterLine {
+    fn from_muted_text(text: String) -> Self {
+        Self::from_spans(vec![FooterSpan::new(text, FooterSpanKind::Label)])
+    }
+}
+
+fn pack_footer_hints(
+    hints: &[&FooterHint],
+    width: usize,
+    max_lines: usize,
+) -> Option<Vec<FooterLine>> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut any_token = false;
+    for hint in hints {
+        for token in wrap_message(hint.text.trim(), width) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if current.is_empty() {
+                if any_token {
+                    let with_bullet = format!("• {token}");
+                    if with_bullet.chars().count() <= width {
+                        current = with_bullet;
+                    } else {
+                        current = token.chars().take(width).collect();
+                    }
+                } else {
+                    current = token.chars().take(width).collect();
+                    any_token = true;
+                }
+                if !current.is_empty() {
+                    any_token = true;
+                }
+                continue;
+            }
+            let candidate = format!("{current} • {token}");
+            if candidate.chars().count() <= width {
+                current = candidate;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                let with_bullet = format!("• {token}");
+                if with_bullet.chars().count() <= width {
+                    current = with_bullet;
+                } else {
+                    current = token.chars().take(width).collect();
+                }
+                any_token = true;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > max_lines {
+        return None;
+    }
+    Some(lines.into_iter().map(FooterLine::from_muted_text).collect())
+}
+
+/// Build centered dynamic footer rows from prioritized hints within
+/// `max_lines` rows and `width` columns.
+///
+/// All hints are rendered in order when they fit. Otherwise optional hints are
+/// dropped from the end first so essential Enter/Esc-style hints stay visible.
+pub(super) fn build_dynamic_footer_lines(
+    hints: &[FooterHint],
+    width: usize,
+    max_lines: usize,
+) -> Vec<FooterLine> {
+    if width == 0 || max_lines == 0 || hints.is_empty() {
+        return Vec::new();
+    }
+
+    let mut selected: Vec<&FooterHint> = hints.iter().collect();
+    loop {
+        if let Some(lines) = pack_footer_hints(&selected, width, max_lines) {
+            return lines;
+        }
+        if let Some(position) = selected.iter().rposition(|hint| !hint.essential) {
+            selected.remove(position);
+            continue;
+        }
+        let mut lines = pack_footer_hints(&selected, width, usize::MAX).unwrap_or_default();
+        lines.truncate(max_lines);
+        return lines;
+    }
+}
+
 /// Draw the precomputed footer rows centered below the main screen.
 pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine], theme: &Theme) {
     let text: Vec<Line> = lines.iter().map(|line| line.to_line(theme)).collect();
@@ -801,5 +915,38 @@ mod tests {
         assert_cell_style(&buffer, "↓/S", theme.key());
         assert_cell_style(&buffer, "Sidetone   ↓/S", theme.muted());
         assert_cell_style(&buffer, "·", theme.separator());
+    }
+    #[test]
+    fn dynamic_footer_packs_hints_and_keeps_essential_ones() {
+        let hints = vec![
+            FooterHint::essential("Enter/Space: choose light color"),
+            FooterHint::optional("↑/↓/Tab select"),
+            FooterHint::optional("PgUp/PgDn page"),
+            FooterHint::essential("Esc close"),
+        ];
+        let lines = build_dynamic_footer_lines(&hints, 38, 2);
+        let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+        for line in &lines {
+            assert!(line.width() <= 38, "{line:?}");
+        }
+        let joined = texts.join(" ");
+        assert!(
+            joined.contains("Enter/Space: choose light color"),
+            "{texts:?}"
+        );
+        assert!(joined.contains("Esc close"), "{texts:?}");
+        assert!(texts.len() <= 2, "{texts:?}");
+
+        let optional_only = vec![
+            FooterHint::essential("Enter apply"),
+            FooterHint::essential("Esc cancel"),
+            FooterHint::optional("a long optional detail that would not fit beside the essentials"),
+        ];
+        let lines = build_dynamic_footer_lines(&optional_only, 30, 1);
+        let joined: String = lines.iter().map(FooterLine::text).collect();
+        assert!(joined.contains("Enter apply"), "{joined}");
+        assert!(joined.contains("Esc cancel"), "{joined}");
+        assert!(!joined.contains("optional"), "{joined}");
+        assert!(lines.iter().all(|line| line.width() <= 30));
     }
 }

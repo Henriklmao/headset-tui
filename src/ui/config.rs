@@ -9,18 +9,19 @@ use ratatui::{
 };
 
 use super::Theme;
-use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
+use super::footer::FooterHint;
+use super::modal::{ModalFrame, ScrollWindow, wrap_message};
 
 /// Draw the configuration form centered over the main screen.
 pub(super) fn draw_config_modal(
     f: &mut Frame,
+    area: ratatui::layout::Rect,
     state: &UiState,
     editor: &ConfigEditor,
     theme: &Theme,
 ) {
-    let area = f.area();
     let rows = ConfigEditor::rows();
-    let desired_height = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
+    let desired_height = (rows.len() as u16 + 5).min(area.height);
     let title = if editor.is_dirty() {
         " Configuration — unsaved changes "
     } else {
@@ -34,19 +35,7 @@ pub(super) fn draw_config_modal(
     let message_lines = message
         .map(|message| wrap_message(message, inner_width))
         .unwrap_or_default();
-    let hint = "↑/↓ select • type a key to bind • Enter captures a key";
-    let footer = if editor.capturing_key().is_some() {
-        "Press key • Esc cancel • Alt/Super unsupported"
-    } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
-        "Enter confirm • Esc cancel edit • F2 save"
-    } else {
-        "Enter confirm • F2 save • Esc cancel"
-    };
-    let hint_style = theme.muted();
-    let reserved = message_lines.len()
-        + wrap_message(hint, inner_width).len()
-        + wrap_message(footer, inner_width).len();
-    let list_height = usize::from(inner.height).saturating_sub(reserved);
+    let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
     let total = rows.len();
     let scroll = ScrollWindow::new(total, editor.selected(), list_height);
 
@@ -113,10 +102,33 @@ pub(super) fn draw_config_modal(
         lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
 
-    push_wrapped(&mut lines, hint, inner_width, hint_style);
-    push_wrapped(&mut lines, footer, inner_width, hint_style);
-
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Dynamic footer hints for the active configuration capture/edit state.
+pub(super) fn footer_hints(editor: &ConfigEditor) -> Vec<FooterHint> {
+    if editor.capturing_key().is_some() {
+        vec![
+            FooterHint::essential("Press key"),
+            FooterHint::essential("Esc cancel"),
+            FooterHint::optional("Alt/Super unsupported"),
+        ]
+    } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
+        vec![
+            FooterHint::essential("Enter confirm"),
+            FooterHint::essential("Esc cancel edit"),
+            FooterHint::essential("F2 save"),
+        ]
+    } else {
+        vec![
+            FooterHint::optional("↑/↓ select"),
+            FooterHint::optional("type a key to bind"),
+            FooterHint::optional("Enter captures a key"),
+            FooterHint::essential("Enter confirm"),
+            FooterHint::essential("F2 save"),
+            FooterHint::essential("Esc cancel"),
+        ]
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{Block, Borders, Gauge, Paragraph},
 };
@@ -27,6 +27,10 @@ use modal::{push_wrapped, wrap_message};
 /// Smallest terminal supported by the full layout.
 pub const MIN_TERMINAL_WIDTH: u16 = 40;
 pub const MIN_TERMINAL_HEIGHT: u16 = 12;
+
+const TITLE_HEIGHT: u16 = 3;
+const STATUS_MIN_HEIGHT: u16 = 3;
+const MAIN_MIN_HEIGHT: u16 = 3;
 
 /// Message shown when the terminal is below the minimum supported size.
 pub const TOO_SMALL_MESSAGE: &str = "Terminal too small — need at least 40x12";
@@ -251,6 +255,87 @@ pub fn draw_with_picker(
     );
 }
 
+fn overlay_footer_budget(area_height: u16, picker_open: bool) -> usize {
+    let inner_height = area_height.saturating_sub(2);
+    let budget = inner_height
+        .saturating_sub(TITLE_HEIGHT + MAIN_MIN_HEIGHT + 1)
+        .clamp(1, footer::MAX_FOOTER_LINES as u16) as usize;
+    if picker_open {
+        // Keep enough rows above the footer for the compact picker popup
+        // (preview, five grid rows and an error row plus borders).
+        budget.min(usize::from(area_height.saturating_sub(10)).max(1))
+    } else {
+        budget
+    }
+}
+
+fn dynamic_footer_hints(
+    state: &UiState,
+    keys: &KeyConfig,
+    editor: Option<&ConfigEditor>,
+    help_scroll: Option<usize>,
+    device: Option<&DeviceEditor>,
+    picker: Option<&DevicePicker>,
+    area: Rect,
+) -> Vec<footer::FooterHint> {
+    if picker.is_some() {
+        return picker::footer_hints();
+    }
+    if let Some(device) = device {
+        return device::footer_hints(device);
+    }
+    if let Some(editor) = editor {
+        return config::footer_hints(editor);
+    }
+    if help_scroll.is_some() {
+        let total = help_overlay_line_count(keys, &state.presets, area.width);
+        let scrollable = total > usize::from(area.height.saturating_sub(4));
+        return help::footer_hints(scrollable);
+    }
+    Vec::new()
+}
+
+/// Area above the dynamic footer for a device modal or its light color
+/// picker.
+///
+/// Uses the same hint layout as [`draw_with_overlays`] so pointer hit testing
+/// shares the rendering geometry, including the picker's grid/hex/error hint
+/// states.
+pub(crate) fn device_overlay_area(editor: &DeviceEditor, width: u16, height: u16) -> Rect {
+    if width < MIN_TERMINAL_WIDTH || height < MIN_TERMINAL_HEIGHT {
+        return Rect::new(0, 0, 0, 0);
+    }
+    let footer_width = usize::from(width.saturating_sub(2));
+    let budget = overlay_footer_budget(height, editor.is_color_picker_open());
+    let hints = device::footer_hints(editor);
+    let footer_height =
+        footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
+    Rect::new(
+        0,
+        0,
+        width,
+        height.saturating_sub(1).saturating_sub(footer_height),
+    )
+}
+
+/// Visible help overlay lines when the main footer reserves its rows.
+pub(crate) fn help_overlay_visible_lines(
+    state: &UiState,
+    keys: &KeyConfig,
+    width: u16,
+    height: u16,
+) -> usize {
+    let total = help_overlay_line_count(keys, &state.presets, width);
+    let scrollable_hint = total > usize::from(height.saturating_sub(4));
+    let hints = help::footer_hints(scrollable_hint);
+    let footer_width = usize::from(width.saturating_sub(2));
+    let budget = overlay_footer_budget(height, false);
+    let footer_height =
+        footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
+    let overlay_height = height.saturating_sub(1).saturating_sub(footer_height);
+    help_visible_lines(total, overlay_height)
+}
+
 fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays: Overlays<'_>) {
     let Overlays {
         editor,
@@ -388,16 +473,42 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         );
     }
 
-    const TITLE_HEIGHT: u16 = 3;
-    const STATUS_MIN_HEIGHT: u16 = 3;
-    const MAIN_MIN_HEIGHT: u16 = 3;
-
     let inner_height = area.height.saturating_sub(2);
-    let footer_budget = inner_height
-        .saturating_sub(TITLE_HEIGHT + STATUS_MIN_HEIGHT + MAIN_MIN_HEIGHT)
-        .clamp(1, footer::MAX_FOOTER_LINES as u16) as usize;
     let footer_width = area.width.saturating_sub(2) as usize;
-    let footer_lines = footer::build_footer_lines(state, keys, footer_width, footer_budget);
+    let picker_open = device.is_some_and(|editor| editor.is_color_picker_open());
+    let overlay_active =
+        editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
+    let equalizer_error = device.is_some_and(|editor| {
+        if editor.message.is_none() && state.last_error.is_none() {
+            return false;
+        }
+        match editor.view() {
+            crate::device_editor::DeviceView::EqualizerCurve(custom) => {
+                custom.profile_overlay().is_none()
+            }
+            crate::device_editor::DeviceView::Parametric(param) => {
+                param.profile_overlay().is_none()
+            }
+            _ => false,
+        }
+    });
+    let footer_lines = if overlay_active {
+        // Long equalizer errors need the modal's full height at the minimum
+        // terminal sizes; their essential editor hints still fit one footer
+        // row.
+        let budget = if equalizer_error && area.height <= 13 {
+            1
+        } else {
+            overlay_footer_budget(area.height, picker_open)
+        };
+        let hints = dynamic_footer_hints(state, keys, editor, help_scroll, device, picker, area);
+        footer::build_dynamic_footer_lines(&hints, footer_width, budget)
+    } else {
+        let budget = inner_height
+            .saturating_sub(TITLE_HEIGHT + STATUS_MIN_HEIGHT + MAIN_MIN_HEIGHT)
+            .clamp(1, footer::MAX_FOOTER_LINES as u16) as usize;
+        footer::build_footer_lines(state, keys, footer_width, budget)
+    };
     let footer_height = footer_lines.len() as u16;
 
     let status_available = inner_height.saturating_sub(
@@ -469,23 +580,30 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         f.render_widget(text, chunks[2]);
     }
 
-    footer::draw_footer(f, chunks[3], &footer_lines, theme);
+    let overlay_area = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        chunks[3].y.saturating_sub(area.y),
+    );
 
     if let Some(scroll) = help_scroll {
-        help::draw_help_overlay(f, keys, &state.presets, scroll, theme);
+        help::draw_help_overlay(f, overlay_area, keys, &state.presets, scroll, theme);
     }
 
     if let Some(editor) = editor {
-        config::draw_config_modal(f, state, editor, theme);
+        config::draw_config_modal(f, overlay_area, state, editor, theme);
     }
 
     if let Some(device) = device {
-        device::draw_device_modal(f, state, device, theme);
+        device::draw_device_modal(f, overlay_area, state, device, theme);
     }
 
     if let Some(picker) = picker {
-        picker::draw_device_picker(f, state, picker, theme);
+        picker::draw_device_picker(f, overlay_area, state, picker, theme);
     }
+
+    footer::draw_footer(f, chunks[3], &footer_lines, theme);
 }
 
 /// Logical lines of the key help overlay before width-aware wrapping.
@@ -508,6 +626,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::cli::Mode;
     use crate::config::Config;
+    use crate::device_editor::DeviceRow;
     use crate::headset::{DeviceId, DeviceSummary};
     use crate::keybinding::KeyBinding;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1467,5 +1586,471 @@ pub(crate) mod tests {
                 .all(|line| line.chars().count() <= usize::from(WIDTH)),
             "{rendered}"
         );
+    }
+    #[test]
+    fn dynamic_footer_replaces_standard_footer_and_tracks_device_states() {
+        let keys = KeyConfig::default();
+        let standard = render(&state(), &keys);
+        assert!(standard.contains("? help"), "{standard}");
+        assert!(standard.contains("Sidetone"), "{standard}");
+
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "lights".to_string(),
+                "light color".to_string(),
+                "headset volume".to_string(),
+                "anc button modes".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter/Space: toggle"), "{rendered}");
+        assert!(rendered.contains("Esc close"), "{rendered}");
+        assert!(!rendered.contains("? help"), "{rendered}");
+        assert!(!rendered.contains("Presets    1-5:"), "{rendered}");
+
+        // Device row selection updates the context hint.
+        editor.handle_key(key(KeyCode::Down));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(
+            rendered.contains("Enter/Space: choose light color"),
+            "{rendered}"
+        );
+
+        // Light color picker replaces hints with grid, hex and error hints.
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "←→↑↓ select",
+            "Enter/Space apply",
+            "Tab hex",
+            "Esc cancel",
+            "mouse click",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Tab));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in ["Hex #RRGGBB", "Enter apply", "Tab grid", "Esc cancel"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("Tab hex"), "{rendered}");
+        editor.handle_key(key(KeyCode::Char('1')));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            crate::device_editor::LIGHT_COLOR_ERROR,
+            "Enter retry",
+            "Tab grid",
+            "Esc cancel",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Esc));
+        assert!(!editor.is_color_picker_open());
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(
+            rendered.contains("Enter/Space: choose light color"),
+            "{rendered}"
+        );
+
+        // Numeric edit hints replace the row context and restore it on cancel.
+        select_device_row(&mut editor, DeviceRow::Volume);
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Volume edit",
+            "digits 0-128",
+            "Enter confirm",
+            "Esc cancel edit",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Esc));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter: edit volume 0-128"), "{rendered}");
+
+        // ANC button modes subview.
+        select_device_row(&mut editor, DeviceRow::AncButtonModes);
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in ["Enter/Space toggle", "F2 save", "Esc cancel"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+    }
+
+    fn select_device_row(editor: &mut DeviceEditor, row: DeviceRow) {
+        let index = editor
+            .rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+            .expect("row exists");
+        editor.handle_key(key(KeyCode::Home));
+        for _ in 0..index {
+            editor.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(editor.selected_row(), Some(row));
+    }
+
+    #[test]
+    fn dynamic_footer_follows_config_capture_edit_and_picker_states() {
+        let keys = KeyConfig::default();
+
+        let mut config = editor();
+        let rendered = render_with_editor(&state(), &keys, &config, WIDTH, HEIGHT);
+        for expected in ["Enter confirm", "F2 save", "Esc cancel"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("? help"), "{rendered}");
+
+        config.handle_key(key(KeyCode::Char('6')));
+        let rendered = render_with_editor(&state(), &keys, &config, WIDTH, HEIGHT);
+        assert!(rendered.contains("Esc cancel edit"), "{rendered}");
+        config.handle_key(key(KeyCode::Esc));
+
+        config.handle_key(key(KeyCode::Down));
+        config.handle_key(key(KeyCode::Down));
+        config.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_editor(&state(), &keys, &config, WIDTH, HEIGHT);
+        for expected in ["Press key", "Esc cancel", "Alt/Super unsupported"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+
+        let picker = DevicePicker::new(
+            vec![summary(
+                Some(DeviceId::new(0xf00b, 0xa00c)),
+                "Test Device",
+                "HeadsetControl",
+                Some(42),
+                Some(BatteryState::Medium),
+            )],
+            Some(DeviceId::new(0xf00b, 0xa00c)),
+        );
+        let rendered = render_with_picker(&state(), &picker, WIDTH, HEIGHT);
+        for expected in ["Enter select", "Esc close", "PgUp/PgDn page"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("? help"), "{rendered}");
+    }
+
+    #[test]
+    fn dynamic_footer_follows_equalizer_prompt_overlay_and_delete_confirm() {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec!["equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_info = Some(eq_info(3));
+        editor.equalizer_curve = Some(vec![0.0; 3]);
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        editor.set_profiles("unknown", profiles);
+
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in ["Enter/Space choose", "Esc back"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("? help"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in ["u undo", "F2 apply", "Esc back", "F5/F6 profiles"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::F(5)));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter save"), "{rendered}");
+        assert!(rendered.contains("Esc cancel"), "{rendered}");
+        editor.handle_key(key(KeyCode::Char('B')));
+        editor.handle_key(key(KeyCode::Char('a')));
+        editor.handle_key(key(KeyCode::Char('s')));
+        editor.handle_key(key(KeyCode::Char('s')));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter/y overwrite"), "{rendered}");
+        assert!(rendered.contains("Esc/n cancel"), "{rendered}");
+        editor.handle_key(key(KeyCode::Esc));
+
+        editor.handle_key(key(KeyCode::F(6)));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in ["Enter load", "d delete", "Esc close"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        editor.handle_key(key(KeyCode::Char('d')));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter/y delete"), "{rendered}");
+        assert!(rendered.contains("Esc/n cancel"), "{rendered}");
+        editor.handle_key(key(KeyCode::Char('n')));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Enter load"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::Esc));
+        editor.handle_key(key(KeyCode::F(2)));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("u undo"), "{rendered}");
+    }
+
+    #[test]
+    fn dynamic_footer_for_help_shows_scroll_hints_only_when_scrollable() {
+        let short = render_with_help(&state(), &KeyConfig::default(), 80, 16);
+        assert!(short.contains("↑/↓ scroll"), "{short}");
+        assert!(short.contains("PgUp/PgDn page"), "{short}");
+        assert!(short.contains("Esc/?/Enter close"), "{short}");
+
+        let tall = render_with_help(&state(), &KeyConfig::default(), WIDTH, 30);
+        assert!(tall.contains("Esc/?/Enter close"), "{tall}");
+        assert!(!tall.contains("PgUp/PgDn page"), "{tall}");
+    }
+
+    #[test]
+    fn modal_overlays_do_not_cover_the_dynamic_footer_at_supported_sizes() {
+        for (width, height) in [(40u16, 12u16), (40, 16), (80, 24), (120, 24)] {
+            let mut device =
+                DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+            device.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_device(&state(), &device, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Esc close"),
+                "{width}x{height}:\n{rendered}"
+            );
+            let footer_line = rendered
+                .lines()
+                .find(|line| line.contains("Esc close"))
+                .expect("footer hint");
+            assert!(
+                !footer_line.contains('│') && !footer_line.contains('└'),
+                "{width}x{height} modal overlaps footer:\n{rendered}"
+            );
+
+            let mut config = editor();
+            config.message = Some(LONG_ERROR.to_string());
+            let rendered =
+                render_with_editor(&state(), &KeyConfig::default(), &config, width, height);
+            assert!(
+                rendered.contains("Esc cancel"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F2 save"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+
+            let picker = DevicePicker::new(
+                vec![summary(
+                    Some(DeviceId::new(0xf00b, 0xa00c)),
+                    "Test Device",
+                    "HeadsetControl",
+                    Some(42),
+                    Some(BatteryState::Medium),
+                )],
+                Some(DeviceId::new(0xf00b, 0xa00c)),
+            );
+            let rendered = render_with_picker(&state(), &picker, width, height);
+            assert!(
+                rendered.contains("Enter select"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Esc close"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_footer_with_errors_keeps_essential_hints_at_minimum_sizes() {
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let mut device =
+                DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+            device.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_device(&state(), &device, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize)
+            );
+            assert!(
+                rendered.contains("Esc close"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Enter/Space: toggle"),
+                "{width}x{height}:\n{rendered}"
+            );
+
+            let mut config = editor();
+            config.message = Some(LONG_ERROR.to_string());
+            let rendered =
+                render_with_editor(&state(), &KeyConfig::default(), &config, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize)
+            );
+            for expected in ["Enter confirm", "F2 save", "Esc cancel"] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+
+            config.handle_key(key(KeyCode::Down));
+            config.handle_key(key(KeyCode::Down));
+            config.handle_key(key(KeyCode::Enter));
+            config.message = Some(LONG_ERROR.to_string());
+            let rendered =
+                render_with_editor(&state(), &KeyConfig::default(), &config, width, height);
+            for expected in ["Press key", "Esc cancel"] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+
+            let picker = DevicePicker::new(
+                vec![summary(
+                    Some(DeviceId::new(0xf00b, 0xa00c)),
+                    "Test Device",
+                    "HeadsetControl",
+                    Some(42),
+                    Some(BatteryState::Medium),
+                )],
+                Some(DeviceId::new(0xf00b, 0xa00c)),
+            );
+            let mut picker = picker;
+            picker.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_picker(&state(), &picker, width, height);
+            for expected in ["Enter select", "Esc close"] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+
+            let mut equalizer = DeviceEditor::new(
+                "Test Device",
+                vec!["equalizer".to_string()],
+                None,
+                None,
+                false,
+            );
+            equalizer.equalizer_info = Some(eq_info(3));
+            equalizer.equalizer_curve = Some(vec![0.0; 3]);
+            equalizer.handle_key(key(KeyCode::Enter));
+            equalizer.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_device(&state(), &equalizer, width, height);
+            for expected in ["Enter/Space choose", "Esc back"] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+            equalizer.handle_key(key(KeyCode::Enter));
+            equalizer.message = Some(LONG_ERROR.to_string());
+            let rendered = render_with_device(&state(), &equalizer, width, height);
+            for expected in ["u undo", "F2 apply", "Esc back", LONG_ERROR] {
+                assert!(
+                    crate::ui::tests::compact_text(&rendered)
+                        .contains(&crate::ui::tests::compact_text(expected)),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_footer_hints_use_reset_style_under_no_color() {
+        let mut device =
+            DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
+        device.message = Some(LONG_ERROR.to_string());
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let no_color = Theme::no_color();
+        terminal
+            .draw(|frame| {
+                draw_with_device(
+                    frame,
+                    &state(),
+                    &KeyConfig::default(),
+                    None,
+                    Some(&device),
+                    &no_color,
+                );
+            })
+            .expect("draw should succeed");
+        let buffer = terminal.backend().buffer();
+        let hint = crate::ui::tests::cell_at(buffer, "Esc close");
+        assert_eq!(hint.fg, Color::Reset);
+        assert_eq!(hint.bg, Color::Reset);
+        for cell in buffer.content() {
+            assert!(!matches!(cell.fg, Color::Rgb(_, _, _)), "{cell:?}");
+            assert!(!matches!(cell.bg, Color::Rgb(_, _, _)), "{cell:?}");
+        }
     }
 }

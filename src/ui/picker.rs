@@ -8,30 +8,27 @@ use ratatui::{
 };
 
 use super::Theme;
-use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
+use super::footer::FooterHint;
+use super::modal::{ModalFrame, ScrollWindow, wrap_message};
 
 /// Draw the headset picker modal centered over the main screen.
 pub(super) fn draw_device_picker(
     f: &mut Frame,
+    area: ratatui::layout::Rect,
     state: &UiState,
     picker: &DevicePicker,
     theme: &Theme,
 ) {
-    let area = f.area();
     let content_rows = picker.entries.len().max(1);
     let message = picker.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let hint = "↑/↓/Tab select • PgUp/PgDn page • Enter select";
     let message_rows = message
         .map(|message| wrap_message(message, estimated_inner_width).len())
         .unwrap_or(0);
-    let footer_rows = wrap_message(hint, estimated_inner_width).len()
-        + wrap_message("Esc close", estimated_inner_width).len();
     let desired_height = (content_rows as u16)
         .saturating_add(message_rows as u16)
-        .saturating_add(footer_rows as u16)
         .saturating_add(5)
-        .min(area.height.saturating_sub(2));
+        .min(area.height);
     let modal = ModalFrame::new(area, 78, desired_height, " Select headset ", theme);
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
@@ -39,11 +36,7 @@ pub(super) fn draw_device_picker(
     let message_lines = message
         .map(|message| wrap_message(message, inner_width))
         .unwrap_or_default();
-    let hint_style = theme.muted();
-    let reserved = message_lines.len()
-        + wrap_message(hint, inner_width).len()
-        + wrap_message("Esc close", inner_width).len();
-    let list_height = usize::from(inner.height).saturating_sub(reserved);
+    let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
     let total = picker.entries.len();
     let selected = if total == 0 {
         0
@@ -121,10 +114,17 @@ pub(super) fn draw_device_picker(
         lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
 
-    push_wrapped(&mut lines, hint, inner_width, hint_style);
-    push_wrapped(&mut lines, "Esc close", inner_width, hint_style);
-
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Dynamic footer hints for the headset picker modal.
+pub(super) fn footer_hints() -> Vec<FooterHint> {
+    vec![
+        FooterHint::optional("↑/↓/Tab select"),
+        FooterHint::optional("PgUp/PgDn page"),
+        FooterHint::essential("Enter select"),
+        FooterHint::essential("Esc close"),
+    ]
 }
 
 #[cfg(test)]
@@ -310,7 +310,7 @@ mod tests {
         picker.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(picker.selected, 10);
         let rendered = render_with_picker(&state, &picker, 40, 16);
-        assert!(rendered.contains("▲ 4"), "{rendered}");
+        assert!(rendered.contains("▲ 2"), "{rendered}");
         assert!(rendered.contains("▼ 4"), "{rendered}");
         assert!(!rendered.contains("more up"), "{rendered}");
 

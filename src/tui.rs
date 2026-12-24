@@ -16,7 +16,6 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
 use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::Path;
@@ -545,7 +544,8 @@ impl EventLoop {
         self.terminal_size = (area.width, area.height);
         if let Overlay::Help(help) = &mut self.overlay {
             let total = ui::help_overlay_line_count(keys, &state.presets, area.width);
-            let visible = ui::help_visible_lines(total, area.height).max(1);
+            let visible =
+                ui::help_overlay_visible_lines(state, keys, area.width, area.height).max(1);
             let max_scroll = total.saturating_sub(visible);
             help.scroll = help.scroll.min(max_scroll);
         }
@@ -729,7 +729,13 @@ impl EventLoop {
                     } else if let Some(action) = input::help_overlay_scroll(key) {
                         let total =
                             ui::help_overlay_line_count(keys, &state.presets, terminal_width);
-                        let visible = ui::help_visible_lines(total, terminal_height).max(1);
+                        let visible = ui::help_overlay_visible_lines(
+                            state,
+                            keys,
+                            terminal_width,
+                            terminal_height,
+                        )
+                        .max(1);
                         let max_scroll = total.saturating_sub(visible);
                         let current = help.scroll.min(max_scroll);
                         help.scroll = match action {
@@ -857,8 +863,11 @@ impl EventLoop {
             return false;
         }
         let (width, height) = self.terminal_size;
-        let area = Rect::new(0, 0, width, height);
-        let outcome = active.handle_picker_mouse(mouse, area);
+        if width < ui::MIN_TERMINAL_WIDTH || height < ui::MIN_TERMINAL_HEIGHT {
+            return false;
+        }
+        let overlay_area = ui::device_overlay_area(active, width, height);
+        let outcome = active.handle_picker_mouse(mouse, overlay_area);
         let close = handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
         if close {
             self.overlay = Overlay::None;
@@ -1341,7 +1350,9 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        let visible_80_16 = ui::help_overlay_visible_lines(&state, &keys, 80, 16).max(1);
+        let max_scroll_80_16 = 22 - visible_80_16;
+        assert_eq!(scroll(&events), max_scroll_80_16);
         press(
             &mut events,
             key(KeyCode::Down),
@@ -1350,7 +1361,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        assert_eq!(scroll(&events), max_scroll_80_16);
         press(
             &mut events,
             key(KeyCode::PageUp),
@@ -1463,11 +1474,14 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        let visible_80_16 = ui::help_overlay_visible_lines(&state, &keys, 80, 16).max(1);
+        assert_eq!(scroll(&events), 11.min(22 - visible_80_16));
 
-        // At 18 rows the maximum scroll offset is 7; Up must clamp the stale
-        // offset first and move the visible position immediately.
+        // Resizing taller shrinks the maximum scroll offset; Up must clamp the
+        // stale offset first and move the visible position immediately.
         events.terminal_size = (80, 18);
+        let visible_80_18 = ui::help_overlay_visible_lines(&state, &keys, 80, 18).max(1);
+        let max_scroll_80_18 = 22 - visible_80_18;
         press(
             &mut events,
             key(KeyCode::Up),
@@ -1476,7 +1490,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 6);
+        assert_eq!(scroll(&events), max_scroll_80_18 - 1);
 
         press(
             &mut events,
@@ -1486,7 +1500,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 7);
+        assert_eq!(scroll(&events), max_scroll_80_18);
 
         // When every line fits there is no scroll offset left.
         events.terminal_size = (120, 24);
@@ -1510,7 +1524,7 @@ mod tests {
             &mut headset,
             &mut device_states,
         );
-        assert_eq!(scroll(&events), 9);
+        assert_eq!(scroll(&events), 11.min(22 - visible_80_16));
         events.terminal_size = (80, 18);
         press(
             &mut events,
@@ -1964,8 +1978,13 @@ mod tests {
         events
     }
 
-    fn picker_layout() -> crate::color_picker::ColorPickerLayout {
-        crate::color_picker::ColorPickerLayout::new(Rect::new(0, 0, 40, 12))
+    fn picker_layout(events: &EventLoop) -> crate::color_picker::ColorPickerLayout {
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        let (width, height) = events.terminal_size;
+        let area = ui::device_overlay_area(editor, width, height);
+        crate::color_picker::ColorPickerLayout::new(area)
     }
 
     #[test]
@@ -1980,7 +1999,7 @@ mod tests {
         let test_paths = TestPaths::new(dir.path());
         let paths = test_paths.cache();
         let mut events = picker_overlay(None);
-        let layout = picker_layout();
+        let layout = picker_layout(&events);
         let column = layout.grid_x + 1 + 4;
         let row = layout.grid_y + 2;
         assert!(!events.handle_mouse(
@@ -2005,6 +2024,41 @@ mod tests {
     }
 
     #[test]
+    fn picker_mouse_tracks_state_dependent_footer_geometry() {
+        use crossterm::event::MouseEventKind;
+
+        for (width, height) in [(40u16, 12u16), (50, 24), (55, 24), (60, 24), (62, 24)] {
+            let mut state = state();
+            state.capabilities = vec!["light color".to_string()];
+            let mut headset = MockHeadset::available();
+            let mut device_states = app::DeviceStates::default();
+            let dir = TempDir::new().unwrap();
+            let test_paths = TestPaths::new(dir.path());
+            let paths = test_paths.cache();
+            let mut events = picker_overlay(None);
+            events.terminal_size = (width, height);
+            let layout = picker_layout(&events);
+            let column = layout.grid_x + 1 + 4;
+            let row = layout.grid_y + 2;
+            assert!(!events.handle_mouse(
+                mouse_event(MouseEventKind::Moved, column, row),
+                &mut state,
+                &mut headset,
+                &paths,
+                &mut device_states,
+            ));
+            let Overlay::Device(editor) = &events.overlay else {
+                panic!("expected device overlay");
+            };
+            assert_eq!(
+                editor.color_picker().unwrap().highlighted_color(),
+                crate::headset::Rgb::new(255, 128, 0),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
     fn picker_mouse_left_click_applies_writes_cache_and_turns_lights_on() {
         use crossterm::event::{MouseButton, MouseEventKind};
 
@@ -2016,7 +2070,7 @@ mod tests {
         let test_paths = TestPaths::new(dir.path());
         let paths = test_paths.cache();
         let mut events = picker_overlay(None);
-        let layout = picker_layout();
+        let layout = picker_layout(&events);
         let column = layout.grid_x + 1;
         let row = layout.grid_y + 2;
         assert!(!events.handle_mouse(
@@ -2059,7 +2113,7 @@ mod tests {
         let test_paths = TestPaths::new(dir.path());
         let paths = test_paths.cache();
         let mut events = picker_overlay(None);
-        let layout = picker_layout();
+        let layout = picker_layout(&events);
         // Row 0, column 7 is white, the default displayed color.
         let column = layout.grid_x + 1 + 7 * 4;
         let row = layout.grid_y;
@@ -2094,7 +2148,7 @@ mod tests {
         let test_paths = TestPaths::new(dir.path());
         let paths = test_paths.cache();
         let mut events = picker_overlay(None);
-        let layout = picker_layout();
+        let layout = picker_layout(&events);
         let column = layout.grid_x + 1;
         let row = layout.grid_y + 2;
 
@@ -2148,7 +2202,7 @@ mod tests {
         let paths = test_paths.cache();
         let mut events = EventLoop::new(&state);
         events.terminal_size = (40, 12);
-        let layout = picker_layout();
+        let layout = picker_layout(&picker_overlay(None));
         let click = mouse_event(
             MouseEventKind::Down(MouseButton::Left),
             layout.grid_x + 1,

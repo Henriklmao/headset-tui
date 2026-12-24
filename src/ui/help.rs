@@ -2,11 +2,13 @@ use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::headset::SIDETONE_MAX;
 use ratatui::{
     Frame,
+    layout::Rect,
     text::{Line, Span},
     widgets::Paragraph,
 };
 
 use super::Theme;
+use super::footer::FooterHint;
 use super::modal::{ModalFrame, wrap_message};
 
 /// Logical lines inside the key help overlay before width-aware wrapping.
@@ -89,15 +91,26 @@ pub(super) fn visible_help_lines(total: usize, terminal_height: u16) -> usize {
     }
 }
 
+/// Dynamic footer hints for the help overlay.
+pub(super) fn footer_hints(scrollable: bool) -> Vec<FooterHint> {
+    let mut hints = Vec::new();
+    if scrollable {
+        hints.push(FooterHint::optional("↑/↓ scroll"));
+        hints.push(FooterHint::optional("PgUp/PgDn page"));
+    }
+    hints.push(FooterHint::essential("Esc/?/Enter close"));
+    hints
+}
+
 /// Draw the key help overlay centered over the main screen.
 pub(super) fn draw_help_overlay(
     f: &mut Frame,
+    area: Rect,
     keys: &KeyConfig,
     presets: &[u8; 5],
     scroll: usize,
     theme: &Theme,
 ) {
-    let area = f.area();
     let layout = help_layout(keys, presets, area.width);
     let entries = layout.entries;
     let total = entries.len();
@@ -146,7 +159,7 @@ mod tests {
 
     #[test]
     fn help_overlay_lists_fixed_and_configured_bindings() {
-        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, HEIGHT);
+        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, 30);
 
         for expected in [
             "Key help",
@@ -187,11 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn help_overlay_shows_every_line_at_120x24_without_a_scroll_indicator() {
+    fn help_overlay_shows_every_line_when_tall_enough_without_a_scroll_indicator() {
         let keys = KeyConfig::default();
         let lines = help_overlay_lines(&keys, &DEFAULT_PRESETS);
         assert_eq!(lines.len(), 22);
-        let rendered = render_with_help(&state(), &keys, WIDTH, HEIGHT);
+        let rendered = render_with_help(&state(), &keys, WIDTH, 30);
 
         for line in &lines {
             assert!(
@@ -201,23 +214,38 @@ mod tests {
         }
         assert!(!rendered.contains("1–22/22"), "{rendered}");
         assert!(!rendered.contains("–"), "{rendered}");
+
+        let short = render_with_help(&state(), &keys, WIDTH, HEIGHT);
+        let visible = crate::ui::help_overlay_visible_lines(&state(), &keys, WIDTH, HEIGHT);
+        assert!(
+            short.contains(&format!("1–{visible}/22")),
+            "short terminal should scroll with the footer visible:\n{short}"
+        );
     }
 
     #[test]
     fn help_overlay_scrolls_and_clamps_at_short_heights() {
         let keys = KeyConfig::default();
         assert_eq!(help_overlay_line_count(&keys, &DEFAULT_PRESETS, 80), 22);
+        let visible = crate::ui::help_overlay_visible_lines(&state(), &keys, 80, 16);
+        let max_scroll = 22 - visible;
         let first_page = render_with_help_scroll(&state(), &keys, 80, 16, 0);
         assert!(first_page.contains("Fixed shortcuts"), "{first_page}");
-        assert!(first_page.contains("1–13/22"), "{first_page}");
+        assert!(
+            first_page.contains(&format!("1–{visible}/22")),
+            "{first_page}"
+        );
         assert!(
             !first_page.contains("Esc quits main screen"),
             "{first_page}"
         );
 
-        let last_page = render_with_help_scroll(&state(), &keys, 80, 16, 9);
+        let last_page = render_with_help_scroll(&state(), &keys, 80, 16, max_scroll);
         assert!(last_page.contains("Quit the application"), "{last_page}");
-        assert!(last_page.contains("10–22/22"), "{last_page}");
+        assert!(
+            last_page.contains(&format!("{}–22/22", max_scroll + 1)),
+            "{last_page}"
+        );
         assert!(last_page.contains("Esc quits main screen"), "{last_page}");
         assert!(last_page.contains("Esc/?/Enter closes"), "{last_page}");
         assert!(last_page.contains("Alt/Super unsupported."), "{last_page}");
@@ -230,10 +258,16 @@ mod tests {
             1,
             "{clamped}"
         );
-        assert!(clamped.contains("10–22/22"), "{clamped}");
+        assert!(
+            clamped.contains(&format!("{}–22/22", max_scroll + 1)),
+            "{clamped}"
+        );
 
         let middle = render_with_help_scroll(&state(), &keys, 80, 16, 3);
-        assert!(middle.contains("4–16/22"), "{middle}");
+        assert!(
+            middle.contains(&format!("4–{}/22", visible + 3)),
+            "{middle}"
+        );
     }
 
     #[test]
@@ -279,7 +313,7 @@ mod tests {
 
     #[test]
     fn help_overlay_notes_that_footer_shows_primary_and_configured_keys() {
-        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, HEIGHT);
+        let rendered = render_with_help(&state(), &KeyConfig::default(), WIDTH, 30);
 
         assert!(rendered.contains("Footer shows primary/configured keys only"));
         assert!(rendered.contains("Fixed aliases: h/j/k/l, -/+"));
@@ -324,7 +358,7 @@ mod tests {
     fn help_overlay_renders_in_a_small_terminal() {
         let keys = KeyConfig::default();
         let total = help_overlay_line_count(&keys, &DEFAULT_PRESETS, 40);
-        let visible = visible_help_lines(total, 16);
+        let visible = crate::ui::help_overlay_visible_lines(&state(), &keys, 40, 16);
         let max_scroll = total.saturating_sub(visible);
         assert!(total > 22, "narrow help should wrap to extra rows");
 
