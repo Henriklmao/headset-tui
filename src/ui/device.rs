@@ -156,7 +156,7 @@ pub(super) fn draw_device_modal(
                 wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len();
             let hint_rows =
                 wrap_message(super::equalizer::EQUALIZER_HUB_HINT, estimated_inner_width).len();
-            let content_rows = 1 + hub.modes().len() + message_rows + note_rows + hint_rows;
+            let content_rows = 1 + hub.modes().len().max(1) + message_rows + note_rows + hint_rows;
             (content_rows as u16).saturating_add(5)
         }
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
@@ -691,7 +691,7 @@ mod tests {
 
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(
-            rendered.contains("Equalizer: preset · flat (1/3)"),
+            rendered.contains("Equalizer: preset · Preset 1 (1/3)"),
             "{rendered}"
         );
 
@@ -1667,7 +1667,7 @@ mod tests {
         let rendered = render_with_device(&state(), &editor, WIDTH, 40);
         for expected in [
             "ANC button modes: Not configured ›",
-            "Equalizer: preset · flat (1/1) ›",
+            "Equalizer: preset · Preset 1 (1/1) ›",
             "Mic: unmuted (read-only)",
             "Mic attached: yes (read-only)",
         ] {

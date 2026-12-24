@@ -918,11 +918,6 @@ impl DeviceEditor {
         )
     }
 
-    /// Active equalizer mode, defaulting to preset when nothing was cached.
-    pub fn active_equalizer_mode(&self) -> EqualizerMode {
-        self.equalizer_mode.unwrap_or(EqualizerMode::Preset)
-    }
-
     /// Equalizer modes available from the device capabilities in hub order.
     pub fn available_equalizer_modes(&self) -> Vec<EqualizerMode> {
         let mut modes = Vec::new();
@@ -936,6 +931,24 @@ impl DeviceEditor {
             modes.push(EqualizerMode::Parametric);
         }
         modes
+    }
+
+    /// Active equalizer mode, limited to the modes the device supports.
+    ///
+    /// A cached mode is kept only when it is available. Otherwise this falls
+    /// back to preset when supported, to the first available mode, or to preset
+    /// when the device reports no equalizer capability at all.
+    pub fn active_equalizer_mode(&self) -> EqualizerMode {
+        let modes = self.available_equalizer_modes();
+        if let Some(cached) = self.equalizer_mode
+            && modes.contains(&cached)
+        {
+            return cached;
+        }
+        if modes.contains(&EqualizerMode::Preset) {
+            return EqualizerMode::Preset;
+        }
+        modes.first().copied().unwrap_or(EqualizerMode::Preset)
     }
 
     fn custom_equalizer_band_count(&self) -> usize {
@@ -961,19 +974,7 @@ impl DeviceEditor {
     /// Value part of the single `Equalizer:` row, e.g. `preset · flat (1/4)`.
     pub fn equalizer_label(&self) -> String {
         match self.active_equalizer_mode() {
-            EqualizerMode::Preset => {
-                let index = self.equalizer_preset_index();
-                let name = self
-                    .equalizer_presets
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| "flat".to_string());
-                format!(
-                    "preset · {name} ({}/{})",
-                    index + 1,
-                    self.equalizer_preset_count()
-                )
-            }
+            EqualizerMode::Preset => format!("preset · {}", self.equalizer_preset_label()),
             EqualizerMode::Custom => {
                 format!("custom ({} bands)", self.custom_equalizer_band_count())
             }
@@ -3851,20 +3852,93 @@ mod tests {
         editor.equalizer_presets.clear();
         editor.equalizer_presets_count = None;
         editor.equalizer_preset = 0;
-        assert_eq!(editor.equalizer_label(), "preset · flat (1/1)");
+        assert_eq!(editor.equalizer_label(), "preset · Preset 1 (1/1)");
         assert_eq!(
             editor.equalizer_mode_detail(EqualizerMode::Preset),
             "Preset 1 (1/1)"
         );
 
         editor.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
-        assert_eq!(editor.equalizer_label(), "preset · flat (1/1)");
+        assert_eq!(editor.equalizer_label(), "preset · Preset 1 (1/1)");
         editor.equalizer_mode = Some(EqualizerMode::Parametric);
         assert_eq!(editor.equalizer_label(), "parametric (1 bands)");
         assert_eq!(
             editor.equalizer_mode_detail(EqualizerMode::Parametric),
             "1 bands"
         );
+    }
+
+    #[test]
+    fn active_equalizer_mode_is_limited_to_supported_capabilities() {
+        let mut custom = eq_editor(&["equalizer"]);
+        custom.equalizer_mode = None;
+        assert_eq!(custom.active_equalizer_mode(), EqualizerMode::Custom);
+        assert_eq!(custom.equalizer_label(), "custom (3 bands)");
+        for cached in [
+            EqualizerMode::Preset,
+            EqualizerMode::Parametric,
+            EqualizerMode::Custom,
+        ] {
+            custom.equalizer_mode = Some(cached);
+            assert_eq!(
+                custom.active_equalizer_mode(),
+                EqualizerMode::Custom,
+                "{cached:?}"
+            );
+            assert_eq!(custom.equalizer_label(), "custom (3 bands)", "{cached:?}");
+        }
+        custom.handle_key(press(KeyCode::Enter));
+        assert_eq!(hub(&custom).modes(), &[EqualizerMode::Custom]);
+        assert_eq!(hub(&custom).selected_mode(), Some(EqualizerMode::Custom));
+
+        let bands = vec![
+            band(100, 0.0, 1.0, ParametricKind::Peaking),
+            band(1000, 0.0, 1.0, ParametricKind::Peaking),
+            band(8000, 0.0, 1.0, ParametricKind::Peaking),
+        ];
+        let mut parametric = eq_editor(&["parametric equalizer"]);
+        parametric.parametric_equalizer = Some(bands);
+        parametric.equalizer_mode = None;
+        assert_eq!(
+            parametric.active_equalizer_mode(),
+            EqualizerMode::Parametric
+        );
+        assert_eq!(parametric.equalizer_label(), "parametric (3 bands)");
+        for cached in [
+            EqualizerMode::Preset,
+            EqualizerMode::Custom,
+            EqualizerMode::Parametric,
+        ] {
+            parametric.equalizer_mode = Some(cached);
+            assert_eq!(
+                parametric.active_equalizer_mode(),
+                EqualizerMode::Parametric,
+                "{cached:?}"
+            );
+            assert_eq!(
+                parametric.equalizer_label(),
+                "parametric (3 bands)",
+                "{cached:?}"
+            );
+        }
+        parametric.handle_key(press(KeyCode::Enter));
+        assert_eq!(hub(&parametric).modes(), &[EqualizerMode::Parametric]);
+        assert_eq!(
+            hub(&parametric).selected_mode(),
+            Some(EqualizerMode::Parametric)
+        );
+
+        let mut preset = eq_editor(&["equalizer preset", "equalizer"]);
+        preset.equalizer_presets = vec!["flat".to_string()];
+        preset.equalizer_presets_count = Some(1);
+        preset.equalizer_mode = Some(EqualizerMode::Parametric);
+        assert_eq!(preset.active_equalizer_mode(), EqualizerMode::Preset);
+        assert_eq!(preset.equalizer_label(), "preset · flat (1/1)");
+
+        let mut no_modes = DeviceEditor::new("Device", Vec::new(), None, None, false);
+        no_modes.equalizer_mode = Some(EqualizerMode::Custom);
+        assert_eq!(no_modes.active_equalizer_mode(), EqualizerMode::Preset);
+        assert_eq!(no_modes.equalizer_label(), "preset · Preset 1 (1/1)");
     }
 
     #[test]
