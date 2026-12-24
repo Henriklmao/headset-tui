@@ -468,12 +468,26 @@ pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(format!("headset-tui-device-state{}", mode.suffix()))
 }
 
+/// Path builder for the named equalizer profiles file inside `dir`.
+#[allow(dead_code)]
+pub fn profiles_path_in(dir: &Path, mode: Mode) -> PathBuf {
+    dir.join(format!("profiles{}.toml", mode.suffix()))
+}
+
 /// Config file used at runtime.
 ///
 /// Test mode uses `config.test.toml`, so `--config --test` never touches the
 /// real configuration.
 pub fn config_path(mode: Mode) -> PathBuf {
     config_path_in(&config_dir(), mode)
+}
+
+/// Named equalizer profiles file used at runtime.
+///
+/// Test mode uses `profiles.test.toml`, mirroring [`config_path`].
+#[allow(dead_code)]
+pub fn profiles_path(mode: Mode) -> PathBuf {
+    profiles_path_in(&config_dir(), mode)
 }
 
 /// Sidetone toggle state file used at runtime.
@@ -1008,6 +1022,31 @@ quit = \"r\"
             device_state_path_in(dir.path(), Mode::Normal),
             device_state_path_in(dir.path(), Mode::Test)
         );
+        assert_ne!(
+            profiles_path_in(dir.path(), Mode::Normal),
+            profiles_path_in(dir.path(), Mode::Test)
+        );
+    }
+
+    #[test]
+    fn profiles_path_in_uses_test_suffix_and_stays_inside_directory() {
+        let dir = tempdir().unwrap();
+
+        assert_eq!(
+            profiles_path_in(dir.path(), Mode::Normal),
+            dir.path().join("profiles.toml")
+        );
+        assert_eq!(
+            profiles_path_in(dir.path(), Mode::Test),
+            dir.path().join("profiles.test.toml")
+        );
+        for mode in [Mode::Normal, Mode::Test] {
+            let path = profiles_path_in(dir.path(), mode);
+            assert!(path.starts_with(dir.path()));
+            assert_eq!(path.parent(), Some(dir.path()));
+        }
+        assert!(profiles_path(Mode::Normal).ends_with("profiles.toml"));
+        assert!(profiles_path(Mode::Test).ends_with("profiles.test.toml"));
     }
 
     // ------------------------------------------------------------- defaults
