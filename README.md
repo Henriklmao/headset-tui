@@ -40,6 +40,7 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, v
 - **Optional Waybar Battery Status & Tooltip** — Color-coded Nerd Font icon in Waybar (blue while charging, green >50%, yellow 15–50%, red <15%) with a multiline tooltip showing battery percentage, device name, remaining/full-charge time, and mic mute state. Automatically hides from Waybar when no headset is available.
 - **Interactive Sidetone Gauge (`0–128`)** — Smooth real-time adjustment with debounced device writes: held keys update the TUI immediately and send only the final level to your headset.
 - **5 Configurable Sidetone Presets** — Jump instantly with keys `1`–`5` (default `0, 32, 64, 96, 128`), customizable in the TUI or via `--config`.
+- **Named Equalizer Profiles (`F5` / `F6`)** — Save the current custom or parametric equalizer draft under a name and reload or delete saved profiles per device from either editor. Profiles are validated against the device band count and limits, stored atomically in `profiles.toml` (or `profiles.test.toml` with `--test`), and loaded tolerantly so one bad entry never discards the rest.
 - **Capability-Aware Device Controls (`m`)** — Toggle **lights**, set the **light color** (`#RRGGBB`), toggle **notification sound** and **voice prompts**, set **volume** (`0–128`), toggle the **volume limiter**, cycle **ANC** modes (`Off` → `Noise cancelling` → `Ambient`), switch **equalizer presets**, edit a **custom multi-band equalizer** and a **structured parametric equalizer**, set **microphone volume** (`0–128`), cycle the **microphone noise filter** (`Off` → `Low` → `High`), toggle **rotate to mute**, set **microphone mute LED brightness** (`0–3`), set **inactive time** (`0–90` min), toggle **Bluetooth when powered on**, set **Bluetooth call volume** (`0–100`), cycle **ANC startup mode**, edit **ANC button modes** in a checkbox subview, and view read-only **microphone mute / attachment status**. Unsupported controls are hidden automatically.
 - **Verbose Diagnostics (`v`)** — View battery state, voltage when reported, active mode, sidetone support and source, remaining/full time, key status, read-only **Chatmix** dial position, and a wrapped list of reported capabilities when available.
 - **In-TUI Configuration & Key Help (`c` / `?`)** — Rebind keys interactively with live key capture, automatic duplicate swapping, and a dynamic, scrollable key-help overlay.
@@ -284,7 +285,7 @@ Shows the connected headset name and only the controls and sensors supported by 
   - **Preset**: Press `Enter` or `Space` to cycle reported presets (falling back to `Preset 1..N` without names), write the selected preset, and set the active mode to `preset`. With multiple presets, activating Preset from another mode advances to the next preset; with a single preset it rewrites that preset to switch modes when needed, while a single preset is not rewritten when preset mode is already active.
   - **Custom**: Press `Enter` or `Space` to open the custom band editor.
   - **Parametric**: Press `Enter` or `Space` to open the structured parametric band editor.
-  - Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, `Home`/`End`, or `PgUp`/`PgDn`; `Esc` returns to the device list with the same row selected, and other keys are ignored.
+  - Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, `Home`/`End`, or `PgUp`/`PgDn`; `Esc` returns to the device list with the same row selected, and other keys are ignored. When the current device has saved profiles, the hub also shows a `Saved profiles: N` count.
 - **Mic volume (`0–128`, default display `64`)**: Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels only the edit).
 - **Mic noise filter (`Off` / `Low` / `High`, default `Off`)**: Press `Enter` or `Space` to cycle `Off -> Low -> High -> Off`.
 - **Rotate to mute (`On` / `Off`, default `Off`)**: Press `Enter` or `Space` to toggle.
@@ -322,6 +323,8 @@ Header shows `N bands · step X dB · range min..max` (reordered as `N bands · 
 | `R` | Reset all bands to the baseline |
 | `u` | Undo the last change (up to 16 changes per editor session) |
 | `F2` | Validate and write the curve (`-e 0,2,4,...`); return to the list after a successful write |
+| `F5` | Save the current draft as a named profile with an inline prompt (`Enter` save, `Esc` cancel) |
+| `F6` | Open the saved-profile overlay for this device (`Enter` load, `d` delete with confirmation, `Esc` close) |
 | `Esc` | While typing, cancel only the numeric input; otherwise a clean draft returns to the list immediately and a modified draft first warns, second `Esc` discards and returns |
 | `Tab` / `Shift+Tab`, `Space`, `a`, `d`, `Delete`, `s` | No-op in the custom editor |
 
@@ -345,10 +348,31 @@ Opened from the `Parametric` entry in the equalizer hub (`Equalizer` row). Struc
 | `s` | Stable-sort bands ascending by frequency while the selected band keeps following the same band identity, including duplicate frequencies. Already sorted bands are a no-op without history or dirty state; undo restores the previous order and selection |
 | `u` | Undo the last change (up to 16 changes per editor session) |
 | `F2` | Validate and write the bands (`--parametric-equalizer "FREQ,GAIN,Q,TYPE;..."`); return to the list after a successful write |
+| `F5` | Save the current draft as a named profile with an inline prompt (`Enter` save, `Esc` cancel) |
+| `F6` | Open the saved-profile overlay for this device (`Enter` load, `d` delete with confirmation, `Esc` close) |
 | `Esc` | While typing, cancel only the numeric input; otherwise a clean draft returns immediately and a modified draft first warns, second `Esc` discards and returns |
 | `r` / `R` | No-op in the parametric editor |
 
 The old `+`/`-` adjustment keys are not bound; use `↑`/`↓` for fine steps and `PgUp`/`PgDn` for coarse steps. Editor bounds: frequency `20–20000 Hz` (typed values round to whole Hz), gain within the reported `min..=max` (fallback `-12..12`; gain adjustments and confirmed numeric input snap to `step` around `baseline`, with fallback step `0.5` dB and baseline `0.0` dB when metadata is missing), Q `0.1–20` for editor steps (validation requires Q `> 0` and `<= 20`), at least 1 and at most 16 bands. Validation checks finite values before calling `headsetcontrol` and accepts any finite gain within `min..=max` without re-snapping, because `validate_parametric_bands` remains the hardware check; HeadsetControl performs the final hardware check and any validation or backend/cache write error keeps the draft open and dirty with the error still visible for retry, and the header stays marked as modified. `u` undo restores the previous bands and selected band (including field edits, confirmed numeric input, filter type cycles, add/delete operations, and sorting), clears the discard warning and message, and recomputes the modified state so undoing back to the loaded bands removes the header marker and lets `Esc` close immediately; failed adds/deletes and adjustments or sorting that leave values unchanged are not recorded, and undo is a no-op with empty history.
+
+#### Equalizer Profiles (`F5` / `F6`)
+
+Both equalizer editors can save and reload named profiles for the active device (keyed by its canonical USB ID such as `1038:12ad`, or `unknown` when no ID is reported). Profiles are stored separately from the device cache in `~/.config/headset-tui/profiles.toml` (or `~/.config/headset-tui/profiles.test.toml` with `--test`):
+
+```toml
+[devices."1038:12ad".profiles.Bass]
+kind = "custom"
+bands = [4.0, 2.0, 0.0]
+
+[devices."1038:12ad".profiles.Vocal]
+kind = "parametric"
+bands = [{ freq = 250, gain = -2.0, q = 1.0, kind = "lowshelf" }]
+```
+
+- `F5` opens an inline `Profile name: [name_]` prompt in the editor. Names are trimmed, must be non-empty, at most 32 characters, and cannot contain control characters; invalid input shows a message and keeps the prompt open. If the name already exists for this device, a second confirmation (`Overwrite profile "Name"?`, `Enter`/`y` to overwrite, `Esc`/`n` to cancel) is required. Saving validates the draft first: custom profiles must match the device band count and are snapped/clamped with `validate_equalizer_curve`; parametric profiles are validated with `validate_parametric_bands` against the device gain limits. Errors name the profile and reason, and save/write failures are shown inline without closing the editor or crashing the TUI.
+- `F6` opens a scrollable overlay listing all saved profiles for the current device in name order, with the selected row highlighted and incompatible profiles marked `!` and dimmed (for example a custom profile with the wrong band count or a profile of the other kind). `↑`/`↓`/`Tab`/`Shift+Tab` wrap the selection, `Home`/`End` jump, and `PgUp`/`PgDn` page. `Enter` loads a compatible profile into the draft and marks it modified (`Loaded profile "..."`); loading is recorded in the undo history, so `u` reverts the load to the previous draft. Entering an incompatible profile shows the profile name and reason without closing the overlay. `d` or `Delete` asks `Delete profile "Name"?` (`Enter`/`y` confirms, `Esc`/`n` cancels); deleting updates the file atomically and keeps the overlay open. `Esc` closes the overlay.
+- `F5` and `F6` are ignored while numeric decimal input is active; confirm or cancel the input first. F5/F6 also work as footer detail hints when space allows, while the essential `u undo • F2 apply • Esc back` controls stay prioritized. Applying a draft to the headset remains `F2`.
+- Profile loading is tolerant per entry: malformed or invalid profiles are skipped with warnings while valid profiles remain available; a completely unparseable or unreadable file behaves as empty with a warning, and a missing file is empty without warnings. Warnings are shown in the device modal message. Saves create parent directories, write a temporary file in the same directory, sync it, and rename it over the target so a failed write leaves the previous file intact.
 
 #### Equalizer Metadata, Fallbacks and Limits
 
@@ -413,7 +437,7 @@ headset-tui --device 0x1038:0x12ad --set-sidetone 64
 
 ## Configuration
 
-Configuration is stored at `~/.config/headset-tui/config.toml` and created automatically on first run.
+Configuration is stored at `~/.config/headset-tui/config.toml` and created automatically on first run. Named equalizer profiles are stored alongside it in `~/.config/headset-tui/profiles.toml` (see [Equalizer Profiles](#equalizer-profiles-f5--f6)).
 
 Edit it in three ways:
 1. **Inside the TUI** — Press `c` to open the Configuration modal (`↑`/`↓` or `Tab`/`Shift+Tab` to navigate, `PgUp`/`PgDn` to page by 5 rows, `Home`/`End` to jump, type a key or press `Enter` to capture `Space`/`Enter`/`F5`/`Ctrl+<key>`, `F2` to save, `Esc` to cancel; assigning a key already used by another action swaps both bindings).
@@ -507,6 +531,7 @@ headset-tui --config --test           # Edit isolated test config
 |---|---|---|
 | Headset | Real hardware | HeadsetControl mock (`--test-device`; accepts writes, does not persist device state) |
 | Config | `~/.config/headset-tui/config.toml` | `~/.config/headset-tui/config.test.toml` |
+| Equalizer profiles | `~/.config/headset-tui/profiles.toml` | `~/.config/headset-tui/profiles.test.toml` |
 | Toggle state | `~/.cache/headset-tui-sidetone-state` | `~/.cache/headset-tui-sidetone-state.test` |
 | Sidetone level | `~/.cache/headset-tui-sidetone-level` | `~/.cache/headset-tui-sidetone-level.test` |
 | Lights state (legacy read-only fallback) | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
@@ -531,7 +556,8 @@ Hardware communication sits behind the `Headset` trait, allowing the entire UI a
 | `src/waybar_config.rs` | Safe, atomic JSONC Waybar config installer |
 | `src/app.rs` | UI state, debounced sidetone writes, toggle & state persistence |
 | `src/equalizer.rs` | Equalizer metadata/preset parsing, argument formatting, validation |
-| `src/config.rs` | Config/cache paths, TOML serialization, `--config` wizard |
+| `src/eq_profiles.rs` | Named per-device equalizer profiles, tolerant loading, atomic saving |
+| `src/config.rs` | Config/cache/profile paths, TOML serialization, `--config` wizard |
 | `src/keybinding.rs` | Canonical keybinding parsing (`a`, `space`, `ctrl+n`, `f5`, `?`) |
 | `src/input.rs` | Terminal key events to application actions |
 | `src/config_editor.rs` | In-TUI configuration modal state & key capture |
