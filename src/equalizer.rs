@@ -167,6 +167,18 @@ impl ParametricKind {
             Self::Notch => Self::LowShelf,
         }
     }
+
+    /// Cycle through all filter types in reverse display order.
+    pub fn previous(self) -> Self {
+        match self {
+            Self::LowShelf => Self::Notch,
+            Self::LowPass => Self::LowShelf,
+            Self::Peaking => Self::LowPass,
+            Self::HighPass => Self::Peaking,
+            Self::HighShelf => Self::HighPass,
+            Self::Notch => Self::HighShelf,
+        }
+    }
 }
 
 impl fmt::Display for ParametricKind {
@@ -467,6 +479,10 @@ mod tests {
             assert_eq!(kind.to_string(), args[index]);
             assert_eq!(kind.label(), labels[index]);
             assert_eq!(kind.next(), kinds[(index + 1) % kinds.len()]);
+            assert_eq!(
+                kind.previous(),
+                kinds[(index + kinds.len() - 1) % kinds.len()]
+            );
             assert_eq!(args[index].parse::<ParametricKind>().unwrap(), kind);
         }
         assert!("bogus".parse::<ParametricKind>().is_err());
