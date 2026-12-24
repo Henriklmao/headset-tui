@@ -274,27 +274,24 @@ pub(super) fn draw_device_modal(
     }
 }
 
-fn swatch_style(color: Rgb, theme: &Theme) -> Style {
-    if theme.colors_enabled() {
-        let contrast = contrast_color(color);
-        Style::default()
-            .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
-            .bg(Color::Rgb(color.r, color.g, color.b))
-    } else {
-        Style::default()
-    }
-}
-
 fn swatch_cell_style(color: Rgb, selected: bool, theme: &Theme) -> Style {
-    let base = swatch_style(color, theme);
     if selected {
         if theme.colors_enabled() {
-            base.add_modifier(theme.selected().add_modifier)
+            let contrast = contrast_color(color);
+            Style::default()
+                .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
+                .bg(Color::Rgb(color.r, color.g, color.b))
+                .add_modifier(theme.selected().add_modifier)
         } else {
             theme.selected()
         }
+    } else if theme.colors_enabled() {
+        // Unselected swatches render a full-block glyph, so the terminal
+        // paints the foreground color across the cell. Keep the background
+        // transparent and put the palette RGB on the foreground.
+        Style::default().fg(Color::Rgb(color.r, color.g, color.b))
     } else {
-        base
+        Style::default()
     }
 }
 
@@ -1272,28 +1269,68 @@ mod tests {
         assert_eq!(preview.fg, Color::Rgb(0, 0, 0));
 
         let layout = ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, 120, 24));
-        let mut saw_black_swatch = false;
-        let mut saw_gray_swatch = false;
-        for y in layout.modal.top()..layout.modal.bottom() {
-            for x in layout.modal.left()..layout.modal.right() {
-                let cell = &buffer[(x, y)];
-                if cell.symbol() != "█" && cell.symbol() != "▓" {
-                    continue;
+        let cell_at_grid = |row: usize, column: usize| {
+            let x = layout.grid_x + 1 + column as u16 * 4;
+            let y = layout.grid_y + row as u16;
+            &buffer[(x, y)]
+        };
+        for row in 0..crate::color_picker::PICKER_ROWS {
+            for column in 0..crate::color_picker::PICKER_COLS {
+                let expected = crate::color_picker::palette_color(row, column);
+                let cell = cell_at_grid(row, column);
+                let expected_rgb = Color::Rgb(expected.r, expected.g, expected.b);
+                let selected = row == 0 && column == 7;
+                if selected {
+                    let contrast = crate::color_picker::contrast_color(expected);
+                    assert_eq!(cell.symbol(), "▓");
+                    assert_eq!(cell.bg, expected_rgb);
+                    assert_eq!(cell.fg, Color::Rgb(contrast.r, contrast.g, contrast.b));
+                    assert!(cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+                    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+                } else {
+                    assert_eq!(cell.symbol(), "█");
+                    assert_eq!(
+                        cell.fg, expected_rgb,
+                        "row {row} column {column} should show its palette RGB"
+                    );
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "unselected full-block swatch should have a transparent background"
+                    );
+                    let contrast = crate::color_picker::contrast_color(expected);
+                    assert!(
+                        cell.fg != Color::Rgb(contrast.r, contrast.g, contrast.b)
+                            || contrast == expected,
+                        "row {row} column {column} rendered contrast color instead of palette RGB"
+                    );
                 }
-                assert!(
-                    matches!(cell.bg, Color::Rgb(_, _, _)),
-                    "grid swatch should have an RGB background: {cell:?}"
-                );
-                assert!(
-                    matches!(cell.fg, Color::Rgb(_, _, _)),
-                    "grid swatch should have an RGB foreground: {cell:?}"
-                );
-                saw_black_swatch |= cell.bg == Color::Rgb(0, 0, 0);
-                saw_gray_swatch |= cell.bg == Color::Rgb(0x24, 0x24, 0x24);
             }
         }
-        assert!(saw_black_swatch, "expected black grayscale swatch style");
-        assert!(saw_gray_swatch, "expected dark grayscale swatch style");
+
+        // Selecting another palette entry keeps the actual RGB plus contrast
+        // and selection cues.
+        editor.handle_key(key(KeyCode::Home));
+        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Down));
+        let buffer = render_device_with_theme(&editor, 120, 24, &theme);
+        let layout = ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, 120, 24));
+        let selected_x = layout.grid_x + 1;
+        let selected_y = layout.grid_y + 2;
+        let selected = &buffer[(selected_x, selected_y)];
+        assert_eq!(selected.symbol(), "▓");
+        assert_eq!(selected.bg, Color::Rgb(255, 0, 0));
+        assert_eq!(selected.fg, Color::Rgb(255, 255, 255));
+        assert!(
+            selected
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(selected.modifier.contains(ratatui::style::Modifier::BOLD));
+        let unselected_orange = &buffer[(selected_x + 4, selected_y)];
+        assert_eq!(unselected_orange.symbol(), "█");
+        assert_eq!(unselected_orange.fg, Color::Rgb(255, 128, 0));
+        assert_eq!(unselected_orange.bg, Color::Reset);
     }
 
     #[test]
