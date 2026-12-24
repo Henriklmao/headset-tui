@@ -18,7 +18,6 @@ use crate::equalizer::{
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crate::input::PAGE_STEP;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use std::collections::VecDeque;
 
 /// Default shown for Bluetooth call volume when the cache has no value.
 pub const DEFAULT_BT_CALL_VOLUME: u8 = 50;
@@ -267,8 +266,8 @@ pub struct CustomEqEditor {
     pub info: EqualizerInfo,
     pub bands: Vec<f64>,
     selected: usize,
-    original: Vec<f64>,
-    history: VecDeque<Vec<f64>>,
+    original: Box<[f64]>,
+    history: Vec<Vec<f64>>,
     discard_warned: bool,
 }
 
@@ -276,10 +275,10 @@ impl CustomEqEditor {
     fn new(info: EqualizerInfo, bands: Vec<f64>) -> Self {
         Self {
             info,
-            original: bands.clone(),
+            original: bands.clone().into_boxed_slice(),
             bands,
             selected: 0,
-            history: VecDeque::new(),
+            history: Vec::new(),
             discard_warned: false,
         }
     }
@@ -290,14 +289,14 @@ impl CustomEqEditor {
 
     /// Whether the draft differs from the values loaded when the editor opened.
     pub fn is_dirty(&self) -> bool {
-        self.bands != self.original
+        self.bands.as_slice() != self.original.as_ref()
     }
 
     fn push_history(&mut self, snapshot: Vec<f64>) {
         if self.history.len() == UNDO_HISTORY_LIMIT {
-            self.history.pop_front();
+            self.history.remove(0);
         }
-        self.history.push_back(snapshot);
+        self.history.push(snapshot);
     }
 
     fn adjust_selected(&mut self, direction: f64) {
@@ -337,7 +336,7 @@ impl CustomEqEditor {
     }
 
     fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.history.pop_back() else {
+        let Some(snapshot) = self.history.pop() else {
             return false;
         };
         self.bands = snapshot;
@@ -396,12 +395,72 @@ impl NumericEdit {
     }
 }
 
+/// Reusable decimal input buffer shared by the numeric equalizer fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecimalInput {
+    buffer: String,
+    fresh: bool,
+}
+
+impl DecimalInput {
+    pub(crate) fn new(buffer: impl Into<String>) -> Self {
+        Self {
+            buffer: buffer.into(),
+            fresh: true,
+        }
+    }
+
+    pub(crate) fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    /// Append one typed character, rejecting invalid input without altering
+    /// the buffer. The first edit replaces a freshly prefilled value.
+    pub(crate) fn push(&mut self, character: char) -> Result<(), String> {
+        let current = if self.fresh { "" } else { self.buffer.as_str() };
+        if !character.is_ascii_digit() {
+            match character {
+                '-' if current.is_empty() => {}
+                '-' => return Err("'-' is only allowed at the start".to_string()),
+                '.' if current.contains('.') => {
+                    return Err("Only one decimal point is allowed".to_string());
+                }
+                '.' => {}
+                _ => {
+                    return Err(format!(
+                        "Invalid character '{character}' — use digits, '-' and '.'"
+                    ));
+                }
+            }
+        }
+        if self.fresh {
+            self.buffer.clear();
+            self.fresh = false;
+        }
+        self.buffer.push(character);
+        Ok(())
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        self.buffer.pop();
+        self.fresh = false;
+    }
+
+    pub(crate) fn parse(&self, label: &str) -> Result<f64, String> {
+        self.buffer
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("Invalid {label} value"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct NumericInput {
     band: usize,
     field: ParametricField,
-    buffer: String,
-    fresh: bool,
+    value: DecimalInput,
 }
 
 /// Draft state of the structured parametric equalizer editor.
@@ -412,8 +471,8 @@ pub struct ParametricEditor {
     selected_band: usize,
     selected_field: usize,
     input: Option<NumericInput>,
-    original: Vec<ParametricBand>,
-    history: VecDeque<Vec<ParametricBand>>,
+    original: Box<[ParametricBand]>,
+    history: Vec<Vec<ParametricBand>>,
     discard_warned: bool,
 }
 
@@ -421,12 +480,12 @@ impl ParametricEditor {
     fn new(info: Option<EqualizerInfo>, bands: Vec<ParametricBand>) -> Self {
         Self {
             info,
-            original: bands.clone(),
+            original: bands.clone().into_boxed_slice(),
             bands,
             selected_band: 0,
             selected_field: 0,
             input: None,
-            history: VecDeque::new(),
+            history: Vec::new(),
             discard_warned: false,
         }
     }
@@ -437,18 +496,18 @@ impl ParametricEditor {
 
     /// Whether the draft differs from the bands loaded when the editor opened.
     pub fn is_dirty(&self) -> bool {
-        self.bands != self.original
+        self.bands.as_slice() != self.original.as_ref()
     }
 
     fn push_history(&mut self, snapshot: Vec<ParametricBand>) {
         if self.history.len() == UNDO_HISTORY_LIMIT {
-            self.history.pop_front();
+            self.history.remove(0);
         }
-        self.history.push_back(snapshot);
+        self.history.push(snapshot);
     }
 
     fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.history.pop_back() else {
+        let Some(snapshot) = self.history.pop() else {
             return false;
         };
         self.bands = snapshot;
@@ -469,7 +528,7 @@ impl ParametricEditor {
     }
 
     pub fn edit_buffer(&self) -> Option<&str> {
-        self.input.as_ref().map(|input| input.buffer.as_str())
+        self.input.as_ref().map(|input| input.value.buffer())
     }
 
     fn gain_bounds(&self) -> (f64, f64) {
@@ -558,26 +617,20 @@ impl ParametricEditor {
         self.input = Some(NumericInput {
             band: self.selected_band,
             field,
-            buffer,
-            fresh: true,
+            value: DecimalInput::new(buffer),
         });
     }
 
-    fn edit_char(&mut self, character: char) {
+    fn edit_char(&mut self, character: char) -> Result<(), String> {
         let Some(input) = self.input.as_mut() else {
-            return;
+            return Ok(());
         };
-        if input.fresh {
-            input.buffer.clear();
-            input.fresh = false;
-        }
-        input.buffer.push(character);
+        input.value.push(character)
     }
 
     fn backspace(&mut self) {
         if let Some(input) = self.input.as_mut() {
-            input.buffer.pop();
-            input.fresh = false;
+            input.value.backspace();
         }
     }
 
@@ -585,15 +638,7 @@ impl ParametricEditor {
         let Some(input) = self.input.as_ref() else {
             return Ok(());
         };
-        let parsed = input
-            .buffer
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite());
-        let Some(value) = parsed else {
-            return Err(format!("Invalid {} value", input.field.label()));
-        };
+        let value = input.value.parse(input.field.label())?;
         let field = input.field;
         let band_index = input.band;
         let bounds = self.gain_bounds();
@@ -1716,12 +1761,10 @@ impl DeviceEditor {
 
         if editor.input.is_some() {
             match key.code {
-                KeyCode::Char(character)
-                    if character.is_ascii_digit() || character == '.' || character == '-' =>
-                {
-                    editor.edit_char(character);
-                    self.message = None;
-                }
+                KeyCode::Char(character) => match editor.edit_char(character) {
+                    Ok(()) => self.message = None,
+                    Err(error) => self.message = Some(error),
+                },
                 KeyCode::Backspace => {
                     editor.backspace();
                     self.message = None;
@@ -5218,6 +5261,131 @@ mod tests {
             DeviceOutcome::Continue
         );
         assert_eq!(editor.view(), &DeviceView::List);
+    }
+
+    #[test]
+    fn decimal_input_rejects_invalid_characters_without_mutation() {
+        let mut input = DecimalInput::new("1000");
+        assert!(input.push('x').is_err());
+        assert_eq!(input.buffer(), "1000");
+        // The fresh flag is preserved so the next valid digit replaces it.
+        assert_eq!(input.push('2'), Ok(()));
+        assert_eq!(input.buffer(), "2");
+        assert_eq!(input.push('.'), Ok(()));
+        assert_eq!(input.buffer(), "2.");
+        let duplicate = input.push('.').unwrap_err();
+        assert!(duplicate.contains("one decimal point"), "{duplicate}");
+        assert_eq!(input.buffer(), "2.");
+        let mid_minus = input.push('-').unwrap_err();
+        assert!(mid_minus.contains("start"), "{mid_minus}");
+        assert_eq!(input.buffer(), "2.");
+        assert_eq!(input.push('3'), Ok(()));
+        assert_eq!(input.buffer(), "2.3");
+
+        let mut negative = DecimalInput::new("5");
+        assert_eq!(negative.push('-'), Ok(()));
+        assert_eq!(negative.buffer(), "-");
+        assert!(negative.push('-').is_err());
+        assert_eq!(negative.buffer(), "-");
+        assert_eq!(negative.push('1'), Ok(()));
+        assert_eq!(negative.buffer(), "-1");
+        assert_eq!(negative.parse("Gain"), Ok(-1.0));
+
+        for raw in ["", "-", "."] {
+            let invalid = DecimalInput::new(raw);
+            assert_eq!(
+                invalid.parse("Freq"),
+                Err("Invalid Freq value".to_string()),
+                "{raw:?}"
+            );
+        }
+        let huge = DecimalInput::new("9".repeat(400));
+        assert_eq!(huge.parse("Q"), Err("Invalid Q value".to_string()));
+    }
+
+    #[test]
+    fn parametric_numeric_input_rejects_invalid_typing_and_keeps_editing() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+
+        // Frequency input prefilled with 1000; invalid letters leave it intact.
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('x')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(param.is_editing());
+        assert_eq!(param.edit_buffer(), Some("1000"));
+        assert!(!param.is_dirty());
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Invalid character 'x'")
+        );
+
+        // A valid digit clears the warning and replaces the fresh prefill.
+        editor.handle_key(press(KeyCode::Char('2')));
+        assert_eq!(editor.message, None);
+        editor.handle_key(press(KeyCode::Char('.')));
+        editor.handle_key(press(KeyCode::Char('.')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.edit_buffer(), Some("2."));
+        assert!(editor.message.as_deref().unwrap().contains("decimal"));
+        editor.handle_key(press(KeyCode::Char('-')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.edit_buffer(), Some("2."));
+        assert!(editor.message.as_deref().unwrap().contains("start"));
+        editor.handle_key(press(KeyCode::Char('3')));
+        assert_eq!(editor.message, None);
+
+        // Clearing the buffer and confirming shows a field-specific error and
+        // stays in edit mode without changing the band.
+        for _ in 0..3 {
+            editor.handle_key(press(KeyCode::Backspace));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.edit_buffer(), Some(""));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(param.is_editing());
+        assert!(!param.is_dirty());
+        assert_eq!(editor.message.as_deref(), Some("Invalid Frequency value"));
+        editor.handle_key(press(KeyCode::Esc));
+        assert_eq!(editor.message, None);
+
+        // Gain and Q report their own labels for incomplete/invalid values.
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('-')));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(param.is_editing());
+        assert_eq!(editor.message.as_deref(), Some("Invalid Gain value"));
+        editor.handle_key(press(KeyCode::Esc));
+
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('.')));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert!(param.is_editing());
+        assert_eq!(editor.message.as_deref(), Some("Invalid Q value"));
+        editor.handle_key(press(KeyCode::Esc));
+        assert_eq!(editor.message, None);
     }
 
     #[test]
