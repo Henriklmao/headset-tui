@@ -487,42 +487,43 @@ fn pack_footer_hints(
 ) -> Option<Vec<FooterLine>> {
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut any_token = false;
     for hint in hints {
-        for token in wrap_message(hint.text.trim(), width) {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
+        let wrapped: Vec<String> = wrap_message(hint.text.trim(), width)
+            .into_iter()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if wrapped.is_empty() {
+            continue;
+        }
+        if wrapped.len() == 1 {
+            let text = &wrapped[0];
             if current.is_empty() {
-                if any_token {
-                    let with_bullet = format!("• {token}");
-                    if with_bullet.chars().count() <= width {
-                        current = with_bullet;
-                    } else {
-                        current = token.chars().take(width).collect();
-                    }
-                } else {
-                    current = token.chars().take(width).collect();
-                    any_token = true;
-                }
-                if !current.is_empty() {
-                    any_token = true;
-                }
-                continue;
-            }
-            let candidate = format!("{current} • {token}");
-            if candidate.chars().count() <= width {
-                current = candidate;
+                current.push_str(text);
             } else {
-                lines.push(std::mem::take(&mut current));
-                let with_bullet = format!("• {token}");
-                if with_bullet.chars().count() <= width {
-                    current = with_bullet;
+                let candidate = format!("{current} • {text}");
+                if candidate.chars().count() <= width {
+                    current = candidate;
                 } else {
-                    current = token.chars().take(width).collect();
+                    lines.push(std::mem::take(&mut current));
+                    current.push_str(text);
                 }
-                any_token = true;
+            }
+            continue;
+        }
+
+        // A hint longer than a row wraps via word wrapping on its own clean
+        // rows; no separator is inserted inside it, and its final row stays
+        // open for a following hint.
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        let last_index = wrapped.len() - 1;
+        for (index, line) in wrapped.into_iter().enumerate() {
+            if index == last_index {
+                current = line;
+            } else {
+                lines.push(line);
             }
         }
     }
@@ -948,5 +949,92 @@ mod tests {
         assert!(joined.contains("Esc cancel"), "{joined}");
         assert!(!joined.contains("optional"), "{joined}");
         assert!(lines.iter().all(|line| line.width() <= 30));
+    }
+
+    #[test]
+    fn dynamic_footer_wraps_long_hints_without_mid_hint_bullets() {
+        let long =
+            "headsetcontrol failed to write the requested setting because the device disconnected";
+        let hints = vec![FooterHint::essential(long)];
+        let lines = build_dynamic_footer_lines(&hints, 24, 10);
+        let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+        assert!(texts.len() > 1, "{texts:?}");
+        assert!(
+            texts.iter().all(|line| !line.contains('•')),
+            "a single wrapped hint must not contain separators: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|line| line.chars().count() <= 24 && !line.starts_with('•')),
+            "{texts:?}"
+        );
+        assert_eq!(texts.join(" "), long, "word breaks should be preserved");
+    }
+
+    #[test]
+    fn dynamic_footer_preserves_essentials_at_40_column_widths() {
+        let hints = vec![
+            FooterHint::essential("Enter/Space: choose light color"),
+            FooterHint::optional("↑/↓/Tab select"),
+            FooterHint::optional("PgUp/PgDn page"),
+            FooterHint::essential("Esc close"),
+        ];
+        for max_lines in [3usize, 4] {
+            let lines = build_dynamic_footer_lines(&hints, 38, max_lines);
+            let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+            let joined = texts.join(" ");
+            assert!(texts.len() <= max_lines, "{texts:?}");
+            assert!(
+                joined.contains("Enter/Space: choose light color"),
+                "{texts:?}"
+            );
+            assert!(joined.contains("Esc close"), "{texts:?}");
+            assert!(
+                texts.iter().all(|line| line.chars().count() <= 38
+                    && !line.starts_with('•')
+                    && !line.ends_with('•')),
+                "{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_footer_places_bullets_only_between_hints_on_same_line() {
+        let hints = vec![
+            FooterHint::essential("Enter confirm"),
+            FooterHint::optional("F2 save"),
+            FooterHint::essential("Esc cancel"),
+        ];
+        let lines = build_dynamic_footer_lines(&hints, 20, 2);
+        let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+        assert_eq!(texts, vec!["Enter confirm", "F2 save • Esc cancel"]);
+
+        let lines = build_dynamic_footer_lines(&hints, 16, 3);
+        let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+        assert_eq!(texts, vec!["Enter confirm", "F2 save", "Esc cancel"]);
+        assert!(
+            texts
+                .iter()
+                .all(|line| !line.starts_with('•') && !line.ends_with('•'))
+        );
+
+        let mixed = vec![
+            FooterHint::essential("Enter apply"),
+            FooterHint::optional("a long optional hint that wraps after the first row"),
+        ];
+        let lines = build_dynamic_footer_lines(&mixed, 20, 10);
+        let texts: Vec<String> = lines.iter().map(FooterLine::text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("Enter apply"));
+        assert!(
+            texts
+                .iter()
+                .all(|line| !line.starts_with('•') && !line.ends_with('•')),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.contains("long optional")),
+            "{texts:?}"
+        );
     }
 }

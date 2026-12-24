@@ -1971,21 +1971,42 @@ mod tests {
         );
         editor.handle_key(key(KeyCode::Enter));
         let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in [
+            "↑/↓/Tab select",
+            "Enter/Space toggle",
+            "F2 save",
+            "Esc cancel",
+        ] {
+            assert!(
+                compact_text(&rendered).contains(&compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
-            compact_text(&rendered).contains(&compact_text("↑/↓/Tab select • Enter/Space toggle")),
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with('•')),
             "{rendered}"
         );
 
         let editor =
             DeviceEditor::new("Test Device", vec!["lights".to_string()], None, None, false);
         let rendered = render_with_device(&state(), &editor, 40, 16);
+        for expected in [
+            "Enter/Space: toggle",
+            "↑/↓/Tab select",
+            "PgUp/PgDn page",
+            "Esc close",
+        ] {
+            assert!(
+                compact_text(&rendered).contains(&compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
-            compact_text(&rendered)
-                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
-            "{rendered}"
-        );
-        assert!(
-            compact_text(&rendered).contains(&compact_text("Enter/Space: toggle")),
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with('•')),
             "{rendered}"
         );
     }
@@ -2304,9 +2325,16 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        for expected in ["↑/↓/Tab select", "PgUp/PgDn page", "Esc close"] {
+            assert!(
+                compact_text(&rendered).contains(&compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
-            compact_text(&rendered)
-                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with('•')),
             "{rendered}"
         );
         assert!(!rendered.contains("more up"), "{rendered}");
@@ -2321,9 +2349,16 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
+        for expected in ["↑/↓/Tab select", "PgUp/PgDn page", "Esc close"] {
+            assert!(
+                compact_text(&rendered).contains(&compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
-            compact_text(&rendered)
-                .contains(&compact_text("↑/↓/Tab select • PgUp/PgDn page • Esc close")),
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with('•')),
             "{rendered}"
         );
     }
@@ -2529,10 +2564,16 @@ mod tests {
                 );
             }
             let compact = compact_text(&rendered);
+            for expected in ["↑/↓ select", "Enter load", "d delete", "Esc close"] {
+                assert!(
+                    compact.contains(&compact_text(expected)),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
             assert!(
-                compact.contains(&compact_text(
-                    "↑/↓ select • Enter load • d delete • Esc close"
-                )),
+                !rendered
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('•')),
                 "{width}x{height}:\n{rendered}"
             );
             if width == WIDTH {
@@ -2561,10 +2602,12 @@ mod tests {
                 rendered.contains("Delete profile \"Bass\"?"),
                 "{width}x{height}:\n{rendered}"
             );
-            assert!(
-                compact_text(&rendered).contains(&compact_text("Enter/y delete • Esc/n cancel")),
-                "{width}x{height}:\n{rendered}"
-            );
+            for expected in ["Enter/y delete", "Esc/n cancel"] {
+                assert!(
+                    compact_text(&rendered).contains(&compact_text(expected)),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
             if width == WIDTH {
                 assert_cell_style(&buffer, "Delete profile", theme().warning());
             }
@@ -2657,10 +2700,16 @@ mod tests {
         assert!(rendered.contains("Saved profiles (3)"), "{rendered}");
         assert!(rendered.contains("Bass (custom"), "{rendered}");
         let compact = compact_text(&rendered);
+        for expected in ["↑/↓ select", "Enter load", "d delete", "Esc close"] {
+            assert!(
+                compact.contains(&compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
-            compact.contains(&compact_text(
-                "↑/↓ select • Enter load • d delete • Esc close"
-            )),
+            !rendered
+                .lines()
+                .any(|line| line.trim_start().starts_with('•')),
             "{rendered}"
         );
     }

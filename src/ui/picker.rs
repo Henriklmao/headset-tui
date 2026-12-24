@@ -348,10 +348,21 @@ mod tests {
 
             assert!(rendered.contains("Mystery Headset"), "{context}");
             assert!(rendered.contains("Esc close"), "{context}");
+            for expected in [
+                "↑/↓/Tab select",
+                "PgUp/PgDn page",
+                "Enter select",
+                "Esc close",
+            ] {
+                assert!(
+                    compact_text(&rendered).contains(&compact_text(expected)),
+                    "{context} missing {expected:?}"
+                );
+            }
             assert!(
-                compact_text(&rendered).contains(&compact_text(
-                    "↑/↓/Tab select • PgUp/PgDn page • Enter select"
-                )),
+                !rendered
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('•')),
                 "{context}"
             );
             assert_wrapped_text(&rendered, LONG_ERROR);

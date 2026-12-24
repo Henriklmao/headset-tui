@@ -1205,12 +1205,12 @@ mod tests {
             "{rendered}"
         );
         let compact = crate::ui::tests::compact_text(&rendered);
-        assert!(
-            compact.contains(&crate::ui::tests::compact_text(
-                "↑/↓ select • Enter/Space choose • Esc back"
-            )),
-            "{rendered}"
-        );
+        for expected in ["↑/↓ select", "Enter/Space choose", "Esc back"] {
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
             compact.contains(&crate::ui::tests::compact_text(
                 "HeadsetControl has no active-mode readback"
@@ -1228,12 +1228,12 @@ mod tests {
         );
         assert!(rendered.contains("write failed"), "{rendered}");
         let compact = crate::ui::tests::compact_text(&rendered);
-        assert!(
-            compact.contains(&crate::ui::tests::compact_text(
-                "↑/↓ select • Enter/Space choose • Esc back"
-            )),
-            "{rendered}"
-        );
+        for expected in ["↑/↓ select", "Enter/Space choose", "Esc back"] {
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(expected)),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
         assert!(
             !compact.contains(&crate::ui::tests::compact_text(
                 "HeadsetControl has no active-mode readback"
@@ -1292,12 +1292,13 @@ mod tests {
             );
             assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
             assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
-            assert!(
-                crate::ui::tests::compact_text(&rendered).contains(
-                    &crate::ui::tests::compact_text("↑/↓ select • Enter/Space choose • Esc back")
-                ),
-                "{width}x{height}:\n{rendered}"
-            );
+            let compact = crate::ui::tests::compact_text(&rendered);
+            for expected in ["↑/↓ select", "Enter/Space choose", "Esc back"] {
+                assert!(
+                    compact.contains(&crate::ui::tests::compact_text(expected)),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
             if height == 16 {
                 assert!(
                     crate::ui::tests::compact_text(&rendered).contains(
