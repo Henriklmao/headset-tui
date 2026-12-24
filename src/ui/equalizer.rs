@@ -1,5 +1,5 @@
 use crate::device_editor::{
-    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField,
+    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfilePrompt,
 };
 use crate::equalizer::{ParametricBand, parametric_response};
 use ratatui::{
@@ -24,13 +24,14 @@ const EDITOR_INPUT_FOOTER: &str = "Enter confirm • Esc cancel input";
 const EDITOR_INPUT_DETAIL: &str = "Numeric edit • digits . -";
 const MAX_EDITOR_FOOTER_ROWS: usize = 3;
 
-const CUSTOM_FOOTER_DETAILS: [&str; 6] = [
+const CUSTOM_FOOTER_DETAILS: [&str; 7] = [
     "←/→ band",
     "↑/↓ gain",
     "PgUp/PgDn ±5",
     "Home/End",
     "Enter edit gain",
     "r/R reset",
+    "F5/F6 profiles",
 ];
 
 const EQ_FREQUENCY_MIN: f64 = 20.0;
@@ -48,7 +49,7 @@ const RESPONSE_CHART_MAX_ROWS: usize = 8;
 /// vertical subcell (top to bottom) within one 2x4 cell.
 const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-const PARAMETRIC_FOOTER_DETAILS: [&str; 10] = [
+const PARAMETRIC_FOOTER_DETAILS: [&str; 11] = [
     "←/→ band",
     "Tab/ShiftTab field",
     "↑/↓ adjust",
@@ -59,6 +60,7 @@ const PARAMETRIC_FOOTER_DETAILS: [&str; 10] = [
     "a add",
     "d del",
     "s sort",
+    "F5/F6 profiles",
 ];
 
 /// Build prioritized editor footer lines within `budget` rows.
@@ -114,8 +116,11 @@ fn editor_footer_lines(
     budget: usize,
     editing: bool,
     details: &[&str],
+    prompt: Option<&ProfilePrompt>,
 ) -> Vec<String> {
-    if editing {
+    if let Some(prompt) = prompt {
+        prioritized_footer_lines(width, budget, &[prompt.footer_hint()], &[])
+    } else if editing {
         prioritized_footer_lines(
             width,
             budget,
@@ -125,6 +130,13 @@ fn editor_footer_lines(
     } else {
         prioritized_footer_lines(width, budget, &[EDITOR_ESSENTIAL_FOOTER], details)
     }
+}
+
+fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    wrap_message(&prompt.text(), width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, theme.warning())))
+        .collect()
 }
 
 /// Add the modified marker to an editor header, preferring `modified` when
@@ -663,7 +675,7 @@ pub(super) fn equalizer_hub_lines(
     inner: Rect,
     editor: &DeviceEditor,
     hub: &EqualizerHub,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
@@ -696,6 +708,14 @@ pub(super) fn equalizer_hub_lines(
         }
     }
 
+    let profile_count = editor.profile_count();
+    if profile_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("Saved profiles: {profile_count}"),
+            theme.muted(),
+        )));
+    }
+
     let mut hint_lines: Vec<Line<'static>> = wrap_message(EQUALIZER_HUB_HINT, inner_width)
         .into_iter()
         .map(|line| Line::from(Span::styled(line, hint_style)))
@@ -708,11 +728,8 @@ pub(super) fn equalizer_hub_lines(
     let available_rows = max_rows.saturating_sub(fixed_rows + hint_lines.len());
 
     // Messages take priority over the note; keep the hint reserved above.
-    let rendered_messages: Vec<Line<'static>> = message_lines
-        .iter()
-        .take(available_rows)
-        .map(|message| Line::from(Span::styled(message.clone(), theme.error())))
-        .collect();
+    let rendered_messages: Vec<Line<'static>> =
+        message_lines.iter().take(available_rows).cloned().collect();
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
     let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
     let rendered_note: Vec<Line<'static>> = if note_lines.len() <= remaining_rows {
@@ -734,7 +751,7 @@ pub(super) fn custom_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     custom: &CustomEqEditor,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
@@ -782,21 +799,29 @@ pub(super) fn custom_equalizer_lines(
         ]));
     }
 
+    let prompt = custom.profile_prompt();
+    let prompt_lines = prompt
+        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
+        .unwrap_or_default();
+    let prompt_rows = prompt_lines.len();
+    let extra_rows = message_lines.len() + prompt_rows;
     let footer_budget = usize::from(inner.height)
-        .saturating_sub(2 + message_lines.len())
+        .saturating_sub(2 + extra_rows)
         .min(MAX_EDITOR_FOOTER_ROWS);
     let footer_lines = editor_footer_lines(
         inner_width,
         footer_budget,
         custom.is_editing(),
         &CUSTOM_FOOTER_DETAILS,
+        prompt,
     );
     let footer_rows = footer_lines.len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + footer_rows + message_lines.len();
+    let fixed_lines = 2 + footer_rows + extra_rows;
     let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
     let chart_rows = available_rows.saturating_sub(label_rows);
+    lines.extend(prompt_lines);
     if total > 0 {
         if chart_rows >= 3 {
             let (chart_lines, label_lines) = eq_chart_lines(
@@ -830,9 +855,7 @@ pub(super) fn custom_equalizer_lines(
         }
     }
 
-    for message in message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
+    lines.extend(message_lines.iter().cloned());
     let hint_style = theme.muted();
     for hint in footer_lines {
         lines.push(Line::from(Span::styled(hint, hint_style)));
@@ -844,7 +867,7 @@ pub(super) fn parametric_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     param: &ParametricEditor,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let (min, max) = param
@@ -854,15 +877,22 @@ pub(super) fn parametric_equalizer_lines(
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
+    let prompt = param.profile_prompt();
+    let prompt_lines = prompt
+        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
+        .unwrap_or_default();
+    let prompt_rows = prompt_lines.len();
+    let extra_rows = message_lines.len() + prompt_rows;
     let reserved_rows = if total == 0 { 2 } else { 4 };
     let footer_budget = usize::from(inner.height)
-        .saturating_sub(reserved_rows + message_lines.len())
+        .saturating_sub(reserved_rows + extra_rows)
         .min(MAX_EDITOR_FOOTER_ROWS);
     let footer_lines = editor_footer_lines(
         inner_width,
         footer_budget,
         param.is_editing(),
         &PARAMETRIC_FOOTER_DETAILS,
+        prompt,
     );
     let footer_rows = footer_lines.len();
     let mut lines = Vec::new();
@@ -878,6 +908,7 @@ pub(super) fn parametric_equalizer_lines(
         inner_width,
     );
     lines.push(Line::from(Span::styled(header, theme.muted())));
+    lines.extend(prompt_lines);
 
     if total == 0 {
         lines.push(Line::from(Span::styled(
@@ -887,7 +918,7 @@ pub(super) fn parametric_equalizer_lines(
     } else {
         // Header, field grid and footer are always visible; the chart,
         // labels and selected-band heading use the remaining rows.
-        let fixed_lines = 1 + 2 + footer_rows + message_lines.len();
+        let fixed_lines = 1 + 2 + footer_rows + extra_rows;
         let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
         let scale = EqScale { min, max, baseline };
         let show_response =
@@ -964,9 +995,7 @@ pub(super) fn parametric_equalizer_lines(
         }
     }
 
-    for message in message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
+    lines.extend(message_lines.iter().cloned());
     let hint_style = theme.muted();
     for hint in footer_lines {
         lines.push(Line::from(Span::styled(hint, hint_style)));
@@ -1249,6 +1278,67 @@ mod tests {
             rendered.contains("Esc back") || rendered.contains("Esc"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn equalizer_hub_shows_saved_profile_count_for_the_active_device() {
+        let mut editor = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(!rendered.contains("Saved profiles"), "{rendered}");
+
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles.insert(
+            "unknown",
+            "Vocal".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles.insert(
+            "f00b:a00c",
+            "Other".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        editor.set_profiles("unknown", profiles);
+        assert_eq!(editor.profile_count(), 2);
+
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+        assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
+        assert!(!rendered.contains("Other"), "{rendered}");
+        assert_cell_style(&buffer, "Saved profiles: 2", theme().muted());
+
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
+            assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
+            assert!(
+                crate::ui::tests::compact_text(&rendered).contains(
+                    &crate::ui::tests::compact_text("↑/↓ select • Enter/Space choose • Esc back")
+                ),
+                "{width}x{height}:\n{rendered}"
+            );
+            if height == 16 {
+                assert!(
+                    crate::ui::tests::compact_text(&rendered).contains(
+                        &crate::ui::tests::compact_text(
+                            "HeadsetControl has no active-mode readback"
+                        )
+                    ),
+                    "{rendered}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2537,6 +2627,217 @@ mod tests {
             assert!(
                 rendered.contains(label),
                 "missing {label:?} for {freq} Hz:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn equalizer_editors_wide_footer_shows_profile_shortcuts() {
+        let custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        for (width, height) in [(120u16, 24u16), (200, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5/F6 profiles"),
+                "{width}x{height} missing profile shortcut hint:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5") && rendered.contains("F6"),
+                "{rendered}"
+            );
+        }
+
+        let param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        for (width, height) in [(120u16, 24u16), (200, 24)] {
+            let rendered = render_with_device(&state(), &param, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5/F6 profiles"),
+                "{width}x{height} missing profile shortcut hint:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("F5") && rendered.contains("F6"),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn equalizer_editors_render_profile_save_prompt_within_40x12() {
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.set_profiles("unknown", profiles);
+        custom.handle_key(key(KeyCode::F(5)));
+        for character in "Bass".chars() {
+            custom.handle_key(key(KeyCode::Char(character)));
+        }
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Profile name: [Bass_]"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                crate::ui::tests::compact_text(&rendered)
+                    .contains(&crate::ui::tests::compact_text("Enter save • Esc cancel")),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
+
+        custom.handle_key(key(KeyCode::Enter));
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Overwrite profile \"Bass\"?"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                crate::ui::tests::compact_text(&rendered).contains(
+                    &crate::ui::tests::compact_text("Enter/y overwrite • Esc/n cancel")
+                ),
+                "{width}x{height}:\n{rendered}"
+            );
+        }
+
+        let mut param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        param.handle_key(key(KeyCode::F(5)));
+        for character in "Vocal".chars() {
+            param.handle_key(key(KeyCode::Char(character)));
+        }
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &param, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(rendered.contains("Profile name: [Vocal_]"), "{rendered}");
+            assert!(rendered.contains("Enter save"), "{rendered}");
+            assert!(rendered.contains("Band 1/1"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn equalizer_views_style_profile_success_messages_with_success_role() {
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.message = Some("Saved profile \"Bass\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &custom, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Saved profile", theme().success());
+
+        custom.message = Some("Could not save profile \"Bass\": disk full".to_string());
+        let buffer = render_with_device_buffer(&state(), &custom, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Could not save", theme().error());
+
+        let mut param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        param.message = Some("Loaded profile \"Vocal\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &param, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Loaded profile", theme().success());
+
+        let mut hub = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        hub.message = Some("Deleted profile \"Bass\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &hub, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Deleted profile", theme().success());
+    }
+
+    #[test]
+    fn equalizer_editor_handles_wide_unicode_profile_name_prompt_and_confirm() {
+        let wide_name = "低音增强超长名称测试一二";
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            wide_name.to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.set_profiles("unknown", profiles);
+        custom.handle_key(key(KeyCode::F(5)));
+        for character in wide_name.chars() {
+            custom.handle_key(key(KeyCode::Char(character)));
+        }
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Profile name:"), "{rendered}");
+            assert!(rendered.contains("低"), "{rendered}");
+            let compact = crate::ui::tests::compact_text(&rendered);
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text("Enter save • Esc cancel")),
+                "{rendered}"
+            );
+        }
+
+        custom.handle_key(key(KeyCode::Enter));
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Overwrite profile"), "{rendered}");
+            assert!(rendered.contains("低"), "{rendered}");
+            let compact = crate::ui::tests::compact_text(&rendered);
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(
+                    "Enter/y overwrite • Esc/n cancel"
+                )),
+                "{rendered}"
             );
         }
     }

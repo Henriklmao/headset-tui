@@ -1,5 +1,8 @@
 use crate::app::{BT_CALL_VOLUME_MAX, INACTIVE_TIME_MAX, UiState};
-use crate::device_editor::{ButtonModesEditor, DeviceEditor, DeviceRow, DeviceView};
+use crate::device_editor::{
+    ButtonModesEditor, DeviceEditor, DeviceRow, DeviceView, ProfileOverlay,
+};
+use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -9,7 +12,7 @@ use ratatui::{
 };
 
 use super::Theme;
-use super::modal::{ModalFrame, ScrollWindow, push_wrapped, wrap_message};
+use super::modal::{ModalFrame, ScrollWindow, fit_display_width, push_wrapped, wrap_message};
 
 /// One rendered entry in the device list. Section headings are not selectable;
 /// row indices always refer to `DeviceEditor::rows()`.
@@ -108,6 +111,19 @@ fn row_action_hint(row: DeviceRow) -> &'static str {
 
 const LIST_GLOBAL_HINT: &str = "↑/↓/Tab select • PgUp/PgDn page • Esc close";
 
+/// Style successful profile operations with the success role and other
+/// modal messages as errors.
+pub(super) fn message_style(message: &str, theme: &Theme) -> Style {
+    if message.starts_with("Saved profile \"")
+        || message.starts_with("Loaded profile \"")
+        || message.starts_with("Deleted profile \"")
+    {
+        theme.success()
+    } else {
+        theme.error()
+    }
+}
+
 /// Draw the device controls modal centered over the main screen.
 pub(super) fn draw_device_modal(
     f: &mut Frame,
@@ -156,8 +172,10 @@ pub(super) fn draw_device_modal(
                 wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len();
             let hint_rows =
                 wrap_message(super::equalizer::EQUALIZER_HUB_HINT, estimated_inner_width).len();
-            let content_rows = 1 + hub.modes().len().max(1) + message_rows + note_rows + hint_rows;
-            (content_rows as u16).saturating_add(5)
+            let profile_rows = usize::from(editor.profile_count() > 0);
+            let content_rows =
+                1 + hub.modes().len().max(1) + profile_rows + message_rows + note_rows + hint_rows;
+            u16::try_from(content_rows.saturating_add(5)).unwrap_or(u16::MAX)
         }
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
     };
@@ -171,8 +189,14 @@ pub(super) fn draw_device_modal(
     let modal = ModalFrame::new(area, 78, desired_height, title, theme);
     let inner = modal.render(f);
     let inner_width = usize::from(inner.width);
-    let message_lines = message
-        .map(|message| wrap_message(message, inner_width))
+    let message_lines: Vec<Line<'static>> = message
+        .map(|message| {
+            let style = message_style(message, theme);
+            wrap_message(message, inner_width)
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, style)))
+                .collect()
+        })
         .unwrap_or_default();
 
     if let DeviceView::AncButtonModes(subview) = editor.view() {
@@ -192,9 +216,7 @@ pub(super) fn draw_device_modal(
             let padded = format!("{text:<width$}", width = inner_width);
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
-        for message in &message_lines {
-            lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-        }
+        lines.extend(message_lines.iter().cloned());
         let hint_style = theme.muted();
         push_wrapped(
             &mut lines,
@@ -227,6 +249,153 @@ pub(super) fn draw_device_modal(
         DeviceView::AncButtonModes(_) => unreachable!("handled above"),
     };
 
+    f.render_widget(Paragraph::new(lines), inner);
+
+    match editor.view() {
+        DeviceView::EqualizerCurve(custom) => {
+            if let Some(overlay) = custom.profile_overlay() {
+                draw_profile_overlay(
+                    f,
+                    editor,
+                    overlay,
+                    |name, profile| validate_custom_profile(name, profile, &custom.info).is_ok(),
+                    theme,
+                );
+            }
+        }
+        DeviceView::Parametric(param) => {
+            if let Some(overlay) = param.profile_overlay() {
+                draw_profile_overlay(
+                    f,
+                    editor,
+                    overlay,
+                    |name, profile| {
+                        validate_parametric_profile(name, profile, param.info.as_ref()).is_ok()
+                    },
+                    theme,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_profile_overlay<F>(
+    f: &mut Frame,
+    editor: &DeviceEditor,
+    overlay: &ProfileOverlay,
+    compatible: F,
+    theme: &Theme,
+) where
+    F: Fn(&str, &EqProfile) -> bool,
+{
+    let area = f.area();
+    let entries = editor.device_profiles();
+    let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(60).saturating_sub(2));
+    let footer_hint = if overlay.delete_confirm().is_some() {
+        "Enter/y delete • Esc/n cancel"
+    } else {
+        "↑/↓ select • Enter load • d delete • Esc close"
+    };
+    let confirm_rows = overlay
+        .delete_confirm()
+        .map(|name| {
+            wrap_message(
+                &format!("Delete profile \"{name}\"?"),
+                estimated_inner_width,
+            )
+            .len()
+        })
+        .unwrap_or(0);
+    let message_rows = editor
+        .message
+        .as_deref()
+        .map(|message| wrap_message(message, estimated_inner_width).len())
+        .unwrap_or(0);
+    let hint_rows = wrap_message(footer_hint, estimated_inner_width).len();
+    let list_rows = entries.len().max(1);
+    let bottom_rows = confirm_rows + message_rows + hint_rows;
+    let max_height = usize::from(area.height.saturating_sub(2).max(3));
+    let desired_height = list_rows
+        .saturating_add(bottom_rows)
+        .saturating_add(2)
+        .min(max_height) as u16;
+    let title = format!(" Saved profiles ({}) ", entries.len());
+    let modal = ModalFrame::new(area, 60, desired_height, title, theme);
+    let inner = modal.render(f);
+    let inner_width = usize::from(inner.width);
+    let inner_height = usize::from(inner.height);
+
+    let confirm_lines: Vec<String> = overlay
+        .delete_confirm()
+        .map(|name| wrap_message(&format!("Delete profile \"{name}\"?"), inner_width))
+        .unwrap_or_default();
+    let mut hint_lines = wrap_message(footer_hint, inner_width);
+    let max_hint = inner_height.saturating_sub(confirm_lines.len()).max(1);
+    hint_lines.truncate(max_hint);
+    let bottom_fixed = confirm_lines.len() + hint_lines.len();
+    let list_reserve = 1usize.min(inner_height.saturating_sub(bottom_fixed));
+    let message_budget = inner_height.saturating_sub(bottom_fixed + list_reserve);
+    let message_lines: Vec<String> = editor
+        .message
+        .as_deref()
+        .map(|message| wrap_message(message, inner_width))
+        .unwrap_or_default()
+        .into_iter()
+        .take(message_budget)
+        .collect();
+    let bottom_rows = confirm_lines.len() + message_lines.len() + hint_lines.len();
+    let list_height = inner_height.saturating_sub(bottom_rows);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if list_height > 0 {
+        if entries.is_empty() {
+            lines.push(Line::from(Span::styled("No saved profiles", theme.muted())));
+        } else {
+            let selected = overlay.selected().min(entries.len() - 1);
+            let scroll = ScrollWindow::new(entries.len(), selected, list_height);
+            let indicator_style = theme.muted();
+            if let Some(indicator) = scroll.up_indicator(indicator_style) {
+                lines.push(indicator);
+            }
+            for (index, (name, profile)) in entries
+                .iter()
+                .enumerate()
+                .skip(scroll.start)
+                .take(scroll.end - scroll.start)
+            {
+                let is_compatible = compatible(name, profile);
+                let marker = if is_compatible { "  " } else { "! " };
+                let text = format!("{marker}{name} ({})", profile.summary());
+                let padded = fit_display_width(&text, inner_width);
+                let style = if index == selected {
+                    theme.selected()
+                } else if is_compatible {
+                    Style::default()
+                } else {
+                    theme.read_only()
+                };
+                lines.push(Line::from(Span::styled(padded, style)));
+            }
+            if let Some(indicator) = scroll.down_indicator(indicator_style) {
+                lines.push(indicator);
+            }
+        }
+    }
+    for line in confirm_lines {
+        lines.push(Line::from(Span::styled(line, theme.warning())));
+    }
+    let overlay_message_style = editor
+        .message
+        .as_deref()
+        .map(|message| message_style(message, theme))
+        .unwrap_or_else(|| theme.error());
+    for line in message_lines {
+        lines.push(Line::from(Span::styled(line, overlay_message_style)));
+    }
+    for line in hint_lines {
+        lines.push(Line::from(Span::styled(line, theme.muted())));
+    }
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -267,7 +436,7 @@ fn device_list_lines(
     editor: &DeviceEditor,
     rows: &[DeviceRow],
     entries: &[DeviceListEntry],
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
@@ -456,9 +625,7 @@ fn device_list_lines(
         lines.push(indicator);
     }
 
-    for message in message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
+    lines.extend(message_lines.iter().cloned());
 
     let hint_style = theme.muted();
     push_wrapped(&mut lines, help_line, inner_width, hint_style);
@@ -1846,5 +2013,323 @@ mod tests {
         assert!(rendered.contains("▼ 13"), "{rendered}");
         assert!(!rendered.contains("▼ 24"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
+    }
+
+    fn profile_overlay_editor(
+        custom: bool,
+        profiles: crate::eq_profiles::EqProfiles,
+    ) -> DeviceEditor {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![if custom {
+                "equalizer".to_string()
+            } else {
+                "parametric equalizer".to_string()
+            }],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_info = Some(eq_info(3));
+        if custom {
+            editor.equalizer_curve = Some(vec![0.0; 3]);
+        } else {
+            editor.parametric_equalizer = Some(vec![eq_band(
+                1000,
+                0.0,
+                1.0,
+                crate::equalizer::ParametricKind::Peaking,
+            )]);
+        }
+        editor.set_profiles("unknown", profiles);
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::F(6)));
+        editor
+    }
+
+    fn overlay_profiles() -> crate::eq_profiles::EqProfiles {
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![4.0, -2.0, 1.0]),
+        );
+        profiles.insert(
+            "unknown",
+            "Vocal".to_string(),
+            crate::eq_profiles::EqProfile::Parametric(vec![eq_band(
+                250,
+                -2.0,
+                1.0,
+                crate::equalizer::ParametricKind::LowShelf,
+            )]),
+        );
+        profiles.insert(
+            "unknown",
+            "A very long profile name that still fits".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles
+    }
+
+    #[test]
+    fn profile_overlay_renders_list_markers_and_footer_without_overflow() {
+        let mut editor = profile_overlay_editor(true, overlay_profiles());
+        editor.handle_key(key(KeyCode::Down));
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
+            let buffer = render_with_device_buffer(&state(), &editor, width, height);
+            let rendered = crate::ui::tests::buffer_to_string(&buffer);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            for expected in [
+                "Saved profiles (3)",
+                "Bass (custom",
+                "Vocal (parametric",
+                "A very long profile name",
+            ] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+            let compact = compact_text(&rendered);
+            assert!(
+                compact.contains(&compact_text(
+                    "↑/↓ select • Enter load • d delete • Esc close"
+                )),
+                "{width}x{height}:\n{rendered}"
+            );
+            if width == WIDTH {
+                assert_cell_style(&buffer, "Bass (custom", theme().selected());
+                assert_cell_style(&buffer, "Vocal (parametric", theme().read_only());
+                assert_cell_style(&buffer, "Enter load", theme().muted());
+            }
+            assert!(
+                rendered.lines().any(|line| line.contains("! Vocal")),
+                "incompatible profile marker missing:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::Char('d')));
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
+            let buffer = render_with_device_buffer(&state(), &editor, width, height);
+            let rendered = crate::ui::tests::buffer_to_string(&buffer);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Delete profile \"Bass\"?"),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(
+                compact_text(&rendered).contains(&compact_text("Enter/y delete • Esc/n cancel")),
+                "{width}x{height}:\n{rendered}"
+            );
+            if width == WIDTH {
+                assert_cell_style(&buffer, "Delete profile", theme().warning());
+            }
+        }
+    }
+
+    #[test]
+    fn profile_overlay_renders_param_compatibility_and_empty_state() {
+        let editor = profile_overlay_editor(false, overlay_profiles());
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("! Bass"), "{rendered}");
+        assert!(rendered.contains("  Vocal (parametric"), "{rendered}");
+        assert!(rendered.contains("A very long profile name"), "{rendered}");
+
+        let mut empty = profile_overlay_editor(true, crate::eq_profiles::EqProfiles::default());
+        for (width, height) in [(40u16, 12u16), (120, 24)] {
+            let rendered = render_with_device(&state(), &empty, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(rendered.contains("Saved profiles (0)"), "{rendered}");
+            assert!(rendered.contains("No saved profiles"), "{rendered}");
+        }
+
+        empty.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &empty, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert!(
+            compact_text(&rendered).contains(&compact_text("Esc close")),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn profile_overlay_uses_selected_and_read_only_roles_without_color() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut editor = profile_overlay_editor(true, overlay_profiles());
+        editor.handle_key(key(KeyCode::Down));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::no_color();
+        terminal
+            .draw(|frame| {
+                draw_device_modal(frame, &state(), &editor, &theme);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rendered = crate::ui::tests::buffer_to_string(&buffer);
+        assert!(rendered.contains("Saved profiles (3)"), "{rendered}");
+        let selected = crate::ui::tests::cell_at(&buffer, "Bass (custom");
+        assert_eq!(selected.fg, ratatui::style::Color::Reset);
+        assert_eq!(selected.bg, ratatui::style::Color::Reset);
+        assert!(
+            selected
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        let incompatible = crate::ui::tests::cell_at(&buffer, "Vocal (parametric");
+        assert_eq!(incompatible.fg, ratatui::style::Color::Reset);
+        assert_eq!(incompatible.bg, ratatui::style::Color::Reset);
+        assert!(
+            incompatible
+                .modifier
+                .contains(ratatui::style::Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn profile_overlay_reserves_selected_row_and_hint_with_long_error_at_40x12() {
+        let mut editor = profile_overlay_editor(true, overlay_profiles());
+        editor.handle_key(key(KeyCode::Down));
+        editor.message = Some(format!("{LONG_ERROR} {LONG_ERROR}"));
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Saved profiles (3)"), "{rendered}");
+        assert!(rendered.contains("Bass (custom"), "{rendered}");
+        let compact = compact_text(&rendered);
+        assert!(
+            compact.contains(&compact_text(
+                "↑/↓ select • Enter load • d delete • Esc close"
+            )),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn profile_overlay_scrolls_with_many_profiles_at_40x12_and_40x16() {
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        for index in 1..=12 {
+            profiles.insert(
+                "unknown",
+                format!("Profile {index:02}"),
+                crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+            );
+        }
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let mut editor = profile_overlay_editor(true, profiles.clone());
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Saved profiles (12)"), "{rendered}");
+            assert!(rendered.contains("Profile 01"), "{rendered}");
+            assert!(rendered.contains("▼ "), "{rendered}");
+            assert!(!rendered.contains("▲ "), "{rendered}");
+
+            editor.handle_key(key(KeyCode::End));
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Profile 12"), "{rendered}");
+            assert!(rendered.contains("▲ "), "{rendered}");
+            assert!(!rendered.contains("▼ "), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn profile_overlay_handles_wide_unicode_names_at_40x12() {
+        let wide_name = "低音增强超长名称测试一二三四五六七八九十";
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            wide_name.to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles.insert(
+            "unknown",
+            "Short".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let editor = profile_overlay_editor(true, profiles.clone());
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Saved profiles (2)"), "{rendered}");
+            assert!(rendered.contains("低"), "{rendered}");
+            assert!(rendered.contains("六"), "{rendered}");
+            assert!(!rendered.contains("七"), "{rendered}");
+            assert!(rendered.contains("Short"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn device_modal_and_overlay_style_success_messages_with_success_role() {
+        let mut editor = all_capabilities_editor();
+        for message in [
+            "Saved profile \"Bass\"",
+            "Loaded profile \"Bass\"",
+            "Deleted profile \"Bass\"",
+        ] {
+            editor.message = Some(message.to_string());
+            let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+            let prefix = &message[..13];
+            assert_cell_style(&buffer, prefix, theme().success());
+        }
+        editor.message = Some("Could not save profile \"Bass\": disk full".to_string());
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Could not save", theme().error());
+
+        let mut overlay = profile_overlay_editor(true, overlay_profiles());
+        overlay.message = Some("Saved profile \"Bass\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &overlay, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Saved profile \"Bass\"", theme().success());
+        overlay.message = Some("Could not delete profile \"Bass\": disk full".to_string());
+        let buffer = render_with_device_buffer(&state(), &overlay, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Could not delete", theme().error());
     }
 }

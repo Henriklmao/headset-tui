@@ -9,7 +9,11 @@
 
 use crate::app::{
     BT_CALL_VOLUME_MAX, DEFAULT_MIC_MUTE_LED_BRIGHTNESS, DEFAULT_MIC_VOLUME, DEFAULT_VOLUME,
-    INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState,
+    INACTIVE_TIME_MAX, MIC_MUTE_LED_MAX, MIC_VOLUME_MAX, UiState, device_key,
+};
+use crate::eq_profiles::{
+    self, EqProfile, EqProfiles, MAX_PROFILE_NAME_CHARS, validate_custom_profile,
+    validate_parametric_profile, validate_profile_name,
 };
 use crate::equalizer::{
     EqualizerInfo, EqualizerMode, ParametricBand, ParametricKind, validate_equalizer_curve,
@@ -17,7 +21,8 @@ use crate::equalizer::{
 };
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crate::input::PAGE_STEP;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::path::{Path, PathBuf};
 
 /// Default shown for Bluetooth call volume when the cache has no value.
 pub const DEFAULT_BT_CALL_VOLUME: u8 = 50;
@@ -51,6 +56,202 @@ pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc aga
 
 /// Maximum number of undo snapshots kept per equalizer editor.
 pub const UNDO_HISTORY_LIMIT: usize = 16;
+
+fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(
+        KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META,
+    )
+}
+
+/// Inline prompt used while saving an equalizer profile with `F5`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProfilePrompt {
+    Name { buffer: String },
+    ConfirmOverwrite { name: String },
+}
+
+impl ProfilePrompt {
+    fn name() -> Self {
+        Self::Name {
+            buffer: String::new(),
+        }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Name { buffer } => format!("Profile name: [{buffer}_]"),
+            Self::ConfirmOverwrite { name } => format!("Overwrite profile \"{name}\"?"),
+        }
+    }
+
+    pub(crate) fn footer_hint(&self) -> &'static str {
+        match self {
+            Self::Name { .. } => "Enter save • Esc cancel",
+            Self::ConfirmOverwrite { .. } => "Enter/y overwrite • Esc/n cancel",
+        }
+    }
+
+    fn handle_key<F>(&mut self, code: KeyCode, exists: F) -> Result<ProfilePromptOutcome, String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        match self {
+            Self::Name { buffer } => match code {
+                KeyCode::Char(character) => {
+                    if character.is_control() {
+                        return Err("Profile name cannot contain control characters".to_string());
+                    }
+                    if buffer.chars().count() >= MAX_PROFILE_NAME_CHARS {
+                        return Err(format!(
+                            "Profile name must be at most {MAX_PROFILE_NAME_CHARS} characters"
+                        ));
+                    }
+                    buffer.push(character);
+                    Ok(ProfilePromptOutcome::Continue)
+                }
+                KeyCode::Backspace => {
+                    buffer.pop();
+                    Ok(ProfilePromptOutcome::Continue)
+                }
+                KeyCode::Enter => {
+                    let name = validate_profile_name(buffer)?;
+                    if exists(&name) {
+                        *self = Self::ConfirmOverwrite { name };
+                        Ok(ProfilePromptOutcome::Continue)
+                    } else {
+                        Ok(ProfilePromptOutcome::Save(name))
+                    }
+                }
+                KeyCode::Esc => Ok(ProfilePromptOutcome::Cancel),
+                _ => Ok(ProfilePromptOutcome::Continue),
+            },
+            Self::ConfirmOverwrite { name } => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    Ok(ProfilePromptOutcome::Save(name.clone()))
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    Ok(ProfilePromptOutcome::Cancel)
+                }
+                _ => Ok(ProfilePromptOutcome::Continue),
+            },
+        }
+    }
+}
+
+enum ProfilePromptOutcome {
+    Continue,
+    Cancel,
+    Save(String),
+}
+
+/// Load-overlay state shared by both equalizer editors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileOverlay {
+    selected: usize,
+    delete_confirm: Option<String>,
+}
+
+impl ProfileOverlay {
+    fn new() -> Self {
+        Self {
+            selected: 0,
+            delete_confirm: None,
+        }
+    }
+
+    pub(crate) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub(crate) fn delete_confirm(&self) -> Option<&str> {
+        self.delete_confirm.as_deref()
+    }
+
+    fn clamp(&mut self, total: usize) {
+        if total == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(total - 1);
+        }
+    }
+
+    fn handle_key(&mut self, code: KeyCode, names: &[String]) -> ProfileOverlayAction {
+        let total = names.len();
+        self.clamp(total);
+        if let Some(name) = self.delete_confirm.clone() {
+            return match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.delete_confirm = None;
+                    ProfileOverlayAction::Delete(name)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.delete_confirm = None;
+                    ProfileOverlayAction::Continue
+                }
+                _ => ProfileOverlayAction::Continue,
+            };
+        }
+
+        match code {
+            KeyCode::Up | KeyCode::BackTab => {
+                if total > 0 {
+                    self.selected = (self.selected.min(total - 1) + total - 1) % total;
+                }
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if total > 0 {
+                    self.selected = (self.selected.min(total - 1) + 1) % total;
+                }
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::PageUp => {
+                if total > 0 {
+                    self.selected = self.selected.min(total - 1).saturating_sub(PAGE_STEP);
+                }
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::PageDown => {
+                if total > 0 {
+                    self.selected = (self.selected.min(total - 1) + PAGE_STEP).min(total - 1);
+                }
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::End => {
+                self.selected = total.saturating_sub(1);
+                ProfileOverlayAction::Continue
+            }
+            KeyCode::Enter => match names.get(self.selected) {
+                Some(name) => ProfileOverlayAction::Load(name.clone()),
+                None => ProfileOverlayAction::Continue,
+            },
+            KeyCode::Char('d') | KeyCode::Delete => match names.get(self.selected) {
+                Some(name) => {
+                    self.delete_confirm = Some(name.clone());
+                    ProfileOverlayAction::Continue
+                }
+                None => ProfileOverlayAction::Continue,
+            },
+            KeyCode::Esc => ProfileOverlayAction::Close,
+            _ => ProfileOverlayAction::Continue,
+        }
+    }
+}
+
+enum ProfileOverlayAction {
+    Continue,
+    Close,
+    Load(String),
+    Delete(String),
+}
 
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +487,8 @@ pub struct CustomEqEditor {
     original: Box<[f64]>,
     history: Vec<Vec<f64>>,
     discard_warned: bool,
+    profile_prompt: Option<ProfilePrompt>,
+    profile_overlay: Option<ProfileOverlay>,
 }
 
 impl CustomEqEditor {
@@ -298,6 +501,31 @@ impl CustomEqEditor {
             input: None,
             history: Vec::new(),
             discard_warned: false,
+            profile_prompt: None,
+            profile_overlay: None,
+        }
+    }
+
+    pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> {
+        self.profile_prompt.as_ref()
+    }
+
+    pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> {
+        self.profile_overlay.as_ref()
+    }
+
+    fn load_profile(&mut self, bands: Vec<f64>) {
+        self.input = None;
+        self.discard_warned = false;
+        if self.bands != bands {
+            let snapshot = self.bands.clone();
+            self.bands = bands;
+            self.push_history(snapshot);
+        }
+        if self.bands.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.bands.len() - 1);
         }
     }
 
@@ -550,6 +778,8 @@ pub struct ParametricEditor {
     original: Box<[ParametricBand]>,
     history: Vec<ParametricSnapshot>,
     discard_warned: bool,
+    profile_prompt: Option<ProfilePrompt>,
+    profile_overlay: Option<ProfileOverlay>,
 }
 
 impl ParametricEditor {
@@ -563,6 +793,31 @@ impl ParametricEditor {
             input: None,
             history: Vec::new(),
             discard_warned: false,
+            profile_prompt: None,
+            profile_overlay: None,
+        }
+    }
+
+    pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> {
+        self.profile_prompt.as_ref()
+    }
+
+    pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> {
+        self.profile_overlay.as_ref()
+    }
+
+    fn load_profile(&mut self, bands: Vec<ParametricBand>) {
+        self.input = None;
+        self.discard_warned = false;
+        if self.bands != bands {
+            let snapshot = self.snapshot();
+            self.bands = bands;
+            self.push_history(snapshot);
+        }
+        if self.bands.is_empty() {
+            self.selected_band = 0;
+        } else {
+            self.selected_band = self.selected_band.min(self.bands.len() - 1);
         }
     }
 
@@ -835,6 +1090,27 @@ impl ParametricEditor {
     }
 }
 
+/// Persisted profile store and file context for the current device.
+#[derive(Debug, Clone, PartialEq)]
+struct ProfileContext {
+    profiles: EqProfiles,
+    device_key: String,
+    path: Option<PathBuf>,
+    /// False when the loaded file had warnings and must not be overwritten.
+    writable: bool,
+}
+
+impl Default for ProfileContext {
+    fn default() -> Self {
+        Self {
+            profiles: EqProfiles::default(),
+            device_key: String::new(),
+            path: None,
+            writable: true,
+        }
+    }
+}
+
 /// State of the device controls modal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceEditor {
@@ -884,6 +1160,7 @@ pub struct DeviceEditor {
     /// should replace it instead of appending.
     light_color_fresh: bool,
     selected: usize,
+    profile_context: Box<ProfileContext>,
     pub message: Option<String>,
 }
 
@@ -932,6 +1209,7 @@ impl DeviceEditor {
             light_color_buffer: String::new(),
             light_color_fresh: false,
             selected: 0,
+            profile_context: Box::new(ProfileContext::default()),
             message: None,
         }
     }
@@ -977,7 +1255,267 @@ impl DeviceEditor {
         editor.equalizer_curve = state.device_state.equalizer_curve.clone();
         editor.parametric_equalizer = state.device_state.parametric_equalizer.clone();
         editor.equalizer_mode = state.device_state.equalizer_mode;
+        editor.profile_context.device_key = device_key(state.device_id);
         editor
+    }
+
+    /// Load saved profiles for `device_key` from `path`.
+    ///
+    /// Returns warnings for unreadable files or skipped invalid entries; a
+    /// missing file is an empty store without warnings.
+    pub fn configure_profiles(
+        &mut self,
+        device_key: impl Into<String>,
+        path: &Path,
+    ) -> Vec<String> {
+        self.profile_context.device_key = device_key.into();
+        self.profile_context.path = Some(path.to_path_buf());
+        let loaded = eq_profiles::load(path);
+        self.profile_context.profiles = loaded.profiles;
+        self.profile_context.writable = loaded.writable;
+        loaded.warnings
+    }
+
+    /// Replace the in-memory profile store for tests.
+    #[cfg(test)]
+    pub fn set_profiles(&mut self, device_key: impl Into<String>, profiles: EqProfiles) {
+        self.profile_context.device_key = device_key.into();
+        self.profile_context.profiles = profiles;
+    }
+
+    /// Number of saved profiles for the active profile device key.
+    pub fn profile_count(&self) -> usize {
+        self.profile_context
+            .profiles
+            .count_for(&self.profile_context.device_key)
+    }
+
+    /// Profiles for the active device in deterministic name order.
+    pub(crate) fn device_profiles(&self) -> Vec<(&str, &EqProfile)> {
+        self.profile_context
+            .profiles
+            .profiles_for(&self.profile_context.device_key)
+            .map(|profiles| {
+                profiles
+                    .iter()
+                    .map(|(name, profile)| (name.as_str(), profile))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn profile_names(&self) -> Vec<String> {
+        self.profile_context
+            .profiles
+            .profiles_for(&self.profile_context.device_key)
+            .map(|profiles| profiles.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn profile_exists(&self, name: &str) -> bool {
+        self.profile_context
+            .profiles
+            .get(&self.profile_context.device_key, name)
+            .is_some()
+    }
+
+    fn save_profile(&mut self, name: &str, profile: EqProfile) {
+        let Some(path) = self.profile_context.path.clone() else {
+            self.message =
+                Some("Could not save profile: profiles file is not configured".to_string());
+            return;
+        };
+        if !self.profile_context.writable {
+            self.message = Some(format!(
+                "Could not save profile \"{name}\": profiles file is invalid or unreadable; left untouched"
+            ));
+            return;
+        }
+        let mut updated = self.profile_context.profiles.clone();
+        updated.insert(&self.profile_context.device_key, name.to_string(), profile);
+        match eq_profiles::save_to_path(&path, &updated) {
+            Ok(()) => {
+                self.profile_context.profiles = updated;
+                self.message = Some(format!("Saved profile \"{name}\""));
+            }
+            Err(error) => {
+                self.message = Some(format!("Could not save profile \"{name}\": {error}"));
+            }
+        }
+    }
+
+    fn save_custom_profile(&mut self, editor: &CustomEqEditor, name: &str) {
+        let profile = EqProfile::Custom(editor.bands.clone());
+        match validate_custom_profile(name, &profile, &editor.info) {
+            Ok(bands) => self.save_profile(name, EqProfile::Custom(bands)),
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn save_parametric_profile(&mut self, editor: &ParametricEditor, name: &str) {
+        let profile = EqProfile::Parametric(editor.bands.clone());
+        match validate_parametric_profile(name, &profile, editor.info.as_ref()) {
+            Ok(bands) => self.save_profile(name, EqProfile::Parametric(bands)),
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn delete_profile(&mut self, name: &str) {
+        let Some(path) = self.profile_context.path.clone() else {
+            self.message =
+                Some("Could not delete profile: profiles file is not configured".to_string());
+            return;
+        };
+        if !self.profile_context.writable {
+            self.message = Some(format!(
+                "Could not delete profile \"{name}\": profiles file is invalid or unreadable; left untouched"
+            ));
+            return;
+        }
+        let mut updated = self.profile_context.profiles.clone();
+        if updated
+            .remove(&self.profile_context.device_key, name)
+            .is_none()
+        {
+            return;
+        }
+        match eq_profiles::save_to_path(&path, &updated) {
+            Ok(()) => {
+                self.profile_context.profiles = updated;
+                self.message = Some(format!("Deleted profile \"{name}\""));
+            }
+            Err(error) => {
+                self.message = Some(format!("Could not delete profile \"{name}\": {error}"));
+            }
+        }
+    }
+
+    fn handle_custom_profile_prompt_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
+        let outcome = {
+            let Some(prompt) = editor.profile_prompt.as_mut() else {
+                return;
+            };
+            prompt.handle_key(code, |name| self.profile_exists(name))
+        };
+        match outcome {
+            Ok(ProfilePromptOutcome::Continue) => self.message = None,
+            Ok(ProfilePromptOutcome::Cancel) => {
+                editor.profile_prompt = None;
+                self.message = None;
+            }
+            Ok(ProfilePromptOutcome::Save(name)) => {
+                editor.profile_prompt = None;
+                self.save_custom_profile(editor, &name);
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn handle_parametric_profile_prompt_key(
+        &mut self,
+        editor: &mut ParametricEditor,
+        code: KeyCode,
+    ) {
+        let outcome = {
+            let Some(prompt) = editor.profile_prompt.as_mut() else {
+                return;
+            };
+            prompt.handle_key(code, |name| self.profile_exists(name))
+        };
+        match outcome {
+            Ok(ProfilePromptOutcome::Continue) => self.message = None,
+            Ok(ProfilePromptOutcome::Cancel) => {
+                editor.profile_prompt = None;
+                self.message = None;
+            }
+            Ok(ProfilePromptOutcome::Save(name)) => {
+                editor.profile_prompt = None;
+                self.save_parametric_profile(editor, &name);
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn handle_custom_profile_overlay_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
+        let names = self.profile_names();
+        let action = match editor.profile_overlay.as_mut() {
+            Some(overlay) => overlay.handle_key(code, &names),
+            None => return,
+        };
+        match action {
+            ProfileOverlayAction::Continue => self.message = None,
+            ProfileOverlayAction::Close => {
+                editor.profile_overlay = None;
+                self.message = None;
+            }
+            ProfileOverlayAction::Load(name) => {
+                let Some(profile) = self
+                    .profile_context
+                    .profiles
+                    .get(&self.profile_context.device_key, &name)
+                    .cloned()
+                else {
+                    return;
+                };
+                match validate_custom_profile(&name, &profile, &editor.info) {
+                    Ok(bands) => {
+                        editor.load_profile(bands);
+                        editor.profile_overlay = None;
+                        self.message = Some(format!("Loaded profile \"{name}\""));
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            ProfileOverlayAction::Delete(name) => {
+                self.delete_profile(&name);
+                if let Some(overlay) = editor.profile_overlay.as_mut() {
+                    overlay.clamp(self.profile_count());
+                }
+            }
+        }
+    }
+
+    fn handle_parametric_profile_overlay_key(
+        &mut self,
+        editor: &mut ParametricEditor,
+        code: KeyCode,
+    ) {
+        let names = self.profile_names();
+        let action = match editor.profile_overlay.as_mut() {
+            Some(overlay) => overlay.handle_key(code, &names),
+            None => return,
+        };
+        match action {
+            ProfileOverlayAction::Continue => self.message = None,
+            ProfileOverlayAction::Close => {
+                editor.profile_overlay = None;
+                self.message = None;
+            }
+            ProfileOverlayAction::Load(name) => {
+                let Some(profile) = self
+                    .profile_context
+                    .profiles
+                    .get(&self.profile_context.device_key, &name)
+                    .cloned()
+                else {
+                    return;
+                };
+                match validate_parametric_profile(&name, &profile, editor.info.as_ref()) {
+                    Ok(bands) => {
+                        editor.load_profile(bands);
+                        editor.profile_overlay = None;
+                        self.message = Some(format!("Loaded profile \"{name}\""));
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            ProfileOverlayAction::Delete(name) => {
+                self.delete_profile(&name);
+                if let Some(overlay) = editor.profile_overlay.as_mut() {
+                    overlay.clamp(self.profile_count());
+                }
+            }
+        }
     }
 
     /// Currently active subview.
@@ -1828,6 +2366,21 @@ impl DeviceEditor {
             return DeviceOutcome::Continue;
         }
 
+        if editor.profile_prompt.is_some() {
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_custom_profile_prompt_key(&mut editor, key.code);
+            }
+            self.view = DeviceView::EqualizerCurve(editor);
+            return DeviceOutcome::Continue;
+        }
+        if editor.profile_overlay.is_some() {
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_custom_profile_overlay_key(&mut editor, key.code);
+            }
+            self.view = DeviceView::EqualizerCurve(editor);
+            return DeviceOutcome::Continue;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 if !editor.is_dirty() {
@@ -1856,6 +2409,18 @@ impl DeviceEditor {
                     DeviceOutcome::Continue
                 }
             },
+            KeyCode::F(5) => {
+                editor.profile_prompt = Some(ProfilePrompt::name());
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::F(6) => {
+                editor.profile_overlay = Some(ProfileOverlay::new());
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
             KeyCode::Left => {
                 let total = editor.bands.len();
                 if total > 0 {
@@ -1977,6 +2542,14 @@ impl DeviceEditor {
                 }
                 _ => {}
             }
+        } else if editor.profile_prompt.is_some() {
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_parametric_profile_prompt_key(&mut editor, key.code);
+            }
+        } else if editor.profile_overlay.is_some() {
+            if !has_shortcut_modifier(key.modifiers) {
+                self.handle_parametric_profile_overlay_key(&mut editor, key.code);
+            }
         } else {
             match key.code {
                 KeyCode::Esc => {
@@ -1997,6 +2570,14 @@ impl DeviceEditor {
                         }
                         Err(error) => self.message = Some(error),
                     }
+                }
+                KeyCode::F(5) => {
+                    editor.profile_prompt = Some(ProfilePrompt::name());
+                    self.message = None;
+                }
+                KeyCode::F(6) => {
+                    editor.profile_overlay = Some(ProfileOverlay::new());
+                    self.message = None;
                 }
                 KeyCode::Left => {
                     editor.previous_band();
@@ -6633,5 +7214,1033 @@ mod tests {
         );
         assert_eq!(param.selected_band(), 1);
         assert!(!param.is_dirty());
+    }
+
+    // --- equalizer profiles ------------------------------------------------
+
+    fn type_profile_name(editor: &mut DeviceEditor, name: &str) {
+        for character in name.chars() {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+    }
+
+    fn open_custom_with_profiles(
+        dir: &std::path::Path,
+        profiles: EqProfiles,
+    ) -> (DeviceEditor, std::path::PathBuf) {
+        let path = dir.join("profiles.toml");
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        editor.set_profiles("1038:12ad", profiles);
+        open_custom(&mut editor);
+        (editor, path)
+    }
+
+    #[test]
+    fn custom_editor_f5_saves_profile_to_the_configured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, path) = open_custom_with_profiles(dir.path(), EqProfiles::default());
+        editor.handle_key(press(KeyCode::Up));
+
+        assert_eq!(
+            editor.handle_key(press(KeyCode::F(5))),
+            DeviceOutcome::Continue
+        );
+        assert!(matches!(
+            editor.view(),
+            DeviceView::EqualizerCurve(custom) if custom.profile_prompt().is_some()
+        ));
+        type_profile_name(&mut editor, "  Bass  ");
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Enter)),
+            DeviceOutcome::Continue
+        );
+
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_prompt().is_none());
+        assert_eq!(editor.profile_count(), 1);
+        assert!(
+            editor.message.as_deref().unwrap().contains("Saved profile"),
+            "{:?}",
+            editor.message
+        );
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
+        assert_eq!(
+            stored.get("1038:12ad", "Bass"),
+            Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
+        );
+    }
+
+    #[test]
+    fn parametric_editor_f5_saves_profile_to_the_configured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![
+            band(250, -2.0, 1.0, ParametricKind::LowShelf),
+            band(4000, 3.0, 2.0, ParametricKind::Peaking),
+        ]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_parametric(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Vocal");
+        editor.handle_key(press(KeyCode::Enter));
+
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.profile_prompt().is_none());
+        assert_eq!(editor.profile_count(), 1);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
+        assert_eq!(
+            stored.get("1038:12ad", "Vocal"),
+            Some(&EqProfile::Parametric(vec![
+                band(250, -2.0, 1.0, ParametricKind::LowShelf),
+                band(4000, 3.0, 2.0, ParametricKind::Peaking),
+            ]))
+        );
+    }
+
+    #[test]
+    fn f5_existing_name_requires_confirmation_before_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profiles = EqProfiles::default();
+        profiles.insert(
+            "1038:12ad",
+            "Bass".to_string(),
+            EqProfile::Custom(vec![4.0, 4.0, 4.0]),
+        );
+        let (mut editor, path) = open_custom_with_profiles(dir.path(), profiles);
+        editor.handle_key(press(KeyCode::Up));
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        let prompt = custom.profile_prompt().expect("confirmation prompt");
+        assert!(
+            prompt.text().contains("Overwrite profile \"Bass\"?"),
+            "{prompt:?}"
+        );
+        assert!(matches!(
+            prompt,
+            ProfilePrompt::ConfirmOverwrite { name } if name == "Bass"
+        ));
+
+        // Cancelling leaves the saved profile and file untouched.
+        editor.handle_key(press(KeyCode::Char('n')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_prompt().is_none());
+        assert_eq!(editor.profile_count(), 1);
+        assert!(!path.exists());
+        assert_eq!(
+            editor.profile_context.profiles.get("1038:12ad", "Bass"),
+            Some(&EqProfile::Custom(vec![4.0, 4.0, 4.0]))
+        );
+
+        // Confirming with y overwrites with the current draft.
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('y')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_prompt().is_none());
+        assert_eq!(
+            editor.profile_context.profiles.get("1038:12ad", "Bass"),
+            Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
+        );
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
+        assert_eq!(
+            stored.get("1038:12ad", "Bass"),
+            Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
+        );
+    }
+
+    #[test]
+    fn f5_name_prompt_rejects_empty_whitespace_control_and_long_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, path) = open_custom_with_profiles(dir.path(), EqProfiles::default());
+
+        editor.handle_key(press(KeyCode::F(5)));
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("cannot be empty"),
+            "{:?}",
+            editor.message
+        );
+        editor.handle_key(press(KeyCode::Char(' ')));
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("cannot be empty"),
+            "{:?}",
+            editor.message
+        );
+
+        editor.handle_key(press(KeyCode::Esc));
+        editor.handle_key(press(KeyCode::F(5)));
+        editor.handle_key(press(KeyCode::Char('\n')));
+        assert!(
+            editor.message.as_deref().unwrap().contains("control"),
+            "{:?}",
+            editor.message
+        );
+        editor.handle_key(press(KeyCode::Backspace));
+        editor.handle_key(press(KeyCode::Backspace));
+
+        let too_long = "x".repeat(MAX_PROFILE_NAME_CHARS);
+        type_profile_name(&mut editor, &too_long);
+        editor.handle_key(press(KeyCode::Char('y')));
+        assert!(
+            editor.message.as_deref().unwrap().contains("at most 32"),
+            "{:?}",
+            editor.message
+        );
+        assert!(!path.exists());
+        editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(editor.profile_count(), 1);
+    }
+
+    #[test]
+    fn f5_validation_failure_names_profile_and_reason_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, path) = open_custom_with_profiles(dir.path(), EqProfiles::default());
+        if let DeviceView::EqualizerCurve(custom) = editor.view_mut() {
+            custom.bands.pop();
+        }
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bad");
+        editor.handle_key(press(KeyCode::Enter));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"Bad\""), "{message}");
+        assert!(message.contains("needs 3 bands"), "{message}");
+        assert_eq!(editor.profile_count(), 0);
+        assert!(!path.exists());
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+
+        let mut param = eq_editor(&["parametric equalizer"]);
+        param.parametric_equalizer = Some(vec![band(1000, 20.0, 1.0, ParametricKind::Peaking)]);
+        let param_path = dir.path().join("parametric-profiles.toml");
+        param.configure_profiles("1038:12ad", &param_path);
+        open_parametric(&mut param);
+        param.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut param, "Loud");
+        param.handle_key(press(KeyCode::Enter));
+        let message = param.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"Loud\""), "{message}");
+        assert!(message.contains("gain"), "{message}");
+        assert_eq!(param.profile_count(), 0);
+        assert!(!param_path.exists());
+    }
+
+    #[test]
+    fn f5_save_error_is_reported_without_crashing_or_updating_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("profiles.toml");
+        eq_profiles::save_to_path(&blocked, &EqProfiles::default()).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &blocked);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        open_custom(&mut editor);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(
+            message.contains("Could not save profile \"Bass\""),
+            "{message}"
+        );
+        assert!(!message.contains("left untouched"), "{message}");
+        assert_eq!(editor.profile_count(), 0);
+        assert!(blocked.is_dir());
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["profiles.toml".to_string()]);
+    }
+
+    #[test]
+    fn invalid_profiles_file_is_never_overwritten_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let unparseable = "this is = [not toml";
+        std::fs::write(&path, unparseable).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert!(!warnings.is_empty(), "{warnings:?}");
+        open_custom(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(
+            message.contains("Could not save profile \"Bass\""),
+            "{message}"
+        );
+        assert!(message.contains("invalid or unreadable"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unparseable);
+        assert_eq!(editor.profile_count(), 0);
+
+        let partial = r#"
+[devices."1038:12ad".profiles.Bass]
+kind = "custom"
+bands = [1.0, 2.0, 3.0]
+
+[devices."1038:12ad".profiles.Broken]
+kind = "custom"
+bands = []
+"#;
+        std::fs::write(&path, partial).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        open_custom(&mut editor);
+        assert_eq!(editor.profile_count(), 1);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(
+            message.contains("Could not delete profile \"Bass\""),
+            "{message}"
+        );
+        assert!(message.contains("invalid or unreadable"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), partial);
+        assert_eq!(editor.profile_count(), 1);
+    }
+
+    #[test]
+    fn empty_existing_profiles_file_is_clean_and_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        std::fs::write(&path, "  \n").unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        open_custom(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Saved profile \"Bass\""),
+            "{:?}",
+            editor.message
+        );
+        let loaded = eq_profiles::load(&path);
+        assert!(loaded.writable);
+        assert_eq!(loaded.profiles.count_for("1038:12ad"), 1);
+    }
+
+    #[test]
+    fn f5_and_f6_are_ignored_while_numeric_input_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, _) = open_custom_with_profiles(dir.path(), EqProfiles::default());
+        editor.handle_key(press(KeyCode::Enter));
+        assert!(matches!(
+            editor.view(),
+            DeviceView::EqualizerCurve(custom) if custom.is_editing()
+        ));
+
+        editor.handle_key(press(KeyCode::F(5)));
+        editor.handle_key(press(KeyCode::F(6)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.is_editing());
+        assert!(custom.profile_prompt().is_none());
+        assert!(custom.profile_overlay().is_none());
+
+        let mut param = eq_editor(&["parametric equalizer"]);
+        param.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        param.configure_profiles("1038:12ad", &dir.path().join("param-profiles.toml"));
+        open_parametric(&mut param);
+        param.handle_key(press(KeyCode::Tab));
+        param.handle_key(press(KeyCode::Enter));
+        assert!(matches!(
+            param.view(),
+            DeviceView::Parametric(editor) if editor.is_editing()
+        ));
+        param.handle_key(press(KeyCode::F(5)));
+        param.handle_key(press(KeyCode::F(6)));
+        let DeviceView::Parametric(editor) = param.view() else {
+            unreachable!();
+        };
+        assert!(editor.is_editing());
+        assert!(editor.profile_prompt().is_none());
+        assert!(editor.profile_overlay().is_none());
+    }
+
+    fn saved_profiles(entries: &[(&str, EqProfile)]) -> EqProfiles {
+        let mut profiles = EqProfiles::default();
+        for (name, profile) in entries {
+            profiles.insert("1038:12ad", (*name).to_string(), profile.clone());
+        }
+        profiles
+    }
+
+    #[test]
+    fn f6_overlay_loads_custom_profile_dirty_and_undo_reverts_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profiles = saved_profiles(&[("Bass", EqProfile::Custom(vec![4.0, -2.0, 1.0]))]);
+        profiles.insert(
+            "f00b:a00c",
+            "Other".to_string(),
+            EqProfile::Custom(vec![9.0, 9.0, 9.0]),
+        );
+        let (mut editor, _) = open_custom_with_profiles(dir.path(), profiles);
+        editor.handle_key(press(KeyCode::Up));
+
+        editor.handle_key(press(KeyCode::F(6)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert_eq!(
+            editor
+                .device_profiles()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            vec!["Bass"]
+        );
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_none());
+        assert_eq!(custom.bands, vec![4.0, -2.0, 1.0]);
+        assert!(custom.is_dirty());
+        assert_eq!(editor.message.as_deref(), Some("Loaded profile \"Bass\""));
+
+        // Undo steps back through the load and the earlier edit.
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands, vec![0.5, 0.0, 0.0]);
+        assert!(custom.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+        assert!(!custom.is_dirty());
+    }
+
+    #[test]
+    fn f6_overlay_loads_parametric_profile_dirty_and_undo_reverts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let mut profiles = EqProfiles::default();
+        profiles.insert(
+            "1038:12ad",
+            "Vocal".to_string(),
+            EqProfile::Parametric(vec![
+                band(250, -2.0, 1.0, ParametricKind::LowShelf),
+                band(4000, 3.0, 2.0, ParametricKind::Peaking),
+            ]),
+        );
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_parametric(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.profile_overlay().is_none());
+        assert_eq!(
+            param.bands,
+            vec![
+                band(250, -2.0, 1.0, ParametricKind::LowShelf),
+                band(4000, 3.0, 2.0, ParametricKind::Peaking),
+            ]
+        );
+        assert!(param.is_dirty());
+        assert_eq!(editor.message.as_deref(), Some("Loaded profile \"Vocal\""));
+
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            param.bands,
+            vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]
+        );
+        assert!(!param.is_dirty());
+    }
+
+    #[test]
+    fn f6_overlay_rejects_incompatible_profiles_with_profile_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = saved_profiles(&[
+            ("Bass", EqProfile::Custom(vec![1.0, 2.0, 3.0])),
+            ("Short", EqProfile::Custom(vec![1.0, 2.0])),
+            (
+                "Vocal",
+                EqProfile::Parametric(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]),
+            ),
+        ]);
+        let (mut editor, _) = open_custom_with_profiles(dir.path(), profiles);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"Short\""), "{message}");
+        assert!(message.contains("needs 3 bands"), "{message}");
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+        assert!(!custom.is_dirty());
+
+        // Navigation clears the stale load error.
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(editor.message, None);
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+        let message = editor.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"Vocal\""), "{message}");
+        assert!(message.contains("parametric"), "{message}");
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+
+        // Opening and cancelling delete confirmation also clears the message.
+        editor.handle_key(press(KeyCode::Char('d')));
+        assert_eq!(editor.message, None);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            custom.profile_overlay().unwrap().delete_confirm(),
+            Some("Vocal")
+        );
+        editor.handle_key(press(KeyCode::Char('n')));
+        assert_eq!(editor.message, None);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().delete_confirm(), None);
+
+        editor.handle_key(press(KeyCode::Esc));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_none());
+        assert_eq!(editor.message, None);
+    }
+
+    #[test]
+    fn profile_prompt_and_overlay_ignore_shortcut_modifiers_in_both_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = saved_profiles(&[
+            ("Bass", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            (
+                "Vocal",
+                EqProfile::Parametric(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]),
+            ),
+        ]);
+        let (mut custom, _) = open_custom_with_profiles(dir.path(), profiles.clone());
+        custom.handle_key(press(KeyCode::F(5)));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert_eq!(editor.profile_prompt().unwrap().text(), "Profile name: [_]");
+        type_profile_name(&mut custom, "Bass");
+        custom.handle_key(press(KeyCode::Enter));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert!(matches!(
+            editor.profile_prompt(),
+            Some(ProfilePrompt::ConfirmOverwrite { name }) if name == "Bass"
+        ));
+        custom.handle_key(press(KeyCode::Char('n')));
+        custom.handle_key(press(KeyCode::F(6)));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert!(editor.profile_overlay().is_some());
+        assert_eq!(editor.profile_overlay().unwrap().delete_confirm(), None);
+        custom.handle_key(press(KeyCode::Char('d')));
+        custom.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::EqualizerCurve(editor) = custom.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            editor.profile_overlay().unwrap().delete_confirm(),
+            Some("Bass")
+        );
+        assert_eq!(custom.profile_count(), 2);
+        custom.handle_key(press(KeyCode::Char('n')));
+
+        let mut par = eq_editor(&["parametric equalizer"]);
+        par.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        par.configure_profiles("1038:12ad", &dir.path().join("param-profiles.toml"));
+        par.set_profiles("1038:12ad", profiles);
+        open_parametric(&mut par);
+        par.handle_key(press(KeyCode::F(5)));
+        par.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert_eq!(editor.profile_prompt().unwrap().text(), "Profile name: [_]");
+        type_profile_name(&mut par, "Vocal");
+        par.handle_key(press(KeyCode::Enter));
+        par.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert!(matches!(
+            editor.profile_prompt(),
+            Some(ProfilePrompt::ConfirmOverwrite { name }) if name == "Vocal"
+        ));
+        par.handle_key(press(KeyCode::Char('n')));
+        par.handle_key(press(KeyCode::F(6)));
+        par.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert!(editor.profile_overlay().is_some());
+        assert_eq!(editor.profile_overlay().unwrap().delete_confirm(), None);
+        par.handle_key(press(KeyCode::Char('d')));
+        par.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let DeviceView::Parametric(editor) = par.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            editor.profile_overlay().unwrap().delete_confirm(),
+            Some("Bass")
+        );
+        assert_eq!(par.profile_count(), 2);
+        par.handle_key(press(KeyCode::Char('n')));
+    }
+
+    #[test]
+    fn f6_overlay_navigation_wraps_across_device_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = saved_profiles(&[
+            ("Alpha", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            ("Beta", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            ("Gamma", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+        ]);
+        let (mut editor, _) = open_custom_with_profiles(dir.path(), profiles);
+        editor.handle_key(press(KeyCode::F(6)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().selected(), 0);
+        editor.handle_key(press(KeyCode::Up));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().selected(), 2);
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Down));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().selected(), 1);
+    }
+
+    #[test]
+    fn f6_overlay_delete_requires_confirmation_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let profiles = saved_profiles(&[
+            ("Bass", EqProfile::Custom(vec![1.0, 2.0, 3.0])),
+            ("Vocal", EqProfile::Custom(vec![3.0, 2.0, 1.0])),
+        ]);
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_custom(&mut editor);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Char('d')));
+
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            custom.profile_overlay().unwrap().delete_confirm(),
+            Some("Bass")
+        );
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 2);
+
+        editor.handle_key(press(KeyCode::Char('n')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().delete_confirm(), None);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 2);
+
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+        assert_eq!(editor.message.as_deref(), Some("Deleted profile \"Bass\""));
+        assert_eq!(editor.profile_count(), 1);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
+        assert!(stored.get("1038:12ad", "Bass").is_none());
+        assert!(stored.get("1038:12ad", "Vocal").is_some());
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert_eq!(custom.profile_overlay().unwrap().selected(), 0);
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(editor.message, None);
+
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(editor.profile_count(), 0);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 0);
+    }
+
+    #[test]
+    fn f6_overlay_delete_write_error_keeps_profile_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let profiles = saved_profiles(&[("Bass", EqProfile::Custom(vec![1.0, 2.0, 3.0]))]);
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_custom(&mut editor);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(
+            message.contains("Could not delete profile \"Bass\""),
+            "{message}"
+        );
+        assert_eq!(editor.profile_count(), 1);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn parametric_f5_existing_name_requires_confirmation_before_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let old = band(250, -2.0, 1.0, ParametricKind::LowShelf);
+        let old_profile = EqProfile::Parametric(vec![old.clone()]);
+        let mut profiles = EqProfiles::default();
+        profiles.insert("1038:12ad", "Vocal".to_string(), old_profile.clone());
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![
+            old.clone(),
+            band(4000, 3.0, 2.0, ParametricKind::Peaking),
+        ]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_parametric(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Vocal");
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(matches!(
+            param.profile_prompt(),
+            Some(ProfilePrompt::ConfirmOverwrite { name }) if name == "Vocal"
+        ));
+        editor.handle_key(press(KeyCode::Char('n')));
+        assert_eq!(
+            eq_profiles::load(&path).profiles.get("1038:12ad", "Vocal"),
+            Some(&old_profile)
+        );
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Vocal");
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('y')));
+        assert_eq!(editor.message.as_deref(), Some("Saved profile \"Vocal\""));
+        let expected =
+            EqProfile::Parametric(vec![old, band(4000, 3.0, 2.0, ParametricKind::Peaking)]);
+        assert_eq!(
+            eq_profiles::load(&path).profiles.get("1038:12ad", "Vocal"),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn parametric_f6_overlay_rejects_incompatible_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let mut profiles = EqProfiles::default();
+        profiles.insert(
+            "1038:12ad",
+            "CustomOne".to_string(),
+            EqProfile::Custom(vec![0.0, 0.0, 0.0]),
+        );
+        profiles.insert(
+            "1038:12ad",
+            "Loud".to_string(),
+            EqProfile::Parametric(vec![band(1000, 20.0, 1.0, ParametricKind::Peaking)]),
+        );
+        profiles.insert(
+            "1038:12ad",
+            "Vocal".to_string(),
+            EqProfile::Parametric(vec![band(250, -2.0, 1.0, ParametricKind::LowShelf)]),
+        );
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::F(6)));
+
+        editor.handle_key(press(KeyCode::Enter));
+        let message = editor.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"CustomOne\""), "{message}");
+        assert!(message.contains("saved as custom"), "{message}");
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.profile_overlay().is_some());
+        assert_eq!(
+            param.bands,
+            vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]
+        );
+
+        editor.handle_key(press(KeyCode::Down));
+        assert_eq!(editor.message, None);
+        editor.handle_key(press(KeyCode::Enter));
+        let message = editor.message.as_deref().unwrap();
+        assert!(message.contains("Profile \"Loud\""), "{message}");
+        assert!(message.contains("gain"), "{message}");
+
+        editor.handle_key(press(KeyCode::Down));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.profile_overlay().is_none());
+        assert_eq!(
+            param.bands,
+            vec![band(250, -2.0, 1.0, ParametricKind::LowShelf)]
+        );
+        assert!(param.is_dirty());
+    }
+
+    #[test]
+    fn parametric_f6_overlay_delete_requires_confirmation_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let mut profiles = EqProfiles::default();
+        profiles.insert(
+            "1038:12ad",
+            "A".to_string(),
+            EqProfile::Parametric(vec![band(100, 0.0, 1.0, ParametricKind::Peaking)]),
+        );
+        profiles.insert(
+            "1038:12ad",
+            "B".to_string(),
+            EqProfile::Parametric(vec![band(200, 0.0, 1.0, ParametricKind::Peaking)]),
+        );
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        editor.parametric_equalizer = Some(vec![band(1000, 0.0, 1.0, ParametricKind::Peaking)]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Char('d')));
+
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(param.profile_overlay().unwrap().delete_confirm(), Some("A"));
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 2);
+
+        editor.handle_key(press(KeyCode::Esc));
+        let DeviceView::Parametric(param) = editor.view() else {
+            unreachable!();
+        };
+        assert!(param.profile_overlay().is_some());
+        assert_eq!(param.profile_overlay().unwrap().delete_confirm(), None);
+
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+        assert_eq!(editor.message.as_deref(), Some("Deleted profile \"A\""));
+        assert_eq!(editor.profile_count(), 1);
+        let loaded = eq_profiles::load(&path);
+        assert!(loaded.writable);
+        assert!(loaded.profiles.get("1038:12ad", "A").is_none());
+        assert!(loaded.profiles.get("1038:12ad", "B").is_some());
+
+        editor.handle_key(press(KeyCode::Delete));
+        editor.handle_key(press(KeyCode::Enter));
+        assert_eq!(editor.profile_count(), 0);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 0);
+    }
+
+    #[test]
+    fn f6_overlay_handles_navigation_keys_with_many_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profiles = EqProfiles::default();
+        for index in 1..=12 {
+            profiles.insert(
+                "1038:12ad",
+                format!("P{index:02}"),
+                EqProfile::Custom(vec![0.0, 0.0, 0.0]),
+            );
+        }
+        let (mut editor, _) = open_custom_with_profiles(dir.path(), profiles);
+        editor.handle_key(press(KeyCode::F(6)));
+
+        let selected = |editor: &DeviceEditor| {
+            let DeviceView::EqualizerCurve(custom) = editor.view() else {
+                unreachable!();
+            };
+            custom.profile_overlay().unwrap().selected()
+        };
+        assert_eq!(selected(&editor), 0);
+        editor.handle_key(press(KeyCode::Tab));
+        assert_eq!(selected(&editor), 1);
+        editor.handle_key(press(KeyCode::BackTab));
+        assert_eq!(selected(&editor), 0);
+        editor.handle_key(press(KeyCode::Up));
+        assert_eq!(selected(&editor), 11);
+        editor.handle_key(press(KeyCode::Down));
+        assert_eq!(selected(&editor), 0);
+        editor.handle_key(press(KeyCode::End));
+        assert_eq!(selected(&editor), 11);
+        editor.handle_key(press(KeyCode::Home));
+        assert_eq!(selected(&editor), 0);
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(selected(&editor), 5);
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(selected(&editor), 10);
+        editor.handle_key(press(KeyCode::PageDown));
+        assert_eq!(selected(&editor), 11);
+        editor.handle_key(press(KeyCode::PageUp));
+        assert_eq!(selected(&editor), 6);
+
+        // Delete opens the selected profile's confirmation; Esc cancels it.
+        editor.handle_key(press(KeyCode::Delete));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(
+            custom.profile_overlay().unwrap().delete_confirm(),
+            Some("P07")
+        );
+        editor.handle_key(press(KeyCode::Esc));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_some());
+        assert_eq!(custom.profile_overlay().unwrap().delete_confirm(), None);
+    }
+
+    #[test]
+    fn f6_overlay_selection_clamps_after_deleting_the_last_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let profiles = saved_profiles(&[
+            ("Alpha", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            ("Beta", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+            ("Gamma", EqProfile::Custom(vec![0.0, 0.0, 0.0])),
+        ]);
+        eq_profiles::save_to_path(&path, &profiles).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        assert!(editor.configure_profiles("1038:12ad", &path).is_empty());
+        open_custom(&mut editor);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::End));
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+        assert_eq!(editor.profile_count(), 2);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert_eq!(custom.profile_overlay().unwrap().selected(), 1);
+        assert!(custom.profile_overlay().unwrap().delete_confirm().is_none());
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            unreachable!();
+        };
+        assert!(custom.profile_overlay().is_none());
+        assert_eq!(editor.message.as_deref(), Some("Loaded profile \"Beta\""));
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
     }
 }

@@ -170,19 +170,30 @@ fn wrap_paragraph(paragraph: &str, width: usize, lines: &mut Vec<String>) {
         return;
     }
     let chars: Vec<char> = paragraph.chars().collect();
-    if chars.len() <= width {
+    if display_width(&chars) <= width {
         lines.push(paragraph.to_string());
         return;
     }
 
     let mut start = 0usize;
     while start < chars.len() {
-        let remaining = chars.len() - start;
-        if remaining <= width {
+        if display_width(&chars[start..]) <= width {
             lines.push(chars[start..].iter().collect());
             break;
         }
-        let limit = start + width;
+        let mut limit = start;
+        let mut used = 0usize;
+        while limit < chars.len() {
+            let char_width = display_char_width(chars[limit]);
+            if used + char_width > width && limit > start {
+                break;
+            }
+            used += char_width;
+            limit += 1;
+            if used >= width {
+                break;
+            }
+        }
         let search_end = (limit + 1).min(chars.len());
         let break_at = (start + 1..search_end).rev().find(|&index| {
             chars[index].is_whitespace() && chars[start..index].iter().any(|c| !c.is_whitespace())
@@ -205,16 +216,57 @@ fn wrap_paragraph(paragraph: &str, width: usize, lines: &mut Vec<String>) {
                 continue;
             }
         } else {
-            let limit = start + width;
-            lines.push(chars[start..limit].iter().collect());
-            start = limit;
+            let end = if limit == start {
+                (start + 1).min(chars.len())
+            } else {
+                limit
+            };
+            lines.push(chars[start..end].iter().collect());
+            start = end;
             continue;
         }
 
-        let limit = start + width;
-        lines.push(chars[start..limit].iter().collect());
-        start = limit;
+        let end = if limit == start {
+            (start + 1).min(chars.len())
+        } else {
+            limit
+        };
+        lines.push(chars[start..end].iter().collect());
+        start = end;
     }
+}
+
+fn display_char_width(character: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(character).unwrap_or(1)
+}
+
+fn display_width(chars: &[char]) -> usize {
+    chars
+        .iter()
+        .map(|&character| display_char_width(character))
+        .sum()
+}
+
+/// Fit `text` into `width` terminal columns, truncating and padding with
+/// spaces based on display width rather than character count.
+pub(super) fn fit_display_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut fitted = String::new();
+    let mut used = 0usize;
+    for character in text.chars() {
+        let char_width = display_char_width(character);
+        if used + char_width > width {
+            break;
+        }
+        fitted.push(character);
+        used += char_width;
+    }
+    if used < width {
+        fitted.push_str(&" ".repeat(width - used));
+    }
+    fitted
 }
 
 /// Append `text` wrapped to `width`, styled with `style`.
@@ -274,6 +326,34 @@ mod tests {
                 .iter()
                 .all(|line| !line.trim().is_empty())
         );
+    }
+
+    #[test]
+    fn wrap_message_counts_wide_characters_by_display_width() {
+        assert_eq!(
+            wrap_message("低音增强", 4),
+            vec!["低音".to_string(), "增强".to_string()]
+        );
+        assert_eq!(
+            wrap_message("低音增强", 6),
+            vec!["低音增".to_string(), "强".to_string()]
+        );
+        for line in wrap_message("低音增强超长名称测试", 7) {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line.as_str()) <= 7,
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_display_width_truncates_and_pads_using_columns() {
+        assert_eq!(fit_display_width("Bass", 6), "Bass  ");
+        let fitted = fit_display_width("低音增强", 5);
+        assert_eq!(fitted, "低音 ");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(fitted.as_str()), 5);
+        assert_eq!(fit_display_width("abcdef", 4), "abcd");
+        assert_eq!(fit_display_width("低音", 0), "");
     }
 
     #[test]
