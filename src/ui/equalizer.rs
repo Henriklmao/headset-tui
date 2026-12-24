@@ -1,7 +1,9 @@
-use crate::device_editor::{CustomEqEditor, DeviceEditor, ParametricEditor, ParametricField};
+use crate::device_editor::{
+    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField,
+};
 use ratatui::{
     layout::Rect,
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -271,6 +273,83 @@ fn eq_chart_lines(
         label_lines.push(Line::from(spans));
     }
     (chart_lines, label_lines)
+}
+
+/// Note shown in the equalizer hub because the device cannot report its mode.
+pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
+
+/// Footer hint shown in the equalizer hub.
+pub(super) const EQUALIZER_HUB_HINT: &str = "↑/↓ select • Enter/Space choose • Esc back";
+
+pub(super) fn equalizer_hub_lines(
+    inner: Rect,
+    editor: &DeviceEditor,
+    hub: &EqualizerHub,
+    message_lines: &[String],
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let inner_width = usize::from(inner.width);
+    let max_rows = usize::from(inner.height);
+    let hint_style = theme.muted();
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled("Equalizer", theme.heading())));
+    let active = editor.active_equalizer_mode();
+    if hub.modes().is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No equalizer modes available",
+            theme.muted(),
+        )));
+    } else {
+        for (index, mode) in hub.modes().iter().enumerate() {
+            let marker = if *mode == active { "*" } else { " " };
+            let text = format!(
+                "{marker} {}: {}",
+                mode.label(),
+                editor.equalizer_mode_detail(*mode)
+            );
+            let truncated: String = text.chars().take(inner_width).collect();
+            let padded = format!("{truncated:<width$}", width = inner_width);
+            let style = if index == hub.selected() {
+                theme.selected()
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(padded, style)));
+        }
+    }
+
+    let mut hint_lines: Vec<Line<'static>> = wrap_message(EQUALIZER_HUB_HINT, inner_width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, hint_style)))
+        .collect();
+    let fixed_rows = lines.len();
+    if fixed_rows + hint_lines.len() > max_rows {
+        let available_hint = max_rows.saturating_sub(fixed_rows);
+        hint_lines.truncate(available_hint);
+    }
+    let available_rows = max_rows.saturating_sub(fixed_rows + hint_lines.len());
+
+    // Messages take priority over the note; keep the hint reserved above.
+    let rendered_messages: Vec<Line<'static>> = message_lines
+        .iter()
+        .take(available_rows)
+        .map(|message| Line::from(Span::styled(message.clone(), theme.error())))
+        .collect();
+    let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
+    let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
+    let rendered_note: Vec<Line<'static>> = if note_lines.len() <= remaining_rows {
+        note_lines
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, hint_style)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    lines.extend(rendered_messages);
+    lines.extend(rendered_note);
+    lines.extend(hint_lines);
+    lines
 }
 
 pub(super) fn custom_equalizer_lines(
@@ -545,7 +624,189 @@ mod tests {
         editor.equalizer_curve = Some(bands);
         editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
         editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Enter));
         editor
+    }
+
+    fn hub_editor(mode: Option<crate::equalizer::EqualizerMode>) -> DeviceEditor {
+        let mut editor = DeviceEditor::new(
+            "Test Device",
+            vec![
+                "equalizer preset".to_string(),
+                "equalizer".to_string(),
+                "parametric equalizer".to_string(),
+            ],
+            None,
+            None,
+            false,
+        );
+        editor.equalizer_presets = vec!["flat".to_string(), "bass".to_string()];
+        editor.equalizer_presets_count = Some(2);
+        editor.equalizer_info = Some(eq_info(3));
+        editor.equalizer_curve = Some(vec![0.0; 3]);
+        editor.parametric_equalizer = Some(vec![
+            eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+            eq_band(2000, 1.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+            eq_band(4000, 2.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+        ]);
+        editor.equalizer_mode = mode;
+        editor.handle_key(key(KeyCode::Enter));
+        editor
+    }
+
+    #[test]
+    fn equalizer_hub_renders_modes_active_marker_and_readback_note() {
+        let mut editor = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Equalizer",
+            "* Custom: 3 bands",
+            "  Preset: flat (1/2)",
+            "  Parametric: 3 bands",
+            "HeadsetControl has no active-mode readback",
+            "↑/↓ select • Enter/Space choose • Esc back",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Parametric);
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("* Parametric: 3 bands"), "{rendered}");
+        assert!(!rendered.contains("* Custom:"), "{rendered}");
+
+        // The active marker is independent of the hub selection.
+        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Preset);
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+        assert!(rendered.contains("* Preset: flat (1/2)"), "{rendered}");
+        assert_cell_style(&buffer, "Custom: 3 bands", theme().selected());
+        assert_cell_style(
+            &buffer,
+            "* Preset: flat (1/2)",
+            ratatui::style::Style::default(),
+        );
+    }
+
+    #[test]
+    fn equalizer_hub_marks_supported_active_mode_for_single_mode_devices() {
+        for (capability, cached, expected_label, expected_marker) in [
+            ("equalizer", None, "custom (3 bands)", "* Custom: 3 bands"),
+            (
+                "equalizer",
+                Some(crate::equalizer::EqualizerMode::Preset),
+                "custom (3 bands)",
+                "* Custom: 3 bands",
+            ),
+            (
+                "parametric equalizer",
+                None,
+                "parametric (3 bands)",
+                "* Parametric: 3 bands",
+            ),
+            (
+                "parametric equalizer",
+                Some(crate::equalizer::EqualizerMode::Custom),
+                "parametric (3 bands)",
+                "* Parametric: 3 bands",
+            ),
+            (
+                "equalizer preset",
+                Some(crate::equalizer::EqualizerMode::Custom),
+                "preset · Preset 1 (1/1)",
+                "* Preset: Preset 1 (1/1)",
+            ),
+        ] {
+            let mut editor = DeviceEditor::new(
+                "Test Device",
+                vec![capability.to_string()],
+                None,
+                None,
+                false,
+            );
+            editor.equalizer_info = Some(eq_info(3));
+            if capability == "parametric equalizer" {
+                editor.parametric_equalizer = Some(vec![
+                    eq_band(100, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+                    eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+                    eq_band(8000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+                ]);
+            }
+            editor.equalizer_mode = cached;
+            assert_eq!(
+                editor.equalizer_label(),
+                expected_label,
+                "{capability} {cached:?}"
+            );
+            editor.handle_key(key(KeyCode::Enter));
+            let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+            assert!(
+                rendered.contains(expected_marker),
+                "{capability} {cached:?} missing {expected_marker:?} in:\n{rendered}"
+            );
+            assert_eq!(
+                rendered.matches('*').count(),
+                1,
+                "{capability} {cached:?} should mark exactly one active mode:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn equalizer_hub_fits_40x12_and_wraps_long_errors() {
+        let mut editor = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "↑/↓ select • Enter/Space choose • Esc back"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "HeadsetControl has no active-mode readback"
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
+
+        editor.message = Some("write failed".to_string());
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        assert!(rendered.contains("write failed"), "{rendered}");
+        let compact = crate::ui::tests::compact_text(&rendered);
+        assert!(
+            compact.contains(&crate::ui::tests::compact_text(
+                "↑/↓ select • Enter/Space choose • Esc back"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            !compact.contains(&crate::ui::tests::compact_text(
+                "HeadsetControl has no active-mode readback"
+            )),
+            "{rendered}"
+        );
+
+        editor.message = Some(LONG_ERROR.to_string());
+        let rendered = render_with_device(&state(), &editor, 40, 24);
+        assert_wrapped_text(&rendered, LONG_ERROR);
+        assert!(
+            rendered.contains("Esc back") || rendered.contains("Esc"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -697,6 +958,7 @@ mod tests {
         );
         param.equalizer_info = Some(info);
         param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Enter));
         param.message = Some("write failed".to_string());
         let rendered = render_with_device(&state(), &param, 40, 16);
         assert!(rendered.contains("write failed"), "{rendered}");
@@ -721,6 +983,7 @@ mod tests {
         );
         param.equalizer_info = Some(info);
         param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Enter));
         param.message = Some(LONG_ERROR.to_string());
         let rendered = render_with_device(&state(), &param, WIDTH, HEIGHT);
         assert_wrapped_text(&rendered, LONG_ERROR);
@@ -741,6 +1004,7 @@ mod tests {
             eq_band(100, 2.0, 1.5, crate::equalizer::ParametricKind::LowShelf),
             eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
         ]);
+        editor.handle_key(key(KeyCode::Enter));
         editor.handle_key(key(KeyCode::Enter));
 
         let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
@@ -888,6 +1152,7 @@ mod tests {
             crate::equalizer::ParametricKind::Peaking,
         )]);
         bad.handle_key(key(KeyCode::Enter));
+        bad.handle_key(key(KeyCode::Enter));
         bad.handle_key(key(KeyCode::F(2)));
         let rendered = render_with_device(&state(), &bad, WIDTH, HEIGHT);
         assert!(rendered.contains("frequency"), "{rendered}");
@@ -911,6 +1176,7 @@ mod tests {
         );
         editor.equalizer_info = Some(eq_info(10));
         editor.parametric_equalizer = Some(bands);
+        editor.handle_key(key(KeyCode::Enter));
         editor.handle_key(key(KeyCode::Enter));
         // Wrap up to the last band.
         editor.handle_key(key(KeyCode::Up));

@@ -25,12 +25,9 @@ fn section_heading(row: DeviceRow) -> &'static str {
         | DeviceRow::LightColor
         | DeviceRow::NotificationSound
         | DeviceRow::VoicePrompts => "Lights & sound",
-        DeviceRow::Volume
-        | DeviceRow::VolumeLimiter
-        | DeviceRow::Anc
-        | DeviceRow::EqualizerPreset
-        | DeviceRow::EqualizerCurve
-        | DeviceRow::ParametricEqualizer => "Audio",
+        DeviceRow::Volume | DeviceRow::VolumeLimiter | DeviceRow::Anc | DeviceRow::Equalizer => {
+            "Audio"
+        }
         DeviceRow::MicVolume
         | DeviceRow::NoiseFilter
         | DeviceRow::RotateToMute
@@ -80,10 +77,7 @@ fn fit_row_text(text: String, suffix: &str, width: usize) -> String {
 }
 
 fn opens_subview(row: DeviceRow) -> bool {
-    matches!(
-        row,
-        DeviceRow::AncButtonModes | DeviceRow::EqualizerCurve | DeviceRow::ParametricEqualizer
-    )
+    matches!(row, DeviceRow::AncButtonModes | DeviceRow::Equalizer)
 }
 
 fn is_read_only(row: DeviceRow) -> bool {
@@ -101,13 +95,10 @@ fn row_action_hint(row: DeviceRow) -> &'static str {
         | DeviceRow::RotateToMute
         | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
         DeviceRow::Anc
-        | DeviceRow::EqualizerPreset
         | DeviceRow::NoiseFilter
         | DeviceRow::MicMuteLedBrightness
         | DeviceRow::AncStartupMode => "Enter/Space: cycle",
-        DeviceRow::AncButtonModes | DeviceRow::EqualizerCurve | DeviceRow::ParametricEqualizer => {
-            "Enter: open"
-        }
+        DeviceRow::AncButtonModes | DeviceRow::Equalizer => "Enter: open",
         DeviceRow::Mic | DeviceRow::MicAttached => "Read-only",
         DeviceRow::MicVolume => "Enter: edit mic volume 0-128",
         DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
@@ -155,6 +146,17 @@ pub(super) fn draw_device_modal(
                 wrap_message("↑/↓/Tab select • Enter/Space toggle", estimated_inner_width).len()
                     + wrap_message("F2 save • Esc cancel", estimated_inner_width).len();
             let content_rows = 1 + ButtonModesEditor::LABELS.len() + message_rows + hint_rows;
+            (content_rows as u16).saturating_add(5)
+        }
+        DeviceView::EqualizerHub(hub) => {
+            let message_rows = message
+                .map(|message| wrap_message(message, estimated_inner_width).len())
+                .unwrap_or(0);
+            let note_rows =
+                wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len();
+            let hint_rows =
+                wrap_message(super::equalizer::EQUALIZER_HUB_HINT, estimated_inner_width).len();
+            let content_rows = 1 + hub.modes().len().max(1) + message_rows + note_rows + hint_rows;
             (content_rows as u16).saturating_add(5)
         }
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
@@ -208,6 +210,9 @@ pub(super) fn draw_device_modal(
     let lines = match editor.view() {
         DeviceView::List => {
             device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme)
+        }
+        DeviceView::EqualizerHub(hub) => {
+            super::equalizer::equalizer_hub_lines(inner, editor, hub, &message_lines, theme)
         }
         DeviceView::EqualizerCurve(custom) => {
             super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme)
@@ -359,14 +364,8 @@ fn device_list_lines(
                     if editor.volume_limiter { "On" } else { "Off" }
                 ),
                 DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
-                DeviceRow::EqualizerPreset => {
-                    format!("EQ preset: {}", editor.equalizer_preset_label())
-                }
-                DeviceRow::EqualizerCurve => {
-                    format!("Equalizer: {}", editor.equalizer_curve_label())
-                }
-                DeviceRow::ParametricEqualizer => {
-                    format!("Parametric EQ: {}", editor.parametric_equalizer_label())
+                DeviceRow::Equalizer => {
+                    format!("Equalizer: {}", editor.equalizer_label())
                 }
                 DeviceRow::MicVolume => {
                     if editor.is_editing_mic_volume() {
@@ -669,7 +668,7 @@ mod tests {
         for expected in [
             "Volume: 77/128",
             "ANC: Noise cancelling",
-            "EQ preset: bass (2/2)",
+            "Equalizer: preset · bass (2/2)",
             "Enter: edit volume 0-128",
         ] {
             assert!(
@@ -691,8 +690,14 @@ mod tests {
         editor.equalizer_presets_count = Some(3);
 
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(
+            rendered.contains("Equalizer: preset · Preset 1 (1/3)"),
+            "{rendered}"
+        );
 
-        assert!(rendered.contains("EQ preset: Preset 1 (1/3)"));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Preset 1 (1/3)"), "{rendered}");
     }
 
     #[test]
@@ -1151,16 +1156,12 @@ mod tests {
             );
         }
 
-        for _ in 0..9 {
-            editor.handle_key(key(KeyCode::Down));
-        }
+        select_device_row(&mut editor, DeviceRow::Equalizer);
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        for expected in ["Equalizer: flat", "Parametric EQ: not configured"] {
-            assert!(
-                rendered.contains(expected),
-                "missing {expected:?} in:\n{rendered}"
-            );
-        }
+        assert!(
+            rendered.contains("Equalizer: preset · flat (1/1)"),
+            "{rendered}"
+        );
 
         editor.handle_key(key(KeyCode::End));
         let rendered = render_with_device(&state(), &editor, 40, 16);
@@ -1477,12 +1478,7 @@ mod tests {
         editor.equalizer_info = Some(eq_info(3));
 
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
-        for expected in [
-            "Volume limiter: Off",
-            "EQ preset: flat (1/2)",
-            "Equalizer: flat",
-            "Parametric EQ: not configured",
-        ] {
+        for expected in ["Volume limiter: Off", "Equalizer: preset · flat (1/2)"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
@@ -1492,17 +1488,12 @@ mod tests {
         editor.volume_limiter = true;
         editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
         editor.equalizer_curve = Some(vec![0.0; 3]);
-        editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Custom);
         editor.parametric_equalizer = Some(vec![
             eq_band(100, 2.0, 1.0, crate::equalizer::ParametricKind::LowShelf),
             eq_band(1000, 0.0, 1.0, crate::equalizer::ParametricKind::Peaking),
         ]);
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
-        for expected in [
-            "Volume limiter: On",
-            "Equalizer: custom (3 bands)",
-            "Parametric EQ: 2 bands",
-        ] {
+        for expected in ["Volume limiter: On", "Equalizer: custom (3 bands)"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in:\n{rendered}"
@@ -1511,7 +1502,10 @@ mod tests {
 
         editor.equalizer_mode = Some(crate::equalizer::EqualizerMode::Parametric);
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
-        assert!(rendered.contains("Equalizer: parametric"));
+        assert!(
+            rendered.contains("Equalizer: parametric (2 bands)"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1641,9 +1635,7 @@ mod tests {
             (DeviceRow::Volume, "Enter: edit volume 0-128"),
             (DeviceRow::VolumeLimiter, "Enter/Space: toggle"),
             (DeviceRow::Anc, "Enter/Space: cycle"),
-            (DeviceRow::EqualizerPreset, "Enter/Space: cycle"),
-            (DeviceRow::EqualizerCurve, "Enter: open"),
-            (DeviceRow::ParametricEqualizer, "Enter: open"),
+            (DeviceRow::Equalizer, "Enter: open"),
             (DeviceRow::MicVolume, "Enter: edit mic volume 0-128"),
             (DeviceRow::NoiseFilter, "Enter/Space: cycle"),
             (DeviceRow::RotateToMute, "Enter/Space: toggle"),
@@ -1675,8 +1667,7 @@ mod tests {
         let rendered = render_with_device(&state(), &editor, WIDTH, 40);
         for expected in [
             "ANC button modes: Not configured ›",
-            "Equalizer: flat ›",
-            "Parametric EQ: not configured ›",
+            "Equalizer: preset · Preset 1 (1/1) ›",
             "Mic: unmuted (read-only)",
             "Mic attached: yes (read-only)",
         ] {
@@ -1817,7 +1808,7 @@ mod tests {
     fn device_modal_page_keys_move_selection_and_update_compact_indicators() {
         let mut editor = all_capabilities_editor();
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        assert!(rendered.contains("▼ 15"), "{rendered}");
+        assert!(rendered.contains("▼ 13"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
         assert!(!rendered.contains("more down"), "{rendered}");
 
@@ -1828,14 +1819,14 @@ mod tests {
         let rendered = render_with_device(&state(), &editor, 40, 16);
         assert!(rendered.contains("Mic volume: 64/128"), "{rendered}");
         assert!(rendered.contains("▲ 5"), "{rendered}");
-        assert!(rendered.contains("▼ 10"), "{rendered}");
+        assert!(rendered.contains("▼ 8"), "{rendered}");
         assert!(!rendered.contains("more up"), "{rendered}");
 
         editor.handle_key(key(KeyCode::PageUp));
         editor.handle_key(key(KeyCode::PageUp));
         assert_eq!(editor.selected(), 0);
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        assert!(rendered.contains("▼ 15"), "{rendered}");
+        assert!(rendered.contains("▼ 13"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
     }
 
@@ -1852,7 +1843,7 @@ mod tests {
         assert_eq!(hidden_control_rows(&entries, 1, entries.len()), (0, 0));
 
         let rendered = render_with_device(&state(), &editor, 40, 16);
-        assert!(rendered.contains("▼ 15"), "{rendered}");
+        assert!(rendered.contains("▼ 13"), "{rendered}");
         assert!(!rendered.contains("▼ 24"), "{rendered}");
         assert!(!rendered.contains("▲ "), "{rendered}");
     }
