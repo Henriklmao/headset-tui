@@ -63,8 +63,8 @@ Monitor wireless gaming headset battery status and control **sidetone, volume, v
   <tr>
     <td width="50%" align="center">
       <strong>Device Controls Modal (<code>m</code>)</strong><br />
-      <sub>Lights, light color, sounds, Volume, volume limiter, ANC, EQ presets/editors, Mic controls, power/Bluetooth controls, and Mic status</sub><br /><br />
-      <img src="docs/tui-device-controls.png" alt="headset-tui device controls modal showing Lights, light color, notification sound, voice prompts, Volume, volume limiter, ANC, Equalizer Preset, equalizer editors, Microphone controls, power and Bluetooth controls, and Microphone status" />
+      <sub>Lights, light color, sounds, Volume, volume limiter, ANC, equalizer hub/editors, Mic controls, power/Bluetooth controls, and Mic status</sub><br /><br />
+      <img src="docs/tui-device-controls.png" alt="headset-tui device controls modal showing Lights, light color, notification sound, voice prompts, Volume, volume limiter, ANC, equalizer hub/editors, Microphone controls, power and Bluetooth controls, and Microphone status" />
     </td>
     <td width="50%" align="center">
       <strong>Verbose Status Mode (<code>v</code>)</strong><br />
@@ -279,12 +279,12 @@ Shows the connected headset name and only the controls and sensors supported by 
 - **Volume (`0–128`)**: Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels). Prefers a live reading from the device when reported.
 - **Volume limiter (`On` / `Off`)**: Press `Enter` or `Space` to toggle; defaults to `Off` when no cached value exists. Written with `--volume-limiter 0|1`.
 - **ANC (`Off` / `Noise cancelling` / `Ambient`)**: Press `Enter` or `Space` to cycle modes.
-- **Equalizer Preset (`<Name> (i/N)`)**: Press `Enter` or `Space` to cycle reported preset names (falls back to `Preset 1..N`).
-- **Equalizer (`Equalizer: ...`)**: Shows the active EQ mode and opens the custom band editor with `Enter` or `Space`:
-  - Preset mode: `Equalizer: <name>` (the currently cached preset, or `flat` when no names are reported). Selecting a preset switches the active mode to `preset`.
-  - Custom mode: `Equalizer: custom (N bands)`.
-  - Parametric mode: `Equalizer: parametric`.
-- **Parametric EQ (`Parametric EQ: N bands` / `not configured`)**: Opens the structured parametric band editor with `Enter` or `Space`.
+- **Equalizer (`Equalizer: preset · flat (1/4)` / `Equalizer: custom (10 bands)` / `Equalizer: parametric (3 bands)`)**: A single row appears when the device supports at least one of the `equalizer preset`, `equalizer`, or `parametric equalizer` capabilities. It shows the cached active mode and its detail, defaulting to `preset` when no mode is cached; preset names fall back to `flat` when no names are reported, and parametric shows `parametric (not configured)` until bands are cached. Press `Enter` or `Space` to open the equalizer hub:
+  - The hub lists only the modes supported by the device, in order Preset, Custom, Parametric, with preset name/index/count, custom band count, or parametric band count. The cached active mode is marked with `*`, and the hub notes that HeadsetControl has no active-mode readback: the active mode comes only from the local cache and successful writes.
+  - **Preset**: Press `Enter` or `Space` to cycle reported presets (falling back to `Preset 1..N` without names), write the selected preset, and set the active mode to `preset`. A single preset is not rewritten when preset mode is already active, but switching to preset from another active mode still writes the current preset so the mode updates.
+  - **Custom**: Press `Enter` or `Space` to open the custom band editor.
+  - **Parametric**: Press `Enter` or `Space` to open the structured parametric band editor.
+  - Navigate with `↑`/`↓`, `Tab`/`Shift+Tab`, `Home`/`End`, or `PgUp`/`PgDn`; `Esc` returns to the device list with the same row selected, and other keys are ignored.
 - **Mic volume (`0–128`, default display `64`)**: Press `Enter` to enter digits (`Enter` confirms, `Esc` cancels only the edit).
 - **Mic noise filter (`Off` / `Low` / `High`, default `Off`)**: Press `Enter` or `Space` to cycle `Off -> Low -> High -> Off`.
 - **Rotate to mute (`On` / `Off`, default `Off`)**: Press `Enter` or `Space` to toggle.
@@ -301,13 +301,13 @@ Shows the connected headset name and only the controls and sensors supported by 
 - **Microphone Status (read-only)**: Displays `Mic: muted` / `Mic: unmuted` and `Mic attached: yes` / `no` when reported.
 - **Chatmix (read-only)**: Displayed in Verbose mode (`v`) when reported.
 
-Numeric rows (`Volume`, `Mic volume`, `Inactive time`, and `BT call volume`) share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Toggle and cycle rows (`Lights`, `Notification sound`, `Voice prompts`, `ANC`, `Equalizer preset`, `Mic noise filter`, `Rotate to mute`, `Mic mute LED`, `Bluetooth when powered on`, `ANC startup mode`, and `ANC button modes`) use `Enter` or `Space`; `Light color` uses the separate hex editor described above. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, page by 5 rows with `PgUp`/`PgDn` (clamped, no wrapping), jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal (including subviews) is open. Display defaults (`64`, `Off`, `Off`, `1`, `Never`, `Off`, `50/100`) are used only until a value is written or loaded from the cache.
+Numeric rows (`Volume`, `Mic volume`, `Inactive time`, and `BT call volume`) share the inline digit editor: the first typed digit replaces the prefilled value, `Backspace` deletes a digit, out-of-range input is rejected with a range message, `Enter` confirms, and `Esc` cancels only the edit. Toggle and cycle rows (`Lights`, `Notification sound`, `Voice prompts`, `ANC`, `Mic noise filter`, `Rotate to mute`, `Mic mute LED`, `Bluetooth when powered on`, `ANC startup mode`, and `ANC button modes`) use `Enter` or `Space`; `Light color` uses the separate hex editor described above, and `Equalizer` opens the equalizer hub. Navigate with `↑`/`↓` or `Tab`/`Shift+Tab`, page by 5 rows with `PgUp`/`PgDn` (clamped, no wrapping), jump with `Home`/`End`, and close with `Esc`. Unchanged values are skipped, failed writes keep cached state untouched, and background status refreshes pause while the modal (including subviews) is open. Display defaults (`64`, `Off`, `Off`, `1`, `Never`, `Off`, `50/100`) are used only until a value is written or loaded from the cache.
 
-In a subview, `Esc` returns to the control list (discarding that subview's session edits) instead of closing the modal, and the list selection is preserved. The preset row keeps its `<Name> (i/N)` label in every mode; the active mode is shown in the `Equalizer` row.
+In a subview, `Esc` returns to the control list (discarding that subview's session edits, or just closing the equalizer hub) instead of closing the modal, and the list selection is preserved. The `Equalizer` row shows the cached active mode and detail, and the hub marks the active mode with `*`.
 
 #### Custom Equalizer Band Editor
 
-Opened from the `Equalizer` row. Initial values come from the cached custom curve, otherwise from the curve of the currently cached preset, otherwise from the device baseline for every band. Missing bands are padded and extra bands are truncated to the device's band count.
+Opened from the `Custom` entry in the equalizer hub (`Equalizer` row). Initial values come from the cached custom curve, otherwise from the curve of the currently cached preset, otherwise from the device baseline for every band. Missing bands are padded and extra bands are truncated to the device's band count.
 
 Header shows `N bands · step X dB · range min..max` (reordered as `N bands · min..max dB · step X` on narrow terminals) and a selected-band line such as `Band 3/10  +2.0 dB`. All bands are drawn side by side as a vertical bar chart around the baseline, each with a distinct color from the colorblind-friendly band palette: positive and negative gains extend from the baseline, the selected band's bar stays bold in its band color without reverse video so its block glyphs are not inverted, while its label, gain and header use reverse-video bold styling for a non-color cue; wide terminals add a gain axis (`max`, baseline, `min`) plus per-band gain labels below the chart. On narrow terminals only the band index row is shown; on very short terminals a compact side-by-side band index row replaces the chart while the selected band's gain stays in the header line. Every band stays visible at once without a scrolling list. HeadsetControl's custom equalizer API reports only band count and gain range, not per-band center frequencies, so custom bands are labeled by index; use the parametric editor for explicit Hz values.
 
@@ -324,7 +324,7 @@ Header shows `N bands · step X dB · range min..max` (reordered as `N bands · 
 
 #### Parametric Equalizer Editor
 
-Structured band editor (no raw `FREQ,GAIN,Q,TYPE` typing). Starts from the cached parametric draft, or a single default band (`1000 Hz`, `0.0 dB`, `Q 1.0`, `peaking`) when nothing is cached. All bands are shown side by side as a vertical gain chart using the same semantic band palette as the custom editor (with a gain axis and gain labels on wide terminals and an index row on compact terminals); where the column width allows it, each band is labeled with its reported frequency such as `100Hz` or `1000Hz` (falling back to exact `kHz` or the band index when space is tight). Below the chart are a selected-band heading such as `Band 2/3 · peaking` and a two-row field grid for `Freq`, `Gain`, `Q` and `Type`. Each field uses a band-palette color; the selected field is highlighted with reverse-video bold styling, the selected band's bar is bold in its band color while its label, gain and header use reverse-video bold styling, and long values/buffers are truncated to the cell width. On very short terminals the chart and heading are omitted while the field grid stays visible.
+Opened from the `Parametric` entry in the equalizer hub (`Equalizer` row). Structured band editor (no raw `FREQ,GAIN,Q,TYPE` typing). Starts from the cached parametric draft, or a single default band (`1000 Hz`, `0.0 dB`, `Q 1.0`, `peaking`) when nothing is cached. All bands are shown side by side as a vertical gain chart using the same semantic band palette as the custom editor (with a gain axis and gain labels on wide terminals and an index row on compact terminals); where the column width allows it, each band is labeled with its reported frequency such as `100Hz` or `1000Hz` (falling back to exact `kHz` or the band index when space is tight). Below the chart are a selected-band heading such as `Band 2/3 · peaking` and a two-row field grid for `Freq`, `Gain`, `Q` and `Type`. Each field uses a band-palette color; the selected field is highlighted with reverse-video bold styling, the selected band's bar is bold in its band color while its label, gain and header use reverse-video bold styling, and long values/buffers are truncated to the cell width. On very short terminals the chart and heading are omitted while the field grid stays visible.
 
 | Key | Action |
 |---|---|
@@ -344,7 +344,7 @@ Editor bounds: frequency `20–20000 Hz`, gain within the reported `min..=max` (
 
 HeadsetControl's `equalizer` object supplies `bands`, `baseline`, `step`, `min` and `max` (numbers or numeric strings). Missing or invalid fields invalidate the metadata instead of the whole status document. When metadata is missing or invalid but the device reports the `equalizer` capability, the app falls back to `bands` taken from the length of the first non-empty preset curve (otherwise `10`), `baseline = 0`, `step = 1.0`, `min = -12` and `max = 12`; valid metadata only (`step > 0`, `min < max`, `bands >= 1`) is accepted. Without the `equalizer` capability no equalizer metadata is exposed. `equalizer_presets` names and curves are read in JSON object order so they stay aligned with `-p` indices; a missing or malformed curve yields an empty curve for that preset without rejecting the document.
 
-There is no status read-back for the active equalizer configuration. The modal and editors display the cached preset/custom/parametric values until the next successful write, and `equalizer_mode` records which configuration was last written.
+There is no status read-back for the active equalizer configuration. The modal, equalizer hub and editors display the cached preset/custom/parametric values and active-mode marker until the next successful write, and `equalizer_mode` records which configuration was last written.
 
 ### Verbose Status Panel (`v`)
 
