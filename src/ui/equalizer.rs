@@ -675,7 +675,7 @@ pub(super) fn equalizer_hub_lines(
     inner: Rect,
     editor: &DeviceEditor,
     hub: &EqualizerHub,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
@@ -728,11 +728,8 @@ pub(super) fn equalizer_hub_lines(
     let available_rows = max_rows.saturating_sub(fixed_rows + hint_lines.len());
 
     // Messages take priority over the note; keep the hint reserved above.
-    let rendered_messages: Vec<Line<'static>> = message_lines
-        .iter()
-        .take(available_rows)
-        .map(|message| Line::from(Span::styled(message.clone(), theme.error())))
-        .collect();
+    let rendered_messages: Vec<Line<'static>> =
+        message_lines.iter().take(available_rows).cloned().collect();
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
     let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
     let rendered_note: Vec<Line<'static>> = if note_lines.len() <= remaining_rows {
@@ -754,7 +751,7 @@ pub(super) fn custom_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     custom: &CustomEqEditor,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
@@ -858,9 +855,7 @@ pub(super) fn custom_equalizer_lines(
         }
     }
 
-    for message in message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
+    lines.extend(message_lines.iter().cloned());
     let hint_style = theme.muted();
     for hint in footer_lines {
         lines.push(Line::from(Span::styled(hint, hint_style)));
@@ -872,7 +867,7 @@ pub(super) fn parametric_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
     param: &ParametricEditor,
-    message_lines: &[String],
+    message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let (min, max) = param
@@ -1000,9 +995,7 @@ pub(super) fn parametric_equalizer_lines(
         }
     }
 
-    for message in message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
+    lines.extend(message_lines.iter().cloned());
     let hint_style = theme.muted();
     for hint in footer_lines {
         lines.push(Line::from(Span::styled(hint, hint_style)));
@@ -1318,20 +1311,34 @@ mod tests {
         assert!(!rendered.contains("Other"), "{rendered}");
         assert_cell_style(&buffer, "Saved profiles: 2", theme().muted());
 
-        let rendered = render_with_device(&state(), &editor, 40, 12);
-        assert_eq!(rendered.lines().count(), 12);
-        assert!(
-            rendered.lines().all(|line| line.chars().count() <= 40),
-            "{rendered}"
-        );
-        assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
-        assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
-        assert!(
-            crate::ui::tests::compact_text(&rendered).contains(&crate::ui::tests::compact_text(
-                "↑/↓ select • Enter/Space choose • Esc back"
-            )),
-            "{rendered}"
-        );
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &editor, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
+            assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
+            assert!(
+                crate::ui::tests::compact_text(&rendered).contains(
+                    &crate::ui::tests::compact_text("↑/↓ select • Enter/Space choose • Esc back")
+                ),
+                "{width}x{height}:\n{rendered}"
+            );
+            if height == 16 {
+                assert!(
+                    crate::ui::tests::compact_text(&rendered).contains(
+                        &crate::ui::tests::compact_text(
+                            "HeadsetControl has no active-mode readback"
+                        )
+                    ),
+                    "{rendered}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2686,7 +2693,7 @@ mod tests {
         for character in "Bass".chars() {
             custom.handle_key(key(KeyCode::Char(character)));
         }
-        for (width, height) in [(40u16, 12u16), (120, 24)] {
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
             let rendered = render_with_device(&state(), &custom, width, height);
             assert_eq!(rendered.lines().count(), height as usize);
             assert!(
@@ -2707,7 +2714,7 @@ mod tests {
         }
 
         custom.handle_key(key(KeyCode::Enter));
-        for (width, height) in [(40u16, 12u16), (120, 24)] {
+        for (width, height) in [(40u16, 12u16), (40, 16), (120, 24)] {
             let rendered = render_with_device(&state(), &custom, width, height);
             assert_eq!(rendered.lines().count(), height as usize);
             assert!(
@@ -2738,15 +2745,101 @@ mod tests {
         for character in "Vocal".chars() {
             param.handle_key(key(KeyCode::Char(character)));
         }
-        let rendered = render_with_device(&state(), &param, 40, 12);
-        assert_eq!(rendered.lines().count(), 12);
-        assert!(
-            rendered.lines().all(|line| line.chars().count() <= 40),
-            "{rendered}"
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &param, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height}:\n{rendered}"
+            );
+            assert!(rendered.contains("Profile name: [Vocal_]"), "{rendered}");
+            assert!(rendered.contains("Enter save"), "{rendered}");
+            assert!(rendered.contains("Band 1/1"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn equalizer_views_style_profile_success_messages_with_success_role() {
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.message = Some("Saved profile \"Bass\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &custom, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Saved profile", theme().success());
+
+        custom.message = Some("Could not save profile \"Bass\": disk full".to_string());
+        let buffer = render_with_device_buffer(&state(), &custom, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Could not save", theme().error());
+
+        let mut param = parametric_editor_with_bands(vec![eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )]);
+        param.message = Some("Loaded profile \"Vocal\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &param, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Loaded profile", theme().success());
+
+        let mut hub = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        hub.message = Some("Deleted profile \"Bass\"".to_string());
+        let buffer = render_with_device_buffer(&state(), &hub, WIDTH, HEIGHT);
+        assert_cell_style(&buffer, "Deleted profile", theme().success());
+    }
+
+    #[test]
+    fn equalizer_editor_handles_wide_unicode_profile_name_prompt_and_confirm() {
+        let wide_name = "低音增强超长名称测试一二";
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            wide_name.to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
         );
-        assert!(rendered.contains("Profile name: [Vocal_]"), "{rendered}");
-        assert!(rendered.contains("Enter save"), "{rendered}");
-        assert!(rendered.contains("Band 1/1"), "{rendered}");
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.set_profiles("unknown", profiles);
+        custom.handle_key(key(KeyCode::F(5)));
+        for character in wide_name.chars() {
+            custom.handle_key(key(KeyCode::Char(character)));
+        }
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Profile name:"), "{rendered}");
+            assert!(rendered.contains("低"), "{rendered}");
+            let compact = crate::ui::tests::compact_text(&rendered);
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text("Enter save • Esc cancel")),
+                "{rendered}"
+            );
+        }
+
+        custom.handle_key(key(KeyCode::Enter));
+        for (width, height) in [(40u16, 12u16), (40, 16)] {
+            let rendered = render_with_device(&state(), &custom, width, height);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(rendered.contains("Overwrite profile"), "{rendered}");
+            assert!(rendered.contains("低"), "{rendered}");
+            let compact = crate::ui::tests::compact_text(&rendered);
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(
+                    "Enter/y overwrite • Esc/n cancel"
+                )),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
