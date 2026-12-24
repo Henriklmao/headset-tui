@@ -1657,6 +1657,7 @@ mod tests {
             DeviceOutcome::Continue
         );
         assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        editor.handle_key(key(KeyCode::Up));
         headset.fail_set = true;
         let attempted = vec![3.0, 2.0, 1.0];
         assert!(!handle_device_outcome(
@@ -1667,7 +1668,10 @@ mod tests {
             &paths,
             &mut device_states,
         ));
-        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor to stay open");
+        };
+        assert!(custom.is_dirty());
         assert_eq!(editor.equalizer_curve, Some(old));
         assert_eq!(editor.message, state.last_error);
         assert!(editor.message.is_some());
@@ -1730,6 +1734,8 @@ mod tests {
             DeviceOutcome::Continue
         );
         assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        editor.handle_key(key(KeyCode::Right));
+        editor.handle_key(key(KeyCode::Char('+')));
         headset.fail_set = true;
         let attempted = vec![band(500, 1.0, 2.0)];
         assert!(!handle_device_outcome(
@@ -1740,7 +1746,10 @@ mod tests {
             &paths,
             &mut device_states,
         ));
-        assert!(matches!(editor.view(), DeviceView::Parametric(_)));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor to stay open");
+        };
+        assert!(param.is_dirty());
         assert_eq!(editor.parametric_equalizer, Some(new));
         assert_eq!(editor.message, state.last_error);
         assert!(editor.message.is_some());

@@ -5275,6 +5275,30 @@ mod tests {
         assert!(param.history.is_empty());
         assert!(no_op.message.as_deref().unwrap().contains("at least one"));
 
+        // A failed add at the band limit does not record history either.
+        let mut full = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut full);
+        for _ in 0..MAX_PARAMETRIC_BANDS - 1 {
+            full.handle_key(press(KeyCode::Char('a')));
+        }
+        let DeviceView::Parametric(param) = full.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), MAX_PARAMETRIC_BANDS);
+        assert_eq!(param.history.len(), MAX_PARAMETRIC_BANDS - 1);
+        full.handle_key(press(KeyCode::Char('a')));
+        let DeviceView::Parametric(param) = full.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), MAX_PARAMETRIC_BANDS);
+        assert_eq!(param.history.len(), MAX_PARAMETRIC_BANDS - 1);
+        assert!(full.message.as_deref().unwrap().contains("16"));
+        full.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = full.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), MAX_PARAMETRIC_BANDS - 1);
+
         let mut editor = eq_editor(&["parametric equalizer"]);
         open_parametric(&mut editor);
         editor.handle_key(press(KeyCode::Right));
@@ -5439,6 +5463,40 @@ mod tests {
         assert_eq!(editor.message.as_deref(), Some("Invalid Q value"));
         editor.handle_key(press(KeyCode::Esc));
         assert_eq!(editor.message, None);
+
+        // Out-of-range confirmed values clamp to the field bounds.
+        editor.handle_key(press(KeyCode::Left));
+        editor.handle_key(press(KeyCode::Left));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('5')));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].freq, PARAMETRIC_FREQ_MIN);
+        assert!(param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].freq, 1000);
+        assert!(!param.is_dirty());
+
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Enter));
+        editor.handle_key(press(KeyCode::Char('0')));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].q, PARAMETRIC_Q_MIN);
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].q, 1.0);
+        assert!(!param.is_dirty());
     }
 
     #[test]
