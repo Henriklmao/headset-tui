@@ -481,9 +481,11 @@ fn invalid_eq_profile_names_exit_with_code_two() {
         vec!["--eq-profile".to_string(), "   ".to_string()],
         vec!["--eq-profile".to_string(), "Bad\nName".to_string()],
         vec!["--eq-profile".to_string(), "Bad\tName".to_string()],
+        vec!["--eq-profile".to_string(), "\u{1b}[31m".to_string()],
         vec!["--eq-profile".to_string(), "x".repeat(33)],
         vec!["--eq-profile=".to_string()],
         vec!["--eq-profile=   ".to_string()],
+        vec!["--eq-profile=Bad\nName".to_string()],
         vec![too_long],
     ];
     for args in cases {
@@ -498,6 +500,25 @@ fn invalid_eq_profile_names_exit_with_code_two() {
             text.contains("Run 'headset-tui --help' for usage."),
             "{args:?}: {text}"
         );
+        assert!(!text.contains('\u{1b}'), "raw ESC in stderr: {text:?}");
+        let raw_value = if args.len() > 1 {
+            args[1].as_str()
+        } else {
+            args[0]
+                .strip_prefix("--eq-profile=")
+                .unwrap_or(args[0].as_str())
+        };
+        if raw_value.contains('\n') {
+            assert!(text.contains("Bad\\nName"), "{args:?}: {text:?}");
+            assert!(!text.contains("Bad\nName"), "{args:?}: {text:?}");
+        }
+        if raw_value.contains('\t') {
+            assert!(text.contains("Bad\\tName"), "{args:?}: {text:?}");
+            assert!(!text.contains("Bad\tName"), "{args:?}: {text:?}");
+        }
+        if raw_value.contains('\u{1b}') {
+            assert!(text.contains("\\u{1b}[31m"), "{args:?}: {text:?}");
+        }
     }
 }
 

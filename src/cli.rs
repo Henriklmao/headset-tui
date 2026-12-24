@@ -127,7 +127,11 @@ impl fmt::Display for ParseError {
                 flag,
                 value,
                 reason,
-            } => write!(f, "invalid value '{value}' for {flag}: {reason}"),
+            } => write!(
+                f,
+                "invalid value '{}' for {flag}: {reason}",
+                value.escape_debug()
+            ),
             ParseError::ConflictingDevices { first, second } => {
                 write!(f, "conflicting --device values: {first}, {second}")
             }
@@ -1599,6 +1603,24 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "invalid value '   ' for --eq-profile: Profile name cannot be empty"
+        );
+    }
+
+    #[test]
+    fn invalid_profile_name_display_escapes_control_characters() {
+        let error = ParseError::InvalidProfileName {
+            flag: "--eq-profile",
+            value: "Bad\nName\t\u{1b}[31m".to_string(),
+            reason: "Profile name cannot contain control characters".to_string(),
+        };
+        let displayed = error.to_string();
+        assert!(
+            !displayed.chars().any(char::is_control),
+            "raw control character in {displayed:?}"
+        );
+        assert!(
+            displayed.contains("Bad\\nName\\t\\u{1b}[31m"),
+            "{displayed:?}"
         );
     }
 
