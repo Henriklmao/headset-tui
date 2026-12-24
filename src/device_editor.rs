@@ -1081,11 +1081,24 @@ impl ParametricEditor {
 }
 
 /// Persisted profile store and file context for the current device.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ProfileContext {
     profiles: EqProfiles,
     device_key: String,
     path: Option<PathBuf>,
+    /// False when the loaded file had warnings and must not be overwritten.
+    writable: bool,
+}
+
+impl Default for ProfileContext {
+    fn default() -> Self {
+        Self {
+            profiles: EqProfiles::default(),
+            device_key: String::new(),
+            path: None,
+            writable: true,
+        }
+    }
 }
 
 /// State of the device controls modal.
@@ -1247,9 +1260,10 @@ impl DeviceEditor {
     ) -> Vec<String> {
         self.profile_context.device_key = device_key.into();
         self.profile_context.path = Some(path.to_path_buf());
-        let (profiles, warnings) = eq_profiles::load(path);
-        self.profile_context.profiles = profiles;
-        warnings
+        let loaded = eq_profiles::load(path);
+        self.profile_context.profiles = loaded.profiles;
+        self.profile_context.writable = loaded.writable;
+        loaded.warnings
     }
 
     /// Replace the in-memory profile store for tests.
@@ -1296,14 +1310,20 @@ impl DeviceEditor {
     }
 
     fn save_profile(&mut self, name: &str, profile: EqProfile) {
-        let mut updated = self.profile_context.profiles.clone();
-        updated.insert(&self.profile_context.device_key, name.to_string(), profile);
-        let Some(path) = self.profile_context.path.as_deref() else {
+        let Some(path) = self.profile_context.path.clone() else {
             self.message =
                 Some("Could not save profile: profiles file is not configured".to_string());
             return;
         };
-        match eq_profiles::save_to_path(path, &updated) {
+        if !self.profile_context.writable {
+            self.message = Some(format!(
+                "Could not save profile \"{name}\": profiles file is invalid or unreadable; left untouched"
+            ));
+            return;
+        }
+        let mut updated = self.profile_context.profiles.clone();
+        updated.insert(&self.profile_context.device_key, name.to_string(), profile);
+        match eq_profiles::save_to_path(&path, &updated) {
             Ok(()) => {
                 self.profile_context.profiles = updated;
                 self.message = Some(format!("Saved profile \"{name}\""));
@@ -1331,6 +1351,17 @@ impl DeviceEditor {
     }
 
     fn delete_profile(&mut self, name: &str) {
+        let Some(path) = self.profile_context.path.clone() else {
+            self.message =
+                Some("Could not delete profile: profiles file is not configured".to_string());
+            return;
+        };
+        if !self.profile_context.writable {
+            self.message = Some(format!(
+                "Could not delete profile \"{name}\": profiles file is invalid or unreadable; left untouched"
+            ));
+            return;
+        }
         let mut updated = self.profile_context.profiles.clone();
         if updated
             .remove(&self.profile_context.device_key, name)
@@ -1338,12 +1369,7 @@ impl DeviceEditor {
         {
             return;
         }
-        let Some(path) = self.profile_context.path.as_deref() else {
-            self.message =
-                Some("Could not delete profile: profiles file is not configured".to_string());
-            return;
-        };
-        match eq_profiles::save_to_path(path, &updated) {
+        match eq_profiles::save_to_path(&path, &updated) {
             Ok(()) => {
                 self.profile_context.profiles = updated;
                 self.message = Some(format!("Deleted profile \"{name}\""));
@@ -7223,8 +7249,13 @@ mod tests {
             "{:?}",
             editor.message
         );
-        let (stored, warnings) = eq_profiles::load(&path);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
         assert_eq!(
             stored.get("1038:12ad", "Bass"),
             Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
@@ -7252,8 +7283,13 @@ mod tests {
         };
         assert!(param.profile_prompt().is_none());
         assert_eq!(editor.profile_count(), 1);
-        let (stored, warnings) = eq_profiles::load(&path);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
         assert_eq!(
             stored.get("1038:12ad", "Vocal"),
             Some(&EqProfile::Parametric(vec![
@@ -7317,8 +7353,13 @@ mod tests {
             editor.profile_context.profiles.get("1038:12ad", "Bass"),
             Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
         );
-        let (stored, warnings) = eq_profiles::load(&path);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
         assert_eq!(
             stored.get("1038:12ad", "Bass"),
             Some(&EqProfile::Custom(vec![0.5, 0.0, 0.0]))
@@ -7415,15 +7456,43 @@ mod tests {
     fn f5_save_error_is_reported_without_crashing_or_updating_memory() {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("profiles.toml");
-        std::fs::create_dir(&blocked).unwrap();
+        eq_profiles::save_to_path(&blocked, &EqProfiles::default()).unwrap();
         let mut editor = eq_editor(&["equalizer"]);
         let warnings = editor.configure_profiles("1038:12ad", &blocked);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        open_custom(&mut editor);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+
+        let message = editor.message.as_deref().unwrap();
         assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("Could not read profiles")),
-            "{warnings:?}"
+            message.contains("Could not save profile \"Bass\""),
+            "{message}"
         );
+        assert!(!message.contains("left untouched"), "{message}");
+        assert_eq!(editor.profile_count(), 0);
+        assert!(blocked.is_dir());
+        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["profiles.toml".to_string()]);
+    }
+
+    #[test]
+    fn invalid_profiles_file_is_never_overwritten_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let unparseable = "this is = [not toml";
+        std::fs::write(&path, unparseable).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert!(!warnings.is_empty(), "{warnings:?}");
         open_custom(&mut editor);
 
         editor.handle_key(press(KeyCode::F(5)));
@@ -7435,9 +7504,67 @@ mod tests {
             message.contains("Could not save profile \"Bass\""),
             "{message}"
         );
+        assert!(message.contains("invalid or unreadable"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unparseable);
         assert_eq!(editor.profile_count(), 0);
-        assert!(blocked.is_dir());
-        assert!(matches!(editor.view(), DeviceView::EqualizerCurve(_)));
+
+        let partial = r#"
+[devices."1038:12ad".profiles.Bass]
+kind = "custom"
+bands = [1.0, 2.0, 3.0]
+
+[devices."1038:12ad".profiles.Broken]
+kind = "custom"
+bands = []
+"#;
+        std::fs::write(&path, partial).unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        open_custom(&mut editor);
+        assert_eq!(editor.profile_count(), 1);
+        editor.handle_key(press(KeyCode::F(6)));
+        editor.handle_key(press(KeyCode::Char('d')));
+        editor.handle_key(press(KeyCode::Char('y')));
+
+        let message = editor.message.as_deref().unwrap();
+        assert!(
+            message.contains("Could not delete profile \"Bass\""),
+            "{message}"
+        );
+        assert!(message.contains("invalid or unreadable"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), partial);
+        assert_eq!(editor.profile_count(), 1);
+    }
+
+    #[test]
+    fn empty_existing_profiles_file_is_clean_and_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        std::fs::write(&path, "  \n").unwrap();
+        let mut editor = eq_editor(&["equalizer"]);
+        let warnings = editor.configure_profiles("1038:12ad", &path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        open_custom(&mut editor);
+
+        editor.handle_key(press(KeyCode::F(5)));
+        type_profile_name(&mut editor, "Bass");
+        editor.handle_key(press(KeyCode::Enter));
+
+        assert!(
+            editor
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Saved profile \"Bass\""),
+            "{:?}",
+            editor.message
+        );
+        let loaded = eq_profiles::load(&path);
+        assert!(loaded.writable);
+        assert_eq!(loaded.profiles.count_for("1038:12ad"), 1);
     }
 
     #[test]
@@ -7676,21 +7803,26 @@ mod tests {
             custom.profile_overlay().unwrap().delete_confirm(),
             Some("Bass")
         );
-        assert_eq!(eq_profiles::load(&path).0.count_for("1038:12ad"), 2);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 2);
 
         editor.handle_key(press(KeyCode::Char('n')));
         let DeviceView::EqualizerCurve(custom) = editor.view() else {
             unreachable!();
         };
         assert_eq!(custom.profile_overlay().unwrap().delete_confirm(), None);
-        assert_eq!(eq_profiles::load(&path).0.count_for("1038:12ad"), 2);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 2);
 
         editor.handle_key(press(KeyCode::Char('d')));
         editor.handle_key(press(KeyCode::Char('y')));
         assert_eq!(editor.message.as_deref(), Some("Deleted profile \"Bass\""));
         assert_eq!(editor.profile_count(), 1);
-        let (stored, warnings) = eq_profiles::load(&path);
+        let eq_profiles::LoadedProfiles {
+            profiles: stored,
+            warnings,
+            writable,
+        } = eq_profiles::load(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(writable);
         assert!(stored.get("1038:12ad", "Bass").is_none());
         assert!(stored.get("1038:12ad", "Vocal").is_some());
         let DeviceView::EqualizerCurve(custom) = editor.view() else {
@@ -7702,7 +7834,7 @@ mod tests {
         editor.handle_key(press(KeyCode::Char('d')));
         editor.handle_key(press(KeyCode::Enter));
         assert_eq!(editor.profile_count(), 0);
-        assert_eq!(eq_profiles::load(&path).0.count_for("1038:12ad"), 0);
+        assert_eq!(eq_profiles::load(&path).profiles.count_for("1038:12ad"), 0);
     }
 
     #[test]
