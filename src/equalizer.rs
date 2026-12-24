@@ -318,17 +318,44 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     let den_im = -(a1 * sin_w + a2 * sin_2w);
     let num_sq = num_re * num_re + num_im * num_im;
     let den_sq = den_re * den_re + den_im * den_im;
-    if !num_sq.is_finite() || !den_sq.is_finite() || den_sq <= 1e-24 {
+    response_db_from_squared(num_sq, den_sq)
+}
+
+/// Convert squared numerator/denominator magnitudes into a bounded dB value.
+///
+/// A near-zero denominator with a nonzero numerator is a pole and clips to the
+/// ceiling; a zero numerator or a non-finite value clips to the floor.
+fn response_db_from_squared(num_sq: f64, den_sq: f64) -> f64 {
+    if !num_sq.is_finite() || !den_sq.is_finite() {
+        return RESPONSE_DB_FLOOR;
+    }
+    if den_sq <= 1e-24 {
+        return if num_sq > 1e-24 {
+            RESPONSE_DB_CEILING
+        } else {
+            RESPONSE_DB_FLOOR
+        };
+    }
+    if num_sq <= 1e-24 {
         return RESPONSE_DB_FLOOR;
     }
 
     let ratio_sq = num_sq / den_sq;
-    if !ratio_sq.is_finite() || ratio_sq <= 1e-12 {
+    if !ratio_sq.is_finite() {
+        return if num_sq > den_sq {
+            RESPONSE_DB_CEILING
+        } else {
+            RESPONSE_DB_FLOOR
+        };
+    }
+    if ratio_sq <= 1e-12 {
         return RESPONSE_DB_FLOOR;
     }
     let db = 10.0 * ratio_sq.log10();
     if db.is_finite() {
         db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
+    } else if ratio_sq > 1.0 {
+        RESPONSE_DB_CEILING
     } else {
         RESPONSE_DB_FLOOR
     }
@@ -339,8 +366,8 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
 /// Each band is an RBJ biquad; the cascade multiplies magnitudes, which is a
 /// sum of the per-band dB values at each sample frequency. The result is
 /// display-only and always finite: invalid sample frequencies are clamped to a
-/// small positive value below Nyquist and near-zero denominators use a dB
-/// floor.
+/// small positive value below Nyquist, poles clip to the ceiling and near-zero
+/// numerators use a dB floor.
 pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
     let nyquist_limit = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
     sample_frequencies
@@ -1031,14 +1058,62 @@ mod tests {
     #[test]
     fn parametric_response_shelves_reach_gain_and_flat_side() {
         let lowshelf = [band(200, 6.0, 0.707, ParametricKind::LowShelf)];
-        let response = parametric_response(&lowshelf, &[20.0, 200_000.0]);
+        let response = parametric_response(&lowshelf, &[20.0, 200.0, 20_000.0]);
         assert_close(response[0], 6.0, 0.2, "lowshelf low side");
-        assert_close(response[1], 0.0, 0.1, "lowshelf high side");
+        assert_close(response[1], 3.0, 0.1, "lowshelf midpoint");
+        assert_close(response[2], 0.0, 0.1, "lowshelf high side");
 
         let highshelf = [band(5000, -6.0, 0.707, ParametricKind::HighShelf)];
-        let response = parametric_response(&highshelf, &[20.0, 20_000.0]);
+        let response = parametric_response(&highshelf, &[20.0, 5000.0, 20_000.0]);
         assert_close(response[0], 0.0, 0.1, "highshelf low side");
-        assert_close(response[1], -6.0, 0.2, "highshelf high side");
+        assert_close(response[1], -3.0, 0.1, "highshelf midpoint");
+        assert_close(response[2], -6.0, 0.2, "highshelf high side");
+    }
+
+    #[test]
+    fn parametric_response_higher_q_narrows_peaking_bandwidth() {
+        let low_q = [band(1000, 6.0, 0.5, ParametricKind::Peaking)];
+        let high_q = [band(1000, 6.0, 4.0, ParametricKind::Peaking)];
+        let samples = [500.0, 1000.0, 2000.0];
+        let low = parametric_response(&low_q, &samples);
+        let high = parametric_response(&high_q, &samples);
+        assert_close(low[1], 6.0, 0.01, "low Q peak");
+        assert_close(high[1], 6.0, 0.01, "high Q peak");
+        assert!(
+            low[0] > high[0] + 0.5,
+            "low Q should be wider at 500 Hz: low={} high={}",
+            low[0],
+            high[0]
+        );
+        assert!(
+            low[2] > high[2] + 0.5,
+            "low Q should be wider at 2 kHz: low={} high={}",
+            low[2],
+            high[2]
+        );
+        assert!(high[0].abs() < low[0].abs());
+    }
+
+    #[test]
+    fn response_db_from_squared_handles_poles_and_invalid_values() {
+        assert_eq!(response_db_from_squared(1.0, 0.0), RESPONSE_DB_CEILING);
+        assert_eq!(response_db_from_squared(1.0, 1e-30), RESPONSE_DB_CEILING);
+        assert_eq!(response_db_from_squared(1e-30, 1e-30), RESPONSE_DB_FLOOR);
+        assert_eq!(response_db_from_squared(1e-30, 1.0), RESPONSE_DB_FLOOR);
+        assert_eq!(response_db_from_squared(f64::NAN, 1.0), RESPONSE_DB_FLOOR);
+        assert_eq!(response_db_from_squared(1.0, f64::NAN), RESPONSE_DB_FLOOR);
+        assert_eq!(
+            response_db_from_squared(f64::INFINITY, 1.0),
+            RESPONSE_DB_FLOOR
+        );
+        assert_eq!(
+            response_db_from_squared(1.0, f64::INFINITY),
+            RESPONSE_DB_FLOOR
+        );
+        assert_eq!(
+            response_db_from_squared(f64::NEG_INFINITY, 1.0),
+            RESPONSE_DB_FLOOR
+        );
     }
 
     #[test]
