@@ -451,6 +451,7 @@ fn frequency_axis_labels(plot_width: usize) -> String {
         if len > plot_width {
             continue;
         }
+        let is_edge = freq <= EQ_FREQUENCY_MIN || freq >= EQ_FREQUENCY_MAX;
         let preferred = if freq <= EQ_FREQUENCY_MIN {
             0
         } else if freq >= EQ_FREQUENCY_MAX {
@@ -461,30 +462,23 @@ fn frequency_axis_labels(plot_width: usize) -> String {
                 .saturating_sub(len / 2)
                 .min(plot_width.saturating_sub(len))
         };
-        let start = if freq <= EQ_FREQUENCY_MIN || freq >= EQ_FREQUENCY_MAX {
-            Some(preferred)
-        } else {
-            // Prefer a centered label, shifting up to a few columns left when a
-            // nearby mark crowds it (10 kHz and 20 kHz on a wide plot).
-            (0..=8usize)
-                .map(|shift| preferred.saturating_sub(shift))
-                .find(|candidate| {
-                    let end = candidate + len;
-                    placed.iter().all(|(placed_start, placed_end)| {
-                        end < *placed_start || *placed_end < *candidate
-                    })
+        // Endpoint labels stay anchored; interior labels may shift at most half
+        // their width left so the true log-frequency column remains inside or
+        // adjacent to the label. Labels that still collide are dropped. Every
+        // placed label keeps at least one blank column from its neighbor.
+        let max_shift = if is_edge { 0 } else { len / 2 };
+        let start = (0..=max_shift)
+            .map(|shift| preferred.saturating_sub(shift))
+            .find(|candidate| {
+                let end = candidate + len;
+                placed.iter().all(|(placed_start, placed_end)| {
+                    end < *placed_start || *placed_end < *candidate
                 })
-        };
+            });
         let Some(start) = start else {
             continue;
         };
         let end = start + len;
-        if placed
-            .iter()
-            .any(|(placed_start, placed_end)| start < *placed_end && *placed_start < end)
-        {
-            continue;
-        }
         for (offset, character) in label.chars().enumerate() {
             cells[start + offset] = character;
         }
@@ -568,7 +562,9 @@ fn response_chart_lines(
         previous = Some(subrow);
     }
 
-    let baseline_row = eq_value_row(baseline, min, max, rows);
+    let baseline_row = to_subrow(baseline)
+        .map(|subrow| (subrow / 4).min(rows - 1))
+        .unwrap_or_else(|| eq_value_row(baseline, min, max, rows));
     for (row, row_bits) in bits.iter().enumerate() {
         let label = if row == 0 {
             format_eq_number(max)
@@ -607,25 +603,31 @@ fn response_chart_lines(
     let marker_column = frequency_to_column(f64::from(band.freq), plot_width);
     let marker_style = theme.band(selected).add_modifier(Modifier::BOLD);
     let band_style = theme.band(selected);
-    let label = format!(" {}/{} {}Hz", selected + 1, bands.len(), band.freq);
+    let label = format!("{}/{} {}Hz", selected + 1, bands.len(), band.freq);
     let label_len = label.chars().count();
     let mut spans = vec![Span::styled(axis_gutter, axis_style)];
-    if marker_column >= label_len {
-        spans.push(Span::raw(" ".repeat(marker_column - label_len)));
+    if marker_column > label_len {
+        spans.push(Span::raw(" ".repeat(marker_column - label_len - 1)));
         spans.push(Span::styled(label, band_style));
+        spans.push(Span::raw(" "));
         spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(" ".repeat(plot_width - marker_column - 1)));
-    } else if marker_column + 1 + label_len <= plot_width {
+        spans.push(Span::raw(
+            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
+        ));
+    } else if marker_column + 2 + label_len <= plot_width {
         spans.push(Span::raw(" ".repeat(marker_column)));
         spans.push(Span::styled("◆".to_string(), marker_style));
+        spans.push(Span::raw(" "));
         spans.push(Span::styled(label, band_style));
         spans.push(Span::raw(
-            " ".repeat(plot_width - marker_column - 1 - label_len),
+            " ".repeat(plot_width.saturating_sub(marker_column + 2 + label_len)),
         ));
     } else {
         spans.push(Span::raw(" ".repeat(marker_column)));
         spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(" ".repeat(plot_width - marker_column - 1)));
+        spans.push(Span::raw(
+            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
+        ));
     }
     let marker_line = Line::from(spans);
     (chart_lines, axis_line, marker_line)
@@ -1013,8 +1015,8 @@ mod tests {
     use crate::device_editor::DeviceView;
     use crate::ui::tests::{
         HEIGHT, LONG_ERROR, WIDTH, assert_cell_style, assert_wrapped_text, buffer_to_string,
-        cell_has_style, eq_band, eq_info, key, render_with_device, render_with_device_buffer,
-        state, theme,
+        cell_has_style, eq_band, eq_info, find_text, key, render_with_device,
+        render_with_device_buffer, state, theme,
     };
     use crossterm::event::KeyCode;
     use ratatui::style::Modifier;
@@ -1025,6 +1027,13 @@ mod tests {
 
     fn has_braille(text: &str) -> bool {
         text.chars().any(is_braille)
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
     }
 
     fn parametric_editor_with_bands(bands: Vec<crate::equalizer::ParametricBand>) -> DeviceEditor {
@@ -1507,7 +1516,7 @@ mod tests {
             "1 kHz",
             "10 kHz",
             "20 kHz",
-            "1/2 100Hz",
+            "1/2 100Hz ◆",
             "◆",
             "Freq: 100 Hz",
             "Gain: +2.0 dB",
@@ -2116,7 +2125,7 @@ mod tests {
                 "10 kHz",
                 "20 kHz",
                 "◆",
-                "2/3 1000Hz",
+                "2/3 1000Hz ◆",
                 "Band 2/3 · peaking",
                 "Freq: 1000 Hz",
                 "Gain: +6.0 dB",
@@ -2166,7 +2175,7 @@ mod tests {
             "1 kHz",
             "20 kHz",
             "◆",
-            "2/3 1000Hz",
+            "2/3 1000Hz ◆",
             "Band 2/3 · peaking",
             "Freq: 1000 Hz",
             "u undo • F2 apply • Esc back",
@@ -2330,12 +2339,46 @@ mod tests {
             theme.band(1).add_modifier(Modifier::BOLD)
         );
         assert!(marker.spans.iter().any(|span| span.style == theme.band(1)));
+        assert!(line_text(&marker).contains("2/2 1000Hz ◆"));
         assert!(
             marker
                 .spans
                 .iter()
-                .any(|span| span.content.contains("2/2 1000Hz"))
+                .any(|span| span.content.as_ref() == "2/2 1000Hz" && span.style == theme.band(1))
         );
+        assert!(
+            !marker
+                .spans
+                .iter()
+                .any(|span| span.content.starts_with(' ') && span.style == theme.band(1))
+        );
+
+        // Right placement keeps the marker first, followed by one plain space
+        // and the bare band label.
+        let right_bands = [eq_band(
+            100,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )];
+        let (_, _, right_marker) = response_chart_lines(&right_bands, 0, scale, 36, 4, &theme);
+        assert_eq!(line_width(&right_marker), 36);
+        assert!(line_text(&right_marker).contains("◆ 1/1 100Hz"));
+        assert!(
+            right_marker
+                .spans
+                .iter()
+                .any(|span| span.content.as_ref() == "1/1 100Hz" && span.style == theme.band(0))
+        );
+
+        // When neither side has room for marker + space + label, only the
+        // marker is drawn.
+        let (_, _, omitted_marker) = response_chart_lines(&right_bands, 0, scale, 10, 4, &theme);
+        let omitted = line_text(&omitted_marker);
+        assert_eq!(line_width(&omitted_marker), 10);
+        assert!(omitted.contains('◆'), "{omitted:?}");
+        assert!(!omitted.contains("1/1"), "{omitted:?}");
+        assert!(!omitted.contains("100Hz"), "{omitted:?}");
 
         let no_color = Theme::no_color();
         let (chart, axis, marker) = response_chart_lines(&bands, 1, scale, 76, 5, &no_color);
@@ -2379,12 +2422,30 @@ mod tests {
         for label in ["20 Hz", "100 Hz", "1 kHz", "10 kHz", "20 kHz"] {
             assert!(wide.contains(label), "missing {label:?} in {wide:?}");
         }
+        for (label, freq) in [
+            ("20 Hz", 20.0),
+            ("100 Hz", 100.0),
+            ("1 kHz", 1000.0),
+            ("10 kHz", 10_000.0),
+            ("20 kHz", 20_000.0),
+        ] {
+            let start = wide.find(label).unwrap();
+            let column = frequency_to_column(freq, 71);
+            assert!(
+                (start..start + label.len()).contains(&column),
+                "{label:?} at {start}..{} should contain column {column} in {wide:?}",
+                start + label.len()
+            );
+        }
 
         let medium = frequency_axis_labels(39);
         assert_eq!(medium.chars().count(), 39);
-        for label in ["20 Hz", "100 Hz", "1 kHz", "10 kHz", "20 kHz"] {
+        for label in ["20 Hz", "100 Hz", "1 kHz", "20 kHz"] {
             assert!(medium.contains(label), "missing {label:?} in {medium:?}");
         }
+        // 10 kHz cannot shift far enough to clear 20 kHz while staying within
+        // half its label width of the true log column, so it is omitted.
+        assert!(!medium.contains("10 kHz"), "{medium:?}");
 
         let narrow = frequency_axis_labels(31);
         assert_eq!(narrow.chars().count(), 31);
@@ -2394,6 +2455,148 @@ mod tests {
         assert!(!narrow.contains("100 Hz"), "{narrow:?}");
         assert!(!narrow.contains("10 kHz"), "{narrow:?}");
 
+        let tiny = frequency_axis_labels(10);
+        assert_eq!(tiny.chars().count(), 10);
+        assert!(tiny.contains("20 Hz"), "{tiny:?}");
+        assert!(!tiny.contains("20 kHz"), "{tiny:?}");
+        assert!(!tiny.contains("Hz20"), "{tiny:?}");
+
+        let tiny_with_room = frequency_axis_labels(12);
+        assert_eq!(tiny_with_room.chars().count(), 12);
+        assert!(tiny_with_room.contains("20 Hz"), "{tiny_with_room:?}");
+        assert!(tiny_with_room.contains("20 kHz"), "{tiny_with_room:?}");
+        assert!(
+            !tiny_with_room.contains("20 Hz20 kHz"),
+            "{tiny_with_room:?}"
+        );
+
         assert_eq!(frequency_axis_labels(3).chars().count(), 3);
+    }
+
+    #[test]
+    fn response_chart_baseline_label_aligns_on_asymmetric_range() {
+        let bands = [eq_band(
+            1000,
+            0.0,
+            1.0,
+            crate::equalizer::ParametricKind::Peaking,
+        )];
+        let scale = EqScale {
+            min: -12.0,
+            max: 2.0,
+            baseline: 0.0,
+        };
+        let theme = theme();
+        let (chart, _, _) = response_chart_lines(&bands, 0, scale, 40, 12, &theme);
+        let rows: Vec<String> = chart.iter().map(line_text).collect();
+        // Baseline 0 maps to subrow round((2 / 14) * (12 * 4 - 1)) = 7, so its
+        // label belongs on row 1 with the flat 0 dB curve, not row 2 as the
+        // old row-only rounding produced.
+        let baseline_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, text)| text.contains("  0 │").then_some(row))
+            .collect();
+        assert_eq!(baseline_rows, vec![1], "{rows:#?}");
+        assert!(
+            rows[1].chars().any(is_braille),
+            "0 dB curve should share baseline row:\n{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn parametric_response_marker_aligns_with_selected_frequency() {
+        let bands = vec![
+            eq_band(100, 8.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+            eq_band(1000, -8.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+            eq_band(10_000, 8.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+        ];
+        let mut editor = parametric_editor_with_bands(bands);
+        let inner_x = 22usize;
+        let gutter_width = 5usize;
+        let plot_width = 76 - gutter_width;
+        for (index, (freq, label)) in [
+            (100.0, "1/3 100Hz ◆"),
+            (1000.0, "2/3 1000Hz ◆"),
+            (10_000.0, "3/3 10000Hz ◆"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                editor.handle_key(key(KeyCode::Right));
+            }
+            let buffer = render_with_device_buffer(&state(), &editor, 120, 24);
+            let rendered = buffer_to_string(&buffer);
+            let (marker_x, _) = find_text(&buffer, "◆").expect("selected marker");
+            let expected_x = inner_x + gutter_width + frequency_to_column(freq, plot_width);
+            assert_eq!(
+                marker_x as usize, expected_x,
+                "marker for {freq} Hz misaligned:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(label),
+                "missing {label:?} for {freq} Hz:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn parametric_response_chart_falls_back_on_short_wide_terminals() {
+        let bands = vec![
+            eq_band(100, 8.0, 0.7, crate::equalizer::ParametricKind::LowShelf),
+            eq_band(1000, -8.0, 1.0, crate::equalizer::ParametricKind::Peaking),
+            eq_band(8000, 8.0, 1.0, crate::equalizer::ParametricKind::HighShelf),
+        ];
+        let editor = parametric_editor_with_bands(bands);
+        for (width, height) in [(120u16, 16u16), (100, 14)] {
+            let buffer = render_with_device_buffer(&state(), &editor, width, height);
+            let rendered = buffer_to_string(&buffer);
+            assert_eq!(rendered.lines().count(), height as usize);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "{width}x{height} overflow:\n{rendered}"
+            );
+            assert!(
+                !has_braille(&rendered),
+                "{width}x{height} should fall back without a curve:\n{rendered}"
+            );
+            for expected in [
+                "Band 1/3 · lowshelf",
+                "Freq: 100 Hz",
+                "Gain: +8.0 dB",
+                "u undo • F2 apply • Esc back",
+            ] {
+                assert!(
+                    rendered.contains(expected),
+                    "{width}x{height} missing {expected:?}:\n{rendered}"
+                );
+            }
+            if width == 120 {
+                assert!(rendered.contains("█"), "{rendered}");
+                assert!(rendered.contains("100Hz"), "{rendered}");
+            } else {
+                assert!(!rendered.contains("100Hz"), "{rendered}");
+                let rows: Vec<String> = buffer
+                    .content()
+                    .chunks(width as usize)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                    .collect();
+                assert!(
+                    rows.iter().any(|row| {
+                        let tokens: Vec<&str> = row
+                            .split_whitespace()
+                            .filter(|token| {
+                                token.chars().all(|character| character.is_ascii_digit())
+                            })
+                            .collect();
+                        tokens == ["1", "2", "3"]
+                    }),
+                    "expected compact band index row:\n{rendered}"
+                );
+            }
+        }
     }
 }
