@@ -414,22 +414,37 @@ pub(super) fn custom_equalizer_lines(
         )));
     } else {
         let gain = custom.bands.get(selected).copied().unwrap_or(info.baseline);
+        let gain_text = if custom.is_editing() {
+            format!("[{}_]", custom.edit_buffer().unwrap_or(""))
+        } else {
+            format!("{gain:+.1} dB")
+        };
         lines.push(Line::from(vec![
             Span::styled("Band ", theme.muted()),
             Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
             Span::styled("  ", theme.muted()),
-            Span::styled(format!("{gain:+.1} dB"), theme.selected()),
+            Span::styled(gain_text, theme.selected()),
         ]));
     }
 
-    let first_footer = "←/→ band • ↑/↓ gain • r/R reset";
-    let second_footer = "F2 apply • Esc discard";
+    let (first_footer, second_footer) = if custom.is_editing() {
+        (
+            "Numeric edit • digits . -",
+            "Enter confirm • Esc cancel input",
+        )
+    } else {
+        (
+            "←/→ band • ↑/↓ gain • PgUp/PgDn ±5 • Home/End",
+            "Enter edit gain • r/R reset • u undo • F2 apply • Esc back",
+        )
+    };
     let footer_rows = wrap_message(first_footer, inner_width).len()
         + wrap_message(second_footer, inner_width).len();
     let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
     let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + label_rows + footer_rows + message_lines.len();
-    let chart_rows = usize::from(inner.height).saturating_sub(fixed_lines);
+    let fixed_lines = 2 + footer_rows + message_lines.len();
+    let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
+    let chart_rows = available_rows.saturating_sub(label_rows);
     if total > 0 {
         if chart_rows >= 3 {
             let (chart_lines, label_lines) = eq_chart_lines(
@@ -447,7 +462,7 @@ pub(super) fn custom_equalizer_lines(
             );
             lines.extend(chart_lines);
             lines.extend(label_lines);
-        } else if chart_rows >= 1 {
+        } else if available_rows >= 1 {
             let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
             let mut spans = Vec::new();
             for index in 0..total {
@@ -486,19 +501,23 @@ pub(super) fn parametric_equalizer_lines(
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
-    let (first_footer, second_footer) = if param.is_editing() {
-        (
+    let footers: &[&str] = if param.is_editing() {
+        &[
             "Numeric edit • digits . -",
             "Enter confirm • Esc cancel input",
-        )
+        ]
     } else {
-        (
-            "↑/↓ band • ←/→ field • +/- adjust",
-            "a add • d del • F2 apply • Esc",
-        )
+        &[
+            "←/→ band • Tab/ShiftTab field",
+            "↑/↓ adjust • PgUp/PgDn coarse",
+            "Home/End • Enter edit • a/d s sort",
+            "u undo • F2 apply • Esc back",
+        ]
     };
-    let footer_rows = wrap_message(first_footer, inner_width).len()
-        + wrap_message(second_footer, inner_width).len();
+    let footer_rows: usize = footers
+        .iter()
+        .map(|hint| wrap_message(hint, inner_width).len())
+        .sum();
     let mut lines = Vec::new();
     let header = equalizer_header(
         format!(
@@ -583,8 +602,9 @@ pub(super) fn parametric_equalizer_lines(
         lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
     let hint_style = theme.muted();
-    push_wrapped(&mut lines, first_footer, inner_width, hint_style);
-    push_wrapped(&mut lines, second_footer, inner_width, hint_style);
+    for hint in footers {
+        push_wrapped(&mut lines, hint, inner_width, hint_style);
+    }
     lines
 }
 
@@ -872,8 +892,8 @@ mod tests {
         assert!(!clean.contains("modified"), "{clean}");
         assert!(!clean.contains(" *"), "{clean}");
 
-        param.handle_key(key(KeyCode::Right));
-        param.handle_key(key(KeyCode::Char('+')));
+        param.handle_key(key(KeyCode::Tab));
+        param.handle_key(key(KeyCode::Up));
         let dirty = render_with_device(&state(), &param, WIDTH, HEIGHT);
         assert!(
             dirty.contains("1 bands · gain -12..12 dB · modified"),
@@ -909,7 +929,7 @@ mod tests {
             "+2.0 dB",
             "-2.5 dB",
             "F2 apply",
-            "Esc discard",
+            "Esc back",
             "█",
             "│",
         ] {
@@ -981,7 +1001,7 @@ mod tests {
             "Band 10/10  +9.0 dB",
             "█",
             "F2 apply",
-            "Esc discard",
+            "Esc back",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -1102,7 +1122,7 @@ mod tests {
             "Q: 1.50",
             "Type: lowshelf",
             "F2 apply",
-            "a add",
+            "a/d s sort",
             "Esc",
         ] {
             assert!(
@@ -1180,7 +1200,7 @@ mod tests {
         assert_cell_style(&buffer, "1/2", theme.selected());
 
         // Selecting another band swaps the detail fields below the chart.
-        editor.handle_key(key(KeyCode::Down));
+        editor.handle_key(key(KeyCode::Right));
         let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         for expected in [
             "Band 2/2 · peaking",
@@ -1194,10 +1214,10 @@ mod tests {
                 "missing {expected:?} in:\n{rendered}"
             );
         }
-        editor.handle_key(key(KeyCode::Up));
+        editor.handle_key(key(KeyCode::Left));
 
         // Move to gain, start numeric input and type a negative decimal.
-        editor.handle_key(key(KeyCode::Right));
+        editor.handle_key(key(KeyCode::Tab));
         editor.handle_key(key(KeyCode::Enter));
         for character in ['-', '1', '.', '5'] {
             editor.handle_key(key(KeyCode::Char(character)));
@@ -1261,8 +1281,8 @@ mod tests {
         editor.parametric_equalizer = Some(bands);
         editor.handle_key(key(KeyCode::Enter));
         editor.handle_key(key(KeyCode::Enter));
-        // Wrap up to the last band.
-        editor.handle_key(key(KeyCode::Up));
+        // Wrap left to the last band.
+        editor.handle_key(key(KeyCode::Left));
 
         let buffer = render_with_device_buffer(&state(), &editor, 40, 16);
         let rendered = buffer_to_string(&buffer);
@@ -1406,5 +1426,103 @@ mod tests {
         assert_eq!(format_eq_frequency(1250, 6).as_deref(), Some("1250Hz"));
         assert_eq!(format_eq_frequency(1250, 5), None);
         assert_eq!(format_eq_frequency(20, 3), None);
+    }
+
+    #[test]
+    fn custom_editor_gain_numeric_input_renders_buffer_and_cancel() {
+        let mut editor = custom_editor_with_curve(vec![1.5, 0.0, -1.0], Some(eq_info(3)));
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        for expected in [
+            "Band 1/3  [+1.5_]",
+            "Numeric edit",
+            "Enter confirm",
+            "Esc cancel input",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        editor.handle_key(key(KeyCode::Char('x')));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Invalid character 'x'"), "{rendered}");
+        assert!(rendered.contains("Band 1/3  [+1.5_]"), "{rendered}");
+
+        editor.handle_key(key(KeyCode::Char('-')));
+        editor.handle_key(key(KeyCode::Char('2')));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Band 1/3  [-2_]"), "{rendered}");
+        editor.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Band 1/3  -2.0 dB"), "{rendered}");
+        assert!(rendered.contains("modified"), "{rendered}");
+        assert!(!rendered.contains("Numeric edit"), "{rendered}");
+        assert!(!rendered.contains("Unsaved changes"), "{rendered}");
+
+        // Cancel a fresh input on the original value: no dirty marker, no warning.
+        editor.handle_key(key(KeyCode::Char('u')));
+        editor.handle_key(key(KeyCode::Enter));
+        editor.handle_key(key(KeyCode::Esc));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(rendered.contains("Band 1/3  +1.5 dB"), "{rendered}");
+        assert!(!rendered.contains("modified"), "{rendered}");
+        assert!(!rendered.contains("Unsaved changes"), "{rendered}");
+    }
+
+    #[test]
+    fn equalizer_editor_footers_fit_40x12() {
+        let mut custom = custom_editor_with_curve(vec![0.0; 3], Some(eq_info(3)));
+        custom.message = None;
+        let rendered = render_with_device(&state(), &custom, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        for hint in [
+            "←/→ band • ↑/↓ gain • PgUp/PgDn ±5 • Home/End",
+            "Enter edit gain • r/R reset • u undo • F2 apply • Esc back",
+        ] {
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(hint)),
+                "missing {hint:?} in:\n{rendered}"
+            );
+        }
+        assert!(rendered.contains("Band 1/3"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
+
+        let mut param = DeviceEditor::new(
+            "Test Device",
+            vec!["parametric equalizer".to_string()],
+            None,
+            None,
+            false,
+        );
+        param.equalizer_info = Some(eq_info(3));
+        param.handle_key(key(KeyCode::Enter));
+        param.handle_key(key(KeyCode::Enter));
+        let rendered = render_with_device(&state(), &param, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        let compact = crate::ui::tests::compact_text(&rendered);
+        for hint in [
+            "←/→ band • Tab/ShiftTab field",
+            "↑/↓ adjust • PgUp/PgDn coarse",
+            "Home/End • Enter edit • a/d s sort",
+            "u undo • F2 apply • Esc back",
+        ] {
+            assert!(
+                compact.contains(&crate::ui::tests::compact_text(hint)),
+                "missing {hint:?} in:\n{rendered}"
+            );
+        }
+        assert!(rendered.contains("Band 1/1"), "{rendered}");
+        assert!(rendered.contains("F2 apply"), "{rendered}");
     }
 }
