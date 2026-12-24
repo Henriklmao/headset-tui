@@ -1,6 +1,7 @@
 use crate::device_editor::{CustomEqEditor, DeviceEditor, ParametricEditor, ParametricField};
 use ratatui::{
     layout::Rect,
+    style::Modifier,
     text::{Line, Span},
 };
 
@@ -198,7 +199,10 @@ fn eq_chart_lines(
                 cell[center] = '│';
             }
             let style = if index == selected {
-                theme.selected()
+                // Chart cells contain spaces and block glyphs, so reversing
+                // them would invert full and empty cells. Use bold on the
+                // band color instead; text-only labels keep `selected()`.
+                theme.band(index).add_modifier(Modifier::BOLD)
             } else {
                 theme.band(index)
             };
@@ -586,20 +590,28 @@ mod tests {
         );
 
         // Unselected bands keep their band role colors while the selected
-        // band uses reverse-video bold styling instead of color alone.
+        // chart body stays bold in its band color without reverse video so
+        // block glyphs are not inverted.
         let theme = theme();
+        let selected_bar_style = theme.band(2).add_modifier(Modifier::BOLD);
         let mut selected_bar = false;
         let mut band0_bar = false;
         let mut band1_bar = false;
+        let mut reversed_bar = false;
         for cell in buffer.content() {
             if !matches!(cell.symbol(), "█" | "│") {
                 continue;
             }
-            selected_bar |= cell_has_style(cell, theme.selected());
+            reversed_bar |= cell.modifier.contains(Modifier::REVERSED);
+            selected_bar |= cell_has_style(cell, selected_bar_style);
             band0_bar |= cell_has_style(cell, theme.band(0));
             band1_bar |= cell_has_style(cell, theme.band(1));
         }
-        assert!(selected_bar, "selected band bar should be reversed+bold");
+        assert!(
+            selected_bar,
+            "selected band bar should be bold in its band color"
+        );
+        assert!(!reversed_bar, "chart body cells must not use reverse video");
         assert!(
             band0_bar && band1_bar,
             "unselected bands should use band roles"
@@ -791,20 +803,34 @@ mod tests {
                 .any(|row| row.contains("100Hz") && row.contains("1000Hz")),
             "frequency labels should share one row:\n{rendered}"
         );
+        let selected_bar_style = theme.band(0).add_modifier(Modifier::BOLD);
         let mut selected_bar = false;
         let mut unselected_band = false;
+        let mut reversed_body = false;
         for cell in buffer.content() {
             if matches!(cell.symbol(), "█" | "│") && !cell_has_style(cell, theme.axis()) {
-                selected_bar |= cell_has_style(cell, theme.selected());
+                reversed_body |= cell.modifier.contains(Modifier::REVERSED);
+                selected_bar |= cell_has_style(cell, selected_bar_style);
                 unselected_band |= cell_has_style(cell, theme.band(1));
             }
         }
-        assert!(selected_bar, "selected band should use the selected style");
+        assert!(
+            selected_bar,
+            "selected band bar should be bold in its band color"
+        );
+        assert!(
+            !reversed_body,
+            "chart body cells must not use reverse video"
+        );
         assert!(
             unselected_band,
             "unselected band should use its band role color"
         );
         assert_ne!(theme.band(0), theme.band(1));
+
+        // Text-only selection cues still use reverse video plus bold.
+        assert_cell_style(&buffer, "100Hz", theme.selected());
+        assert_cell_style(&buffer, "1/2", theme.selected());
 
         // Selecting another band swaps the detail fields below the chart.
         editor.handle_key(key(KeyCode::Down));
@@ -942,9 +968,17 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .map(|span| span.style)
             .collect();
-        assert!(chart_styles.contains(&theme.selected()));
+        let selected_chart_style = theme.band(0).add_modifier(Modifier::BOLD);
+        assert!(chart_styles.contains(&selected_chart_style));
         assert!(chart_styles.contains(&theme.band(1)));
+        assert!(!chart_styles.contains(&theme.selected()));
         assert!(!chart_styles.contains(&theme.band(0)));
+        assert!(
+            chart
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED))
+        );
 
         let label_styles: Vec<_> = labels
             .iter()
@@ -953,15 +987,29 @@ mod tests {
             .collect();
         assert!(label_styles.contains(&theme.selected()));
         assert!(label_styles.contains(&theme.band(1)));
+        for row in &labels {
+            assert!(
+                row.spans.iter().any(|span| span.style == theme.selected()),
+                "selected band label and gain spans should use selected(): {row:?}"
+            );
+        }
 
         let no_color = Theme::no_color();
         let (chart, labels) = eq_chart_lines(&[6.0, -6.0], None, 0, scale, 80, 6, &no_color);
+        let mut saw_chart_bold = false;
+        for span in chart.iter().flat_map(|line| line.spans.iter()) {
+            assert_eq!(span.style.fg, None, "{span:?}");
+            assert_eq!(span.style.bg, None, "{span:?}");
+            assert!(
+                !span.style.add_modifier.contains(Modifier::REVERSED),
+                "chart body must not be reversed: {span:?}"
+            );
+            saw_chart_bold |= span.style.add_modifier.contains(Modifier::BOLD);
+        }
+        assert!(saw_chart_bold);
+
         let mut saw_selected_modifier = false;
-        for span in chart
-            .iter()
-            .chain(labels.iter())
-            .flat_map(|line| line.spans.iter())
-        {
+        for span in labels.iter().flat_map(|line| line.spans.iter()) {
             assert_eq!(span.style.fg, None, "{span:?}");
             assert_eq!(span.style.bg, None, "{span:?}");
             saw_selected_modifier |= span
@@ -970,6 +1018,34 @@ mod tests {
                 .contains(Modifier::REVERSED | Modifier::BOLD);
         }
         assert!(saw_selected_modifier);
+    }
+
+    #[test]
+    fn custom_compact_band_row_keeps_reversed_text_selection() {
+        let editor = custom_editor_with_curve(vec![0.0, 1.0, 2.0], Some(eq_info(3)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom equalizer view");
+        };
+        let theme = theme();
+        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 10), &editor, custom, &[], &theme);
+        let compact = lines
+            .iter()
+            .find(|line| {
+                if line.spans.len() != 3 {
+                    return false;
+                }
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.contains('1') && text.contains('2') && text.contains('3')
+            })
+            .expect("compact band index row");
+        assert_eq!(compact.spans.len(), 3);
+        assert_eq!(compact.spans[0].style, theme.selected());
+        assert_eq!(compact.spans[1].style, theme.band(1));
+        assert_eq!(compact.spans[2].style, theme.band(2));
     }
 
     #[test]

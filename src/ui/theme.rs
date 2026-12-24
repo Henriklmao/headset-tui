@@ -19,14 +19,18 @@
 //!
 //! Okabe-Ito's orange has no clearly distinct standard terminal counterpart
 //! next to yellow, so it is left out and the palette cycles every six bands.
-//! Selection is never color-only: the selected band uses `selected()`
-//! (reverse video plus bold) or an explicit marker, and battery rows keep
-//! their text, percentage and state label.
+//! Selection is never color-only: text-only cues (selected labels, headers and
+//! parametric fields) use `selected()` (reverse video plus bold), while
+//! equalizer chart body cells stay bold in their band color without reverse
+//! video so spaces and block glyphs are not inverted. Battery rows keep their
+//! text, percentage and state label.
 //!
 //! When `NO_COLOR` is set to a non-empty value, `Theme::from_env()` returns
 //! the reset theme: every role drops its foreground and background colors and
-//! keeps only its modifiers (bold headings/keys, reversed+bold selection,
-//! dimmed secondary text, axes and separators).
+//! keeps only its modifiers. Bold headings/keys, reversed+bold text selection
+//! and bold selected equalizer bars remain, along with `DIM` on read-only
+//! rows, axes and separators; muted hints and labels lose their gray color and
+//! become plain text (they have no modifier cue).
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -52,7 +56,13 @@ impl Theme {
     /// Any non-empty `NO_COLOR` value collapses every role to reset colors
     /// while retaining modifier-based cues.
     pub fn from_env() -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        Self::from_no_color(std::env::var_os("NO_COLOR").as_deref())
+    }
+
+    /// Resolve the `NO_COLOR` value into a theme without touching the process
+    /// environment, so tests can cover unset, empty and non-empty values.
+    fn from_no_color(value: Option<&std::ffi::OsStr>) -> Self {
+        let no_color = value.is_some_and(|value| !value.is_empty());
         if no_color {
             Self::no_color()
         } else {
@@ -84,8 +94,9 @@ impl Theme {
         self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
     }
 
-    /// Selected rows, fields and bands: reverse video plus bold, never a
-    /// hardcoded color pair.
+    /// Selected rows, fields and text labels: reverse video plus bold, never
+    /// a hardcoded color pair. Equalizer chart body cells do not use this, so
+    /// their block glyphs are not inverted.
     pub fn selected(&self) -> Style {
         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
     }
@@ -254,6 +265,36 @@ mod tests {
                 "palette contains near-duplicate pair {normal:?}/{bright:?}"
             );
         }
+    }
+
+    #[test]
+    fn from_no_color_only_disables_colors_for_non_empty_values() {
+        use std::ffi::OsStr;
+
+        assert_eq!(Theme::from_no_color(None), Theme::default());
+        assert_eq!(Theme::from_no_color(Some(OsStr::new(""))), Theme::default());
+        assert_eq!(
+            Theme::from_no_color(Some(OsStr::new("1"))),
+            Theme::no_color()
+        );
+        assert_eq!(
+            Theme::from_no_color(Some(OsStr::new("0"))),
+            Theme::no_color()
+        );
+
+        assert!(Theme::from_no_color(None).accent().fg.is_some());
+        assert!(
+            Theme::from_no_color(Some(OsStr::new("")))
+                .accent()
+                .fg
+                .is_some()
+        );
+        assert!(
+            Theme::from_no_color(Some(OsStr::new("1")))
+                .accent()
+                .fg
+                .is_none()
+        );
     }
 
     #[test]
