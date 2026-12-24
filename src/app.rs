@@ -2,6 +2,7 @@
 
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
+use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
 use crate::equalizer::{EqualizerInfo, EqualizerMode, ParametricBand};
 use crate::headset::{
     AncButtonModes, AncMode, AncStartupMode, BatteryState, DeviceId, Headset, HeadsetError,
@@ -1306,6 +1307,55 @@ pub fn write_parametric_equalizer(
     commit_device_states(path, states, device, previous)
 }
 
+/// Summary of a saved equalizer profile that was applied to a device.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedEqProfile {
+    pub kind: &'static str,
+    pub bands: usize,
+}
+
+/// Validate and write a saved equalizer profile, updating the per-device cache.
+///
+/// Custom profiles require reported equalizer metadata and are snapped/clamped
+/// to the device range before writing; parametric profiles use the reported
+/// gain limits when available. The write goes through [`write_equalizer_curve`]
+/// or [`write_parametric_equalizer`], so the cached curve/bands and
+/// `equalizer_mode` update only after a successful headset write and are rolled
+/// back when saving the cache fails.
+#[allow(dead_code)]
+pub fn apply_equalizer_profile(
+    headset: &dyn Headset,
+    name: &str,
+    profile: &EqProfile,
+    status: &HeadsetStatus,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+) -> Result<AppliedEqProfile, String> {
+    match profile {
+        EqProfile::Custom(_) => {
+            let info = status.equalizer_info.as_ref().ok_or_else(|| {
+                format!("Profile \"{name}\": device does not report equalizer information")
+            })?;
+            let curve = validate_custom_profile(name, profile, info)?;
+            write_equalizer_curve(headset, &curve, states, device, path)?;
+            Ok(AppliedEqProfile {
+                kind: profile.kind_label(),
+                bands: curve.len(),
+            })
+        }
+        EqProfile::Parametric(_) => {
+            let bands = validate_parametric_profile(name, profile, status.equalizer_info.as_ref())?;
+            write_parametric_equalizer(headset, &bands, states, device, path)?;
+            Ok(AppliedEqProfile {
+                kind: profile.kind_label(),
+                bands: bands.len(),
+            })
+        }
+    }
+}
+
 /// Write a light color from the device modal and persist it on success.
 ///
 /// HeadsetControl turns the lights on when a color is written (and the color
@@ -1458,6 +1508,7 @@ pub fn write_anc_button_modes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::equalizer::ParametricKind;
     use crate::headset::mock::MockHeadset;
     use tempfile::TempDir;
 
@@ -1496,6 +1547,23 @@ mod tests {
         HeadsetStatus {
             sidetone_level: Some(level),
             ..status(true)
+        }
+    }
+
+    fn status_with_equalizer(info: Option<EqualizerInfo>) -> HeadsetStatus {
+        HeadsetStatus {
+            device_id: Some(DeviceId::new(0xf00b, 0xa00c)),
+            equalizer_info: info,
+            ..status(false)
+        }
+    }
+
+    fn parametric_band(freq: u16, gain: f64, q: f64, kind: ParametricKind) -> ParametricBand {
+        ParametricBand {
+            freq,
+            gain,
+            q,
+            kind,
         }
     }
 
@@ -5004,5 +5072,237 @@ mod tests {
             write_equalizer_preset(&headset, 1, &mut states, device, &failing_path).unwrap_err();
         assert!(error.contains("could not save device state"), "{error}");
         assert_eq!(states, snapshot);
+    }
+
+    #[test]
+    fn apply_custom_profile_snaps_gains_writes_and_updates_cache() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_equalizer(Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let profile = EqProfile::Custom(vec![0.3, 20.0, -20.0]);
+        let mut states = DeviceStates::default();
+
+        let applied = apply_equalizer_profile(
+            &headset,
+            "Bass",
+            &profile,
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap();
+
+        assert_eq!(
+            applied,
+            AppliedEqProfile {
+                kind: "custom",
+                bands: 3
+            }
+        );
+        assert_eq!(
+            *headset.equalizer_calls.borrow(),
+            vec![vec![0.5, 12.0, -12.0]]
+        );
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.equalizer_curve, Some(vec![0.5, 12.0, -12.0]));
+        assert_eq!(cached.equalizer_mode, Some(EqualizerMode::Custom));
+        assert_eq!(
+            load_device_states(&path, device)
+                .get(device)
+                .unwrap()
+                .equalizer_curve,
+            Some(vec![0.5, 12.0, -12.0])
+        );
+    }
+
+    #[test]
+    fn apply_parametric_profile_writes_bands_and_updates_mode() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_equalizer(Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let bands = vec![
+            parametric_band(250, -2.0, 1.0, ParametricKind::LowShelf),
+            parametric_band(1000, 3.0, 2.0, ParametricKind::Peaking),
+        ];
+        let profile = EqProfile::Parametric(bands.clone());
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_curve = Some(vec![1.0, 1.0, 1.0]);
+
+        let applied = apply_equalizer_profile(
+            &headset,
+            "Vocal",
+            &profile,
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap();
+
+        assert_eq!(
+            applied,
+            AppliedEqProfile {
+                kind: "parametric",
+                bands: 2
+            }
+        );
+        assert_eq!(
+            *headset.parametric_equalizer_calls.borrow(),
+            vec![bands.clone()]
+        );
+        let cached = states.get(device).unwrap();
+        assert_eq!(cached.parametric_equalizer, Some(bands.clone()));
+        assert_eq!(cached.equalizer_mode, Some(EqualizerMode::Parametric));
+        assert_eq!(cached.equalizer_curve, Some(vec![1.0, 1.0, 1.0]));
+        assert_eq!(
+            load_device_states(&path, device)
+                .get(device)
+                .unwrap()
+                .parametric_equalizer,
+            Some(bands)
+        );
+    }
+
+    #[test]
+    fn apply_custom_profile_without_metadata_reports_clear_error() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let status = status_with_equalizer(None);
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let profile = EqProfile::Custom(vec![1.0, 2.0, 3.0]);
+        let mut states = DeviceStates::default();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Bass",
+            &profile,
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("Profile \"Bass\""), "{error}");
+        assert!(
+            error.contains("does not report equalizer information"),
+            "{error}"
+        );
+        assert!(headset.equalizer_calls.borrow().is_empty());
+        assert_eq!(states, DeviceStates::default());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn apply_profile_validation_failure_names_profile_and_leaves_cache_untouched() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_equalizer(Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_mode = Some(EqualizerMode::Preset);
+        let snapshot = states.clone();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Short",
+            &EqProfile::Custom(vec![0.0, 0.0]),
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+        assert!(error.contains("Profile \"Short\""), "{error}");
+        assert!(error.contains("needs 3 bands"), "{error}");
+
+        let loud = EqProfile::Parametric(vec![parametric_band(
+            1000,
+            20.0,
+            1.0,
+            ParametricKind::Peaking,
+        )]);
+        let error =
+            apply_equalizer_profile(&headset, "Loud", &loud, &status, &mut states, device, &path)
+                .unwrap_err();
+        assert!(error.contains("Profile \"Loud\""), "{error}");
+        assert!(error.contains("gain"), "{error}");
+
+        assert!(headset.equalizer_calls.borrow().is_empty());
+        assert!(headset.parametric_equalizer_calls.borrow().is_empty());
+        assert_eq!(states, snapshot);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn apply_profile_write_failure_leaves_cache_unchanged() {
+        let dir = temp_dir();
+        let path = dir.path().join("device-state");
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_equalizer(Some(info));
+        let mut headset = MockHeadset::new(Ok(status.clone()));
+        headset.fail_set = true;
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_curve = Some(vec![1.0, 1.0, 1.0]);
+        states.entry(device).equalizer_mode = Some(EqualizerMode::Preset);
+        let snapshot = states.clone();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Bass",
+            &EqProfile::Custom(vec![2.0, 2.0, 2.0]),
+            &status,
+            &mut states,
+            device,
+            &path,
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("headsetcontrol exited with status 1"),
+            "{error}"
+        );
+        assert_eq!(states, snapshot);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn apply_profile_cache_save_failure_rolls_back_state() {
+        let dir = temp_dir();
+        let failing_path = dir.path().join("state-is-a-directory");
+        std::fs::create_dir(&failing_path).unwrap();
+        let device = Some(DeviceId::new(0xf00b, 0xa00c));
+        let info = EqualizerInfo::new(3, 0.0, 0.5, -12.0, 12.0).unwrap();
+        let status = status_with_equalizer(Some(info));
+        let headset = MockHeadset::new(Ok(status.clone()));
+        let mut states = DeviceStates::default();
+        states.entry(device).equalizer_curve = Some(vec![1.0, 1.0, 1.0]);
+        let snapshot = states.clone();
+
+        let error = apply_equalizer_profile(
+            &headset,
+            "Bass",
+            &EqProfile::Custom(vec![2.0, 2.0, 2.0]),
+            &status,
+            &mut states,
+            device,
+            &failing_path,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("could not save device state"), "{error}");
+        assert_eq!(states, snapshot);
+        assert_eq!(*headset.equalizer_calls.borrow(), vec![vec![2.0, 2.0, 2.0]]);
     }
 }
