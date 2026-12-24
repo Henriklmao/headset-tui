@@ -611,6 +611,17 @@ bands = [0.0]
         read_home_file(home.path(), ".config/headset-tui/profiles.toml"),
         normal_profiles
     );
+    assert!(
+        !home.path().join(".config/headset-tui/config.toml").exists(),
+        "listing profiles must not create config.toml"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists(),
+        "listing profiles must not create config.test.toml"
+    );
 }
 
 #[test]
@@ -814,6 +825,10 @@ bands = [1.0]
     assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "Fallback\tcustom\t1 bands\n");
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert!(
+        !home.path().join(".config/headset-tui/config.toml").exists(),
+        "listing profiles must not create config.toml"
+    );
 
     write_home_file(
         home.path(),
@@ -824,6 +839,13 @@ bands = [1.0]
     assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "Fallback\tcustom\t1 bands\n");
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert!(
+        !home
+            .path()
+            .join(".config/headset-tui/config.test.toml")
+            .exists(),
+        "listing profiles must not create config.test.toml"
+    );
 }
 
 #[cfg(unix)]
