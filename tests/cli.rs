@@ -197,7 +197,13 @@ fn help_documents_the_equalizer_profile_commands() {
     assert!(text.contains("--list-eq-profiles"));
     assert!(text.contains("name<TAB>kind<TAB>N bands"));
     assert!(text.contains("profiles.test.toml"));
-    assert!(text.contains("unknown equalizer profile"));
+    assert!(text.contains("probes HeadsetControl's status"));
+    assert!(text.contains("falls back to `unknown`"));
+    assert!(text.contains("warnings on stderr"));
+    assert!(text.contains("and exits 0"));
+    assert!(text.contains("requested equalizer"));
+    assert!(text.contains("profile that cannot be found"));
+    assert!(!text.contains("without contacting"));
     assert!(text.contains("conflicting commands"));
     assert!(text.contains("EXIT CODES:"));
 }

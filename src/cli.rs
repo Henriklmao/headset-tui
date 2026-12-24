@@ -369,18 +369,24 @@ OPTIONS:
 
 EQUALIZER PROFILES:
     Profiles are stored per device in ~/.config/headset-tui/profiles.toml.
-    --list-eq-profiles resolves the device from --device or config.toml,
-    prints one profile per line, and reports skipped entries as warnings on
-    stderr. --eq-profile validates the named profile against the headset's
+    --list-eq-profiles resolves the device from --device or config.toml;
+    when neither sets a device it probes HeadsetControl's status for the
+    reported USB ID and falls back to `unknown` if probing fails or no USB
+    ID is reported. It prints one profile per line, reports skipped entries
+    or an unreadable/unparseable file as warnings on stderr while still
+    listing valid profiles, and exits 0. --eq-profile requires the matching
+    equalizer capability, validates the named profile against the headset's
     reported equalizer information, writes it and updates the per-device
     cache; lookup uses the USB ID reported by HeadsetControl for the active
-    device. Both commands conflict with every other command.
+    device. Valid profiles still apply when other entries warn. Both
+    commands conflict with every other command.
 
 EXIT CODES:
-    0  Success.
-    1  Device, validation, write or cache failure.
-    2  Invalid arguments, conflicting commands, unknown equalizer profile or
-       unusable profiles file.
+    0  Success, including a profile list with warnings or no profiles.
+    1  Device, validation, write or cache failure (including a missing
+       capability or equalizer metadata).
+    2  Invalid arguments, conflicting commands, or a requested equalizer
+       profile that cannot be found (unknown name or unusable profiles file).
 
 NOTE:
     --test requires HeadsetControl with the --test-device option.
@@ -1770,7 +1776,13 @@ mod tests {
         assert!(text.contains("--list-eq-profiles"));
         assert!(text.contains("name<TAB>kind<TAB>N bands"));
         assert!(text.contains("profiles.test.toml"));
-        assert!(text.contains("unknown equalizer profile"));
+        assert!(text.contains("probes HeadsetControl's status"));
+        assert!(text.contains("falls back to `unknown`"));
+        assert!(text.contains("warnings on stderr"));
+        assert!(text.contains("and exits 0"));
+        assert!(text.contains("requires the matching\n    equalizer capability"));
+        assert!(text.contains("requested equalizer\n       profile that cannot be found"));
+        assert!(!text.contains("without contacting"));
         assert!(text.contains("EXIT CODES:"));
         assert!(text.contains("conflicting commands"));
     }
