@@ -7,7 +7,6 @@ use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout},
-    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Gauge, Paragraph},
 };
@@ -19,6 +18,9 @@ mod footer;
 mod help;
 mod modal;
 mod picker;
+mod theme;
+
+pub use theme::Theme;
 
 use modal::{push_wrapped, wrap_message};
 
@@ -114,7 +116,7 @@ fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
     clamped
 }
 
-fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect) {
+fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect, theme: &Theme) {
     let width = usize::from(area.width.max(1));
     let wrapped = wrap_message(TOO_SMALL_MESSAGE, width);
     let height = (wrapped.len() as u16).min(area.height);
@@ -123,8 +125,16 @@ fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect) {
     let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
     let paragraph = Paragraph::new(text)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(Color::Yellow));
+        .style(theme.warning());
     f.render_widget(paragraph, rect);
+}
+
+struct Overlays<'a> {
+    editor: Option<&'a ConfigEditor>,
+    help_scroll: Option<usize>,
+    device: Option<&'a DeviceEditor>,
+    picker: Option<&'a DevicePicker>,
+    theme: &'a Theme,
 }
 
 pub fn draw_with_modal(
@@ -132,8 +142,20 @@ pub fn draw_with_modal(
     state: &UiState,
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
+    theme: &Theme,
 ) {
-    draw_with_overlays(f, state, keys, editor, None, None, None);
+    draw_with_overlays(
+        f,
+        state,
+        keys,
+        Overlays {
+            editor,
+            help_scroll: None,
+            device: None,
+            picker: None,
+            theme,
+        },
+    );
 }
 
 /// Draw the main screen with the optional configuration modal and help
@@ -145,8 +167,20 @@ pub fn draw_with_help(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
     show_help: bool,
+    theme: &Theme,
 ) {
-    draw_with_overlays(f, state, keys, editor, show_help.then_some(0), None, None);
+    draw_with_overlays(
+        f,
+        state,
+        keys,
+        Overlays {
+            editor,
+            help_scroll: show_help.then_some(0),
+            device: None,
+            picker: None,
+            theme,
+        },
+    );
 }
 
 /// Draw the main screen with the help overlay at a saved scroll offset.
@@ -156,8 +190,20 @@ pub fn draw_with_help_scroll(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
     scroll: usize,
+    theme: &Theme,
 ) {
-    draw_with_overlays(f, state, keys, editor, Some(scroll), None, None);
+    draw_with_overlays(
+        f,
+        state,
+        keys,
+        Overlays {
+            editor,
+            help_scroll: Some(scroll),
+            device: None,
+            picker: None,
+            theme,
+        },
+    );
 }
 
 /// Draw the main screen with the optional device controls modal.
@@ -167,8 +213,20 @@ pub fn draw_with_device(
     keys: &KeyConfig,
     editor: Option<&ConfigEditor>,
     device: Option<&DeviceEditor>,
+    theme: &Theme,
 ) {
-    draw_with_overlays(f, state, keys, editor, None, device, None);
+    draw_with_overlays(
+        f,
+        state,
+        keys,
+        Overlays {
+            editor,
+            help_scroll: None,
+            device,
+            picker: None,
+            theme,
+        },
+    );
 }
 
 /// Draw the main screen with the headset picker modal.
@@ -177,22 +235,33 @@ pub fn draw_with_picker(
     state: &UiState,
     keys: &KeyConfig,
     picker: Option<&DevicePicker>,
+    theme: &Theme,
 ) {
-    draw_with_overlays(f, state, keys, None, None, None, picker);
+    draw_with_overlays(
+        f,
+        state,
+        keys,
+        Overlays {
+            editor: None,
+            help_scroll: None,
+            device: None,
+            picker,
+            theme,
+        },
+    );
 }
 
-fn draw_with_overlays(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    help_scroll: Option<usize>,
-    device: Option<&DeviceEditor>,
-    picker: Option<&DevicePicker>,
-) {
+fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays: Overlays<'_>) {
+    let Overlays {
+        editor,
+        help_scroll,
+        device,
+        picker,
+        theme,
+    } = overlays;
     let area = f.area();
     if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
-        draw_too_small(f, area);
+        draw_too_small(f, area, theme);
         return;
     }
     let status_inner_width = area.width.saturating_sub(4) as usize;
@@ -205,21 +274,17 @@ fn draw_with_overlays(
     };
     let title = Paragraph::new(title_text)
         .alignment(Alignment::Center)
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        .style(theme.heading());
 
     // Battery status
-    let battery_color = if state.battery_state == BatteryState::Charging {
-        Color::Blue
+    let battery_style = if state.battery_state == BatteryState::Charging {
+        theme.accent()
     } else if state.battery.unwrap_or_default() > 50 {
-        Color::Green
+        theme.success()
     } else if state.battery.unwrap_or_default() >= 15 {
-        Color::Yellow
+        theme.warning()
     } else {
-        Color::Red
+        theme.error()
     };
 
     let remaining = state
@@ -229,16 +294,13 @@ fn draw_with_overlays(
     let mut battery_text = vec![match state.battery {
         Some(level) if level >= 0 => Line::from(vec![Span::styled(
             format!("󰋎 Battery: {level}% - {}{remaining}", state.device_name),
-            Style::default().fg(battery_color),
+            battery_style,
         )]),
-        _ => Line::from(vec![Span::styled(
-            "󰋎 Battery: Error",
-            Style::default().fg(Color::Red),
-        )]),
+        _ => Line::from(vec![Span::styled("󰋎 Battery: Error", theme.error())]),
     }];
 
     if state.verbose_mode {
-        let detail = Style::default().fg(Color::DarkGray);
+        let detail = theme.muted();
 
         battery_text.push(Line::from(Span::styled(
             format!(
@@ -322,7 +384,7 @@ fn draw_with_overlays(
             &mut battery_text,
             &format!("󰅚 {error}"),
             status_inner_width,
-            Style::default().fg(Color::Red),
+            theme.error(),
         );
     }
 
@@ -373,8 +435,13 @@ fn draw_with_overlays(
     } else {
         "Status"
     };
-    let battery = Paragraph::new(battery_text)
-        .block(Block::default().borders(Borders::ALL).title(status_title));
+    let battery = Paragraph::new(battery_text).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(status_title)
+            .border_style(theme.accent())
+            .title_style(theme.heading()),
+    );
     f.render_widget(battery, chunks[1]);
 
     // Sidetone slider
@@ -383,34 +450,41 @@ fn draw_with_overlays(
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Sidetone Level"),
+                    .title("Sidetone Level")
+                    .border_style(theme.accent())
+                    .title_style(theme.heading()),
             )
-            .gauge_style(Style::default().fg(Color::Cyan))
+            .gauge_style(theme.accent())
             .percent((f64::from(state.sidetone) / f64::from(SIDETONE_MAX) * 100.0) as u16)
             .label(format!("{}/{}", state.sidetone, SIDETONE_MAX));
         f.render_widget(gauge, chunks[2]);
     } else {
-        let text = Paragraph::new("Sidetone: not available")
-            .block(Block::default().borders(Borders::ALL).title("Sidetone"));
+        let text = Paragraph::new("Sidetone: not available").block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Sidetone")
+                .border_style(theme.accent())
+                .title_style(theme.heading()),
+        );
         f.render_widget(text, chunks[2]);
     }
 
-    footer::draw_footer(f, chunks[3], &footer_lines);
+    footer::draw_footer(f, chunks[3], &footer_lines, theme);
 
     if let Some(scroll) = help_scroll {
-        help::draw_help_overlay(f, keys, &state.presets, scroll);
+        help::draw_help_overlay(f, keys, &state.presets, scroll, theme);
     }
 
     if let Some(editor) = editor {
-        config::draw_config_modal(f, state, editor);
+        config::draw_config_modal(f, state, editor, theme);
     }
 
     if let Some(device) = device {
-        device::draw_device_modal(f, state, device);
+        device::draw_device_modal(f, state, device, theme);
     }
 
     if let Some(picker) = picker {
-        picker::draw_device_picker(f, state, picker);
+        picker::draw_device_picker(f, state, picker, theme);
     }
 }
 
@@ -440,6 +514,7 @@ pub(crate) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::style::{Color, Style};
 
     pub(crate) const WIDTH: u16 = 120;
     pub(crate) const HEIGHT: u16 = 24;
@@ -457,6 +532,10 @@ pub(crate) mod tests {
         state
     }
 
+    pub(crate) fn theme() -> Theme {
+        Theme::default()
+    }
+
     pub(crate) fn render_buffer(
         state: &UiState,
         keys: &KeyConfig,
@@ -465,8 +544,9 @@ pub(crate) mod tests {
     ) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_modal(frame, state, keys, None))
+            .draw(|frame| draw_with_modal(frame, state, keys, None, &theme))
             .expect("draw should succeed");
         terminal.backend().buffer().clone()
     }
@@ -485,8 +565,9 @@ pub(crate) mod tests {
     ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_modal(frame, state, keys, Some(editor)))
+            .draw(|frame| draw_with_modal(frame, state, keys, Some(editor), &theme))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -500,8 +581,18 @@ pub(crate) mod tests {
     ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_device(frame, state, &KeyConfig::default(), None, Some(editor)))
+            .draw(|frame| {
+                draw_with_device(
+                    frame,
+                    state,
+                    &KeyConfig::default(),
+                    None,
+                    Some(editor),
+                    &theme,
+                )
+            })
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -515,8 +606,18 @@ pub(crate) mod tests {
     ) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_device(frame, state, &KeyConfig::default(), None, Some(editor)))
+            .draw(|frame| {
+                draw_with_device(
+                    frame,
+                    state,
+                    &KeyConfig::default(),
+                    None,
+                    Some(editor),
+                    &theme,
+                )
+            })
             .expect("draw should succeed");
 
         terminal.backend().buffer().clone()
@@ -540,8 +641,9 @@ pub(crate) mod tests {
     ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_help_scroll(frame, state, keys, None, scroll))
+            .draw(|frame| draw_with_help_scroll(frame, state, keys, None, scroll, &theme))
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -555,8 +657,11 @@ pub(crate) mod tests {
     ) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        let theme = theme();
         terminal
-            .draw(|frame| draw_with_picker(frame, state, &KeyConfig::default(), Some(picker)))
+            .draw(|frame| {
+                draw_with_picker(frame, state, &KeyConfig::default(), Some(picker), &theme)
+            })
             .expect("draw should succeed");
 
         buffer_to_string(terminal.backend().buffer())
@@ -657,8 +762,19 @@ pub(crate) mod tests {
         buffer[(x, y)].clone()
     }
 
-    pub(crate) fn color_at(buffer: &Buffer, needle: &str) -> Color {
-        cell_at(buffer, needle).fg
+    pub(crate) fn cell_has_style(cell: &ratatui::buffer::Cell, style: Style) -> bool {
+        let fg = style.fg.unwrap_or(Color::Reset);
+        let bg = style.bg.unwrap_or(Color::Reset);
+        cell.fg == fg && cell.bg == bg && cell.modifier == style.add_modifier
+    }
+
+    pub(crate) fn assert_cell_style(buffer: &Buffer, needle: &str, style: Style) {
+        let cell = cell_at(buffer, needle);
+        assert!(
+            cell_has_style(&cell, style),
+            "{needle:?} has style {:?}, expected {style:?}",
+            cell.style()
+        );
     }
 
     pub(crate) fn ch(character: char) -> KeyBinding {
@@ -763,28 +879,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn battery_error_is_red() {
+    fn battery_error_uses_error_role() {
         let mut state = state();
         state.battery = None;
 
         let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
 
-        assert_eq!(color_at(&buffer, "Battery: Error"), Color::Red);
+        assert_cell_style(&buffer, "Battery: Error", theme().error());
     }
 
     #[test]
-    fn battery_is_green_above_50_percent() {
+    fn battery_uses_success_role_above_50_percent() {
         let mut state = state();
         state.battery = Some(51);
         state.battery_state = BatteryState::Good;
 
         let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
 
-        assert_eq!(color_at(&buffer, "Battery: 51%"), Color::Green);
+        assert_cell_style(&buffer, "Battery: 51%", theme().success());
     }
 
     #[test]
-    fn battery_is_yellow_from_15_to_50_percent() {
+    fn battery_uses_warning_role_from_15_to_50_percent() {
         for level in [15, 42, 50] {
             let mut state = state();
             state.battery = Some(level);
@@ -793,12 +909,12 @@ pub(crate) mod tests {
             let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
             let needle = format!("Battery: {level}%");
 
-            assert_eq!(color_at(&buffer, &needle), Color::Yellow, "level {level}");
+            assert_cell_style(&buffer, &needle, theme().warning());
         }
     }
 
     #[test]
-    fn battery_is_red_below_15_percent() {
+    fn battery_uses_error_role_below_15_percent() {
         for level in [0, 14] {
             let mut state = state();
             state.battery = Some(level);
@@ -807,24 +923,24 @@ pub(crate) mod tests {
             let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
             let needle = format!("Battery: {level}%");
 
-            assert_eq!(color_at(&buffer, &needle), Color::Red, "level {level}");
+            assert_cell_style(&buffer, &needle, theme().error());
         }
     }
 
     #[test]
-    fn battery_is_blue_while_charging() {
+    fn battery_uses_accent_role_while_charging() {
         let mut state = state();
         state.battery = Some(5);
         state.battery_state = BatteryState::Charging;
 
         let buffer = render_buffer(&state, &KeyConfig::default(), WIDTH, HEIGHT);
 
-        // Charging wins over the level-based color.
-        assert_eq!(color_at(&buffer, "Battery: 5%"), Color::Blue);
+        // Charging wins over the level-based style.
+        assert_cell_style(&buffer, "Battery: 5%", theme().accent());
     }
 
     #[test]
-    fn backend_write_error_is_rendered_in_red() {
+    fn backend_write_error_uses_error_role() {
         let mut state = state();
         state.last_error = Some("headsetcontrol exited with status 1".to_string());
 
@@ -832,9 +948,10 @@ pub(crate) mod tests {
         let rendered = buffer_to_string(&buffer);
 
         assert!(rendered.contains("headsetcontrol exited with status 1"));
-        assert_eq!(
-            color_at(&buffer, "headsetcontrol exited with status 1"),
-            Color::Red
+        assert_cell_style(
+            &buffer,
+            "headsetcontrol exited with status 1",
+            theme().error(),
         );
     }
 
@@ -1343,7 +1460,7 @@ pub(crate) mod tests {
         let rendered = buffer_to_string(&buffer);
 
         assert_wrapped_text(&rendered, LONG_ERROR);
-        assert_eq!(color_at(&buffer, "headsetcontrol failed"), Color::Red);
+        assert_cell_style(&buffer, "headsetcontrol failed", theme().error());
         assert!(
             rendered
                 .lines()

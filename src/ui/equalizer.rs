@@ -1,10 +1,11 @@
 use crate::device_editor::{CustomEqEditor, DeviceEditor, ParametricEditor, ParametricField};
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
 };
 
+use super::Theme;
 use super::modal::{push_wrapped, wrap_message};
 
 fn format_eq_number(value: f64) -> String {
@@ -15,31 +16,14 @@ fn format_eq_number(value: f64) -> String {
     }
 }
 
-const EQ_BAND_PALETTE: [Color; 12] = [
-    Color::Cyan,
-    Color::LightGreen,
-    Color::Yellow,
-    Color::LightMagenta,
-    Color::LightBlue,
-    Color::LightCyan,
-    Color::LightYellow,
-    Color::Magenta,
-    Color::Green,
-    Color::LightRed,
-    Color::Blue,
-    Color::Red,
-];
-
-fn eq_band_color(index: usize) -> Color {
-    EQ_BAND_PALETTE[index % EQ_BAND_PALETTE.len()]
-}
-
-fn parametric_field_color(field: ParametricField) -> Color {
+/// Palette slot used for each parametric field, keeping field focus colors
+/// aligned with the semantic band palette.
+fn parametric_field_index(field: ParametricField) -> usize {
     match field {
-        ParametricField::Freq => Color::Cyan,
-        ParametricField::Gain => Color::LightGreen,
-        ParametricField::Q => Color::LightMagenta,
-        ParametricField::Kind => Color::Yellow,
+        ParametricField::Freq => 0,
+        ParametricField::Gain => 1,
+        ParametricField::Q => 2,
+        ParametricField::Kind => 3,
     }
 }
 
@@ -170,6 +154,7 @@ fn eq_chart_lines(
     scale: EqScale,
     inner_width: usize,
     rows: usize,
+    theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let EqScale { min, max, baseline } = scale;
     let total = gains.len();
@@ -180,7 +165,7 @@ fn eq_chart_lines(
     }
 
     let baseline_row = eq_value_row(baseline, min, max, rows);
-    let axis_style = Style::default().fg(Color::DarkGray);
+    let axis_style = theme.axis();
     for row in 0..rows {
         let mut spans: Vec<Span<'static>> = Vec::new();
         if metrics.with_axis {
@@ -213,11 +198,13 @@ fn eq_chart_lines(
                 let center = bar_start + metrics.bar_width / 2;
                 cell[center] = '│';
             }
-            let color = eq_band_color(index);
             let style = if index == selected {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
+                // Chart cells contain spaces and block glyphs, so reversing
+                // them would invert full and empty cells. Use bold on the
+                // band color instead; text-only labels keep `selected()`.
+                theme.band(index).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(color)
+                theme.band(index)
             };
             spans.push(Span::styled(cell.into_iter().collect::<String>(), style));
         }
@@ -245,14 +232,10 @@ fn eq_chart_lines(
             spans.push(Span::raw(" ".repeat(metrics.left_pad)));
         }
         for (index, label) in band_labels.iter().enumerate() {
-            let color = eq_band_color(index);
             let style = if index == selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected()
             } else {
-                Style::default().fg(color)
+                theme.band(index)
             };
             spans.push(Span::styled(
                 center_eq_text(label, metrics.col_width),
@@ -270,14 +253,10 @@ fn eq_chart_lines(
             spans.push(Span::raw(" ".repeat(metrics.left_pad)));
         }
         for (index, gain) in gains.iter().enumerate() {
-            let color = eq_band_color(index);
             let style = if index == selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected()
             } else {
-                Style::default().fg(color)
+                theme.band(index)
             };
             let text = if metrics.show_units {
                 format!("{:+.1} dB", gain)
@@ -299,6 +278,7 @@ pub(super) fn custom_equalizer_lines(
     _editor: &DeviceEditor,
     custom: &CustomEqEditor,
     message_lines: &[String],
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
     let total = custom.bands.len();
@@ -323,30 +303,20 @@ pub(super) fn custom_equalizer_lines(
     } else {
         header
     };
-    lines.push(Line::from(Span::styled(
-        header,
-        Style::default().fg(Color::DarkGray),
-    )));
+    lines.push(Line::from(Span::styled(header, theme.muted())));
 
     if total == 0 {
         lines.push(Line::from(Span::styled(
             "No equalizer bands",
-            Style::default().fg(Color::DarkGray),
+            theme.muted(),
         )));
     } else {
-        let color = eq_band_color(selected);
         let gain = custom.bands.get(selected).copied().unwrap_or(info.baseline);
         lines.push(Line::from(vec![
-            Span::styled("Band ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("{}/{}", selected + 1, total),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("{gain:+.1} dB"),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("Band ", theme.muted()),
+            Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
+            Span::styled("  ", theme.muted()),
+            Span::styled(format!("{gain:+.1} dB"), theme.selected()),
         ]));
     }
 
@@ -371,6 +341,7 @@ pub(super) fn custom_equalizer_lines(
                 },
                 inner_width,
                 chart_rows,
+                theme,
             );
             lines.extend(chart_lines);
             lines.extend(label_lines);
@@ -378,14 +349,10 @@ pub(super) fn custom_equalizer_lines(
             let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
             let mut spans = Vec::new();
             for index in 0..total {
-                let color = eq_band_color(index);
                 let style = if index == selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(color)
-                        .add_modifier(Modifier::BOLD)
+                    theme.selected()
                 } else {
-                    Style::default().fg(color)
+                    theme.band(index)
                 };
                 let label = center_eq_text(&(index + 1).to_string(), col_width);
                 spans.push(Span::styled(label, style));
@@ -395,12 +362,9 @@ pub(super) fn custom_equalizer_lines(
     }
 
     for message in message_lines {
-        lines.push(Line::from(Span::styled(
-            message.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
-    let hint_style = Style::default().fg(Color::DarkGray);
+    let hint_style = theme.muted();
     push_wrapped(&mut lines, first_footer, inner_width, hint_style);
     push_wrapped(&mut lines, second_footer, inner_width, hint_style);
     lines
@@ -411,6 +375,7 @@ pub(super) fn parametric_equalizer_lines(
     _editor: &DeviceEditor,
     param: &ParametricEditor,
     message_lines: &[String],
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     let (min, max) = param
         .info
@@ -440,13 +405,13 @@ pub(super) fn parametric_equalizer_lines(
             format_eq_number(min),
             format_eq_number(max)
         ),
-        Style::default().fg(Color::DarkGray),
+        theme.muted(),
     )));
 
     if total == 0 {
         lines.push(Line::from(Span::styled(
             "No parametric bands",
-            Style::default().fg(Color::DarkGray),
+            theme.muted(),
         )));
     } else {
         let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
@@ -471,6 +436,7 @@ pub(super) fn parametric_equalizer_lines(
                 EqScale { min, max, baseline },
                 inner_width,
                 chart_rows,
+                theme,
             );
             lines.extend(chart_lines);
             lines.extend(label_lines);
@@ -478,15 +444,11 @@ pub(super) fn parametric_equalizer_lines(
 
         if let Some(band) = param.bands.get(selected) {
             if remaining >= 1 {
-                let color = eq_band_color(selected);
                 lines.push(Line::from(vec![
-                    Span::styled("Band ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        format!("{}/{}", selected + 1, total),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(band.kind.as_arg().to_string(), Style::default().fg(color)),
+                    Span::styled("Band ", theme.muted()),
+                    Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
+                    Span::styled(" · ", theme.muted()),
+                    Span::styled(band.kind.as_arg().to_string(), theme.band(selected)),
                 ]));
             }
 
@@ -499,7 +461,13 @@ pub(super) fn parametric_equalizer_lines(
             for fields in rows {
                 let mut spans = Vec::new();
                 for (column, field) in fields.iter().enumerate() {
-                    spans.push(parametric_field_cell(param, band, *field, widths[column]));
+                    spans.push(parametric_field_cell(
+                        param,
+                        band,
+                        *field,
+                        widths[column],
+                        theme,
+                    ));
                 }
                 lines.push(Line::from(spans));
             }
@@ -507,12 +475,9 @@ pub(super) fn parametric_equalizer_lines(
     }
 
     for message in message_lines {
-        lines.push(Line::from(Span::styled(
-            message.clone(),
-            Style::default().fg(Color::Red),
-        )));
+        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
     }
-    let hint_style = Style::default().fg(Color::DarkGray);
+    let hint_style = theme.muted();
     push_wrapped(&mut lines, first_footer, inner_width, hint_style);
     push_wrapped(&mut lines, second_footer, inner_width, hint_style);
     lines
@@ -523,6 +488,7 @@ fn parametric_field_cell(
     band: &crate::equalizer::ParametricBand,
     field: ParametricField,
     width: usize,
+    theme: &Theme,
 ) -> Span<'static> {
     let selected = field == param.selected_field();
     let label = match field {
@@ -545,12 +511,9 @@ fn parametric_field_cell(
     let truncated: String = text.chars().take(width).collect();
     let padded = format!("{truncated:<width$}");
     let style = if selected {
-        Style::default()
-            .fg(Color::Black)
-            .bg(parametric_field_color(field))
-            .add_modifier(Modifier::BOLD)
+        theme.selected()
     } else {
-        Style::default().fg(parametric_field_color(field))
+        theme.band(parametric_field_index(field))
     };
     Span::styled(padded, style)
 }
@@ -560,10 +523,12 @@ mod tests {
     use super::*;
     use crate::device_editor::DeviceView;
     use crate::ui::tests::{
-        HEIGHT, LONG_ERROR, WIDTH, assert_wrapped_text, buffer_to_string, eq_band, eq_info, key,
-        render_with_device, render_with_device_buffer, state,
+        HEIGHT, LONG_ERROR, WIDTH, assert_cell_style, assert_wrapped_text, buffer_to_string,
+        cell_has_style, eq_band, eq_info, key, render_with_device, render_with_device_buffer,
+        state, theme,
     };
     use crossterm::event::KeyCode;
+    use ratatui::style::Modifier;
 
     fn custom_editor_with_curve(
         bands: Vec<f64>,
@@ -624,17 +589,37 @@ mod tests {
             "gain labels should share one row:\n{rendered}"
         );
 
-        // Each band uses its own color for bar and labels.
-        let mut bar_colors = Vec::new();
+        // Unselected bands keep their band role colors while the selected
+        // chart body stays bold in its band color without reverse video so
+        // block glyphs are not inverted.
+        let theme = theme();
+        let selected_bar_style = theme.band(2).add_modifier(Modifier::BOLD);
+        let mut selected_bar = false;
+        let mut band0_bar = false;
+        let mut band1_bar = false;
+        let mut reversed_bar = false;
         for cell in buffer.content() {
-            if cell.symbol() == "█" && !bar_colors.contains(&cell.fg) {
-                bar_colors.push(cell.fg);
+            if !matches!(cell.symbol(), "█" | "│") {
+                continue;
             }
+            reversed_bar |= cell.modifier.contains(Modifier::REVERSED);
+            selected_bar |= cell_has_style(cell, selected_bar_style);
+            band0_bar |= cell_has_style(cell, theme.band(0));
+            band1_bar |= cell_has_style(cell, theme.band(1));
         }
         assert!(
-            bar_colors.len() >= 3,
-            "expected a distinct color per band, got {bar_colors:?}"
+            selected_bar,
+            "selected band bar should be bold in its band color"
         );
+        assert!(!reversed_bar, "chart body cells must not use reverse video");
+        assert!(
+            band0_bar && band1_bar,
+            "unselected bands should use band roles"
+        );
+        assert_ne!(theme.band(0), theme.band(1));
+
+        assert_cell_style(&buffer, "3/3", theme.selected());
+        assert_cell_style(&buffer, "-2.5 dB", theme.selected());
     }
 
     #[test]
@@ -780,8 +765,9 @@ mod tests {
         }
         assert!(!rendered.contains("peaking"), "{rendered}");
 
-        // The selected field uses its field color as background while the
-        // other field on the same row keeps its own foreground color.
+        // The selected field uses reverse-video bold styling while the other
+        // field on the same row keeps its semantic band palette color.
+        let theme = theme();
         let width = buffer.area().width as usize;
         let field_row = buffer
             .content()
@@ -794,16 +780,19 @@ mod tests {
         assert!(
             field_row
                 .iter()
-                .any(|cell| cell.style().bg == Some(Color::Cyan))
+                .any(|cell| cell_has_style(cell, theme.selected())),
+            "selected field should be reversed+bold"
         );
         assert!(
             field_row
                 .iter()
-                .any(|cell| cell.style().fg == Some(Color::LightGreen))
+                .any(|cell| cell_has_style(cell, theme.band(1))),
+            "unselected field should keep its band role color"
         );
 
-        // Bands are displayed side by side in a colored chart, with their
-        // reported frequencies sharing one label row.
+        // Bands are displayed side by side in the band-role chart, with the
+        // selected band using the non-color selection cue and their reported
+        // frequencies sharing one label row.
         let rows: Vec<String> = buffer
             .content()
             .chunks(width)
@@ -814,19 +803,34 @@ mod tests {
                 .any(|row| row.contains("100Hz") && row.contains("1000Hz")),
             "frequency labels should share one row:\n{rendered}"
         );
-        let mut bar_colors = Vec::new();
+        let selected_bar_style = theme.band(0).add_modifier(Modifier::BOLD);
+        let mut selected_bar = false;
+        let mut unselected_band = false;
+        let mut reversed_body = false;
         for cell in buffer.content() {
-            if matches!(cell.symbol(), "█" | "│")
-                && cell.fg != Color::DarkGray
-                && !bar_colors.contains(&cell.fg)
-            {
-                bar_colors.push(cell.fg);
+            if matches!(cell.symbol(), "█" | "│") && !cell_has_style(cell, theme.axis()) {
+                reversed_body |= cell.modifier.contains(Modifier::REVERSED);
+                selected_bar |= cell_has_style(cell, selected_bar_style);
+                unselected_band |= cell_has_style(cell, theme.band(1));
             }
         }
         assert!(
-            bar_colors.len() >= 2,
-            "expected a distinct color per band, got {bar_colors:?}"
+            selected_bar,
+            "selected band bar should be bold in its band color"
         );
+        assert!(
+            !reversed_body,
+            "chart body cells must not use reverse video"
+        );
+        assert!(
+            unselected_band,
+            "unselected band should use its band role color"
+        );
+        assert_ne!(theme.band(0), theme.band(1));
+
+        // Text-only selection cues still use reverse video plus bold.
+        assert_cell_style(&buffer, "100Hz", theme.selected());
+        assert_cell_style(&buffer, "1/2", theme.selected());
 
         // Selecting another band swaps the detail fields below the chart.
         editor.handle_key(key(KeyCode::Down));
@@ -947,6 +951,101 @@ mod tests {
         let wide = render_with_device(&state(), &editor, WIDTH, HEIGHT);
         assert!(wide.contains("1000Hz"), "{wide}");
         assert!(wide.contains("1900Hz"), "{wide}");
+    }
+
+    #[test]
+    fn eq_chart_uses_semantic_band_and_selection_roles() {
+        let theme = theme();
+        let scale = EqScale {
+            min: -12.0,
+            max: 12.0,
+            baseline: 0.0,
+        };
+        let (chart, labels) = eq_chart_lines(&[6.0, -6.0], None, 0, scale, 80, 6, &theme);
+
+        let chart_styles: Vec<_> = chart
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.style)
+            .collect();
+        let selected_chart_style = theme.band(0).add_modifier(Modifier::BOLD);
+        assert!(chart_styles.contains(&selected_chart_style));
+        assert!(chart_styles.contains(&theme.band(1)));
+        assert!(!chart_styles.contains(&theme.selected()));
+        assert!(!chart_styles.contains(&theme.band(0)));
+        assert!(
+            chart
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED))
+        );
+
+        let label_styles: Vec<_> = labels
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.style)
+            .collect();
+        assert!(label_styles.contains(&theme.selected()));
+        assert!(label_styles.contains(&theme.band(1)));
+        for row in &labels {
+            assert!(
+                row.spans.iter().any(|span| span.style == theme.selected()),
+                "selected band label and gain spans should use selected(): {row:?}"
+            );
+        }
+
+        let no_color = Theme::no_color();
+        let (chart, labels) = eq_chart_lines(&[6.0, -6.0], None, 0, scale, 80, 6, &no_color);
+        let mut saw_chart_bold = false;
+        for span in chart.iter().flat_map(|line| line.spans.iter()) {
+            assert_eq!(span.style.fg, None, "{span:?}");
+            assert_eq!(span.style.bg, None, "{span:?}");
+            assert!(
+                !span.style.add_modifier.contains(Modifier::REVERSED),
+                "chart body must not be reversed: {span:?}"
+            );
+            saw_chart_bold |= span.style.add_modifier.contains(Modifier::BOLD);
+        }
+        assert!(saw_chart_bold);
+
+        let mut saw_selected_modifier = false;
+        for span in labels.iter().flat_map(|line| line.spans.iter()) {
+            assert_eq!(span.style.fg, None, "{span:?}");
+            assert_eq!(span.style.bg, None, "{span:?}");
+            saw_selected_modifier |= span
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD);
+        }
+        assert!(saw_selected_modifier);
+    }
+
+    #[test]
+    fn custom_compact_band_row_keeps_reversed_text_selection() {
+        let editor = custom_editor_with_curve(vec![0.0, 1.0, 2.0], Some(eq_info(3)));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom equalizer view");
+        };
+        let theme = theme();
+        let lines = custom_equalizer_lines(Rect::new(0, 0, 20, 10), &editor, custom, &[], &theme);
+        let compact = lines
+            .iter()
+            .find(|line| {
+                if line.spans.len() != 3 {
+                    return false;
+                }
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.contains('1') && text.contains('2') && text.contains('3')
+            })
+            .expect("compact band index row");
+        assert_eq!(compact.spans.len(), 3);
+        assert_eq!(compact.spans[0].style, theme.selected());
+        assert_eq!(compact.spans[1].style, theme.band(1));
+        assert_eq!(compact.spans[2].style, theme.band(2));
     }
 
     #[test]

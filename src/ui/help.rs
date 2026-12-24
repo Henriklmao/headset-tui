@@ -2,11 +2,11 @@ use crate::config::{KeyConfig, KeyField, format_presets};
 use crate::headset::SIDETONE_MAX;
 use ratatui::{
     Frame,
-    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
 
+use super::Theme;
 use super::modal::{ModalFrame, wrap_message};
 
 /// Logical lines inside the key help overlay before width-aware wrapping.
@@ -90,7 +90,13 @@ pub(super) fn visible_help_lines(total: usize, terminal_height: u16) -> usize {
 }
 
 /// Draw the key help overlay centered over the main screen.
-pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 5], scroll: usize) {
+pub(super) fn draw_help_overlay(
+    f: &mut Frame,
+    keys: &KeyConfig,
+    presets: &[u8; 5],
+    scroll: usize,
+    theme: &Theme,
+) {
     let area = f.area();
     let layout = help_layout(keys, presets, area.width);
     let entries = layout.entries;
@@ -101,7 +107,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 
     } else {
         (total as u16).saturating_add(2)
     };
-    let modal = ModalFrame::new(area, layout.max_width, desired_height, " Key help ");
+    let modal = ModalFrame::new(area, layout.max_width, desired_height, " Key help ", theme);
     let inner = modal.render(f);
 
     let visible = visible_help_lines(total, area.height).max(1);
@@ -109,9 +115,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 
     let scroll = scroll.min(max_scroll);
     let end = (scroll + visible).min(total);
 
-    let heading = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
+    let heading = theme.heading();
     let mut text: Vec<Line> = entries[scroll..end]
         .iter()
         .map(|(line, is_heading)| {
@@ -126,7 +130,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, keys: &KeyConfig, presets: &[u8; 
     if scrollable {
         text.push(Line::from(Span::styled(
             format!("{}–{}/{}", scroll + 1, end, total),
-            Style::default().fg(Color::DarkGray),
+            theme.muted(),
         )));
     }
 

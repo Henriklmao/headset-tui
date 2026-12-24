@@ -9,7 +9,7 @@ use crate::device_picker::{DevicePicker, PickerOutcome};
 use crate::equalizer::EqualizerMode;
 use crate::headset::{self, DeviceId, Headset, HeadsetControl};
 use crate::input::{self, Action};
-use crate::ui;
+use crate::ui::{self, Theme};
 use crossterm::event::KeyEvent;
 use crossterm::{
     execute,
@@ -464,15 +464,23 @@ enum Overlay {
     Picker(DevicePicker),
 }
 
-fn draw_overlay(frame: &mut Frame, state: &UiState, keys: &KeyConfig, overlay: &Overlay) {
+fn draw_overlay(
+    frame: &mut Frame,
+    state: &UiState,
+    keys: &KeyConfig,
+    overlay: &Overlay,
+    theme: &Theme,
+) {
     match overlay {
-        Overlay::None => ui::draw_with_modal(frame, state, keys, None),
+        Overlay::None => ui::draw_with_modal(frame, state, keys, None, theme),
         Overlay::Help(help) => {
-            ui::draw_with_help_scroll(frame, state, keys, None, help.scroll);
+            ui::draw_with_help_scroll(frame, state, keys, None, help.scroll, theme);
         }
-        Overlay::Config(editor) => ui::draw_with_modal(frame, state, keys, Some(editor)),
-        Overlay::Device(editor) => ui::draw_with_device(frame, state, keys, None, Some(editor)),
-        Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker)),
+        Overlay::Config(editor) => ui::draw_with_modal(frame, state, keys, Some(editor), theme),
+        Overlay::Device(editor) => {
+            ui::draw_with_device(frame, state, keys, None, Some(editor), theme)
+        }
+        Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker), theme),
     }
 }
 
@@ -490,6 +498,7 @@ impl Backend for HeadsetControl {
 /// Mutable state of the interactive event loop.
 struct EventLoop {
     overlay: Overlay,
+    theme: Theme,
     writer: app::SidetoneWriter,
     pending_since: Option<Instant>,
     last_change: Option<Instant>,
@@ -501,6 +510,7 @@ impl EventLoop {
     fn new(state: &UiState) -> Self {
         Self {
             overlay: Overlay::None,
+            theme: Theme::from_env(),
             writer: app::SidetoneWriter::new(state.sidetone),
             pending_since: None,
             last_change: None,
@@ -529,7 +539,7 @@ impl EventLoop {
             let max_scroll = total.saturating_sub(visible);
             help.scroll = help.scroll.min(max_scroll);
         }
-        draw_overlay(frame, state, keys, &self.overlay);
+        draw_overlay(frame, state, keys, &self.overlay, &self.theme);
     }
 
     /// Process one polled key (or idle tick) and return whether to quit.
