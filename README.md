@@ -317,10 +317,11 @@ Header shows `N bands · step X dB · range min..max` (reordered as `N bands · 
 | `↑` / `↓` | Increase / decrease selected gain by the device `step`, clamped to `min..=max` and snapped to the step |
 | `r` | Reset selected band to the baseline |
 | `R` | Reset all bands to the baseline |
+| `u` | Undo the last change (up to 16 changes per editor session) |
 | `F2` | Validate and write the curve (`-e 0,2,4,...`); return to the list after a successful write |
 | `Esc` | Clean draft returns to the list immediately; modified draft first warns, second `Esc` discards and returns |
 
-`F2` validates that all gains are finite and that the band count matches the reported device band count, clamping to `min..=max` and snapping to `step`; a validation or backend/cache write error keeps the draft open and dirty with the error still visible for retry, and the header stays marked as modified. When `EqualizerInfo` metadata is unavailable the editor uses the conservative fallback described below.
+`F2` validates that all gains are finite and that the band count matches the reported device band count, clamping to `min..=max` and snapping to `step`; a validation or backend/cache write error keeps the draft open and dirty with the error still visible for retry, and the header stays marked as modified. `u` undo restores the previous gains (including gain changes and `r`/`R` resets), clears the discard warning and message, and recomputes the modified state, so undoing back to the loaded values removes the header marker and lets `Esc` close immediately; undo is a no-op when there is no history, and unchanged values or resets that do not change the bands are not recorded. When `EqualizerInfo` metadata is unavailable the editor uses the conservative fallback described below.
 
 #### Parametric Equalizer Editor
 
@@ -335,10 +336,11 @@ Opened from the `Parametric` entry in the equalizer hub (`Equalizer` row). Struc
 | `Enter` / `Space` on Type | Cycle the six filter types: `lowshelf`, `lowpass`, `peaking`, `highpass`, `highshelf`, `notch` |
 | `a` / `A` | Add a band with the default values (at most 16 bands; a message is shown when full) |
 | `Delete` / `d` | Remove the selected band; the last remaining band cannot be removed (a message is shown) |
+| `u` | Undo the last change (up to 16 changes per editor session) |
 | `F2` | Validate and write the bands (`--parametric-equalizer "FREQ,GAIN,Q,TYPE;..."`); return to the list after a successful write |
 | `Esc` | While typing, cancel only the numeric input; otherwise a clean draft returns immediately and a modified draft first warns, second `Esc` discards and returns |
 
-Editor bounds: frequency `20–20000 Hz`, gain within the reported `min..=max` (fallback `-12..12`), Q `0.1–20` (validation requires Q `> 0` and `<= 20`), at least 1 and at most 16 bands. Validation checks finite values before calling `headsetcontrol`; HeadsetControl performs the final hardware check and any validation or backend/cache write error keeps the draft open and dirty with the error still visible for retry, and the header stays marked as modified.
+Editor bounds: frequency `20–20000 Hz`, gain within the reported `min..=max` (fallback `-12..12`), Q `0.1–20` (validation requires Q `> 0` and `<= 20`), at least 1 and at most 16 bands. Validation checks finite values before calling `headsetcontrol`; HeadsetControl performs the final hardware check and any validation or backend/cache write error keeps the draft open and dirty with the error still visible for retry, and the header stays marked as modified. `u` undo restores the previous bands (including gain/field edits, confirmed numeric input, filter type cycles, and add/delete operations, clamping the selected band), clears the discard warning and message, and recomputes the modified state so undoing back to the loaded bands removes the header marker and lets `Esc` close immediately; failed adds/deletes and adjustments that hit the bounds or leave values unchanged are not recorded, and undo is a no-op with empty history.
 
 #### Equalizer Metadata, Fallbacks and Limits
 

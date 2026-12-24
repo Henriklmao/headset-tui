@@ -853,6 +853,10 @@ mod tests {
             narrow.lines().all(|line| line.chars().count() <= 40),
             "{narrow}"
         );
+        custom.handle_key(key(KeyCode::Char('u')));
+        let undone = render_with_device(&state(), &custom, WIDTH, HEIGHT);
+        assert!(!undone.contains("modified"), "{undone}");
+        assert!(!undone.contains(" *"), "{undone}");
 
         let mut param = DeviceEditor::new(
             "Test Device",
@@ -882,6 +886,10 @@ mod tests {
             narrow.lines().all(|line| line.chars().count() <= 40),
             "{narrow}"
         );
+        param.handle_key(key(KeyCode::Char('u')));
+        let undone = render_with_device(&state(), &param, WIDTH, HEIGHT);
+        assert!(!undone.contains("modified"), "{undone}");
+        assert!(!undone.contains(" *"), "{undone}");
     }
 
     #[test]

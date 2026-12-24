@@ -18,6 +18,7 @@ use crate::equalizer::{
 use crate::headset::{AncButtonModes, AncMode, AncStartupMode, NoiseFilter, Rgb, SIDETONE_MAX};
 use crate::input::PAGE_STEP;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use std::collections::VecDeque;
 
 /// Default shown for Bluetooth call volume when the cache has no value.
 pub const DEFAULT_BT_CALL_VOLUME: u8 = 50;
@@ -39,6 +40,9 @@ pub const PARAMETRIC_Q_MAX: f64 = 20.0;
 
 /// Warning shown when leaving an equalizer editor with unsaved changes.
 pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc again to discard";
+
+/// Maximum number of undo snapshots kept per equalizer editor.
+pub const UNDO_HISTORY_LIMIT: usize = 16;
 
 /// One available row in the device controls modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +268,7 @@ pub struct CustomEqEditor {
     pub bands: Vec<f64>,
     selected: usize,
     original: Vec<f64>,
+    history: VecDeque<Vec<f64>>,
     discard_warned: bool,
 }
 
@@ -274,6 +279,7 @@ impl CustomEqEditor {
             original: bands.clone(),
             bands,
             selected: 0,
+            history: VecDeque::new(),
             discard_warned: false,
         }
     }
@@ -285,6 +291,62 @@ impl CustomEqEditor {
     /// Whether the draft differs from the values loaded when the editor opened.
     pub fn is_dirty(&self) -> bool {
         self.bands != self.original
+    }
+
+    fn push_history(&mut self, snapshot: Vec<f64>) {
+        if self.history.len() == UNDO_HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(snapshot);
+    }
+
+    fn adjust_selected(&mut self, direction: f64) {
+        let Some(value) = self.bands.get(self.selected).copied() else {
+            return;
+        };
+        let next = self.info.snap_gain(value + direction * self.info.step);
+        if next == value {
+            return;
+        }
+        let snapshot = self.bands.clone();
+        self.bands[self.selected] = next;
+        self.push_history(snapshot);
+    }
+
+    fn reset_selected(&mut self) {
+        let baseline = self.info.clamp_gain(self.info.baseline);
+        let Some(value) = self.bands.get(self.selected).copied() else {
+            return;
+        };
+        if value == baseline {
+            return;
+        }
+        let snapshot = self.bands.clone();
+        self.bands[self.selected] = baseline;
+        self.push_history(snapshot);
+    }
+
+    fn reset_all(&mut self) {
+        let baseline = self.info.clamp_gain(self.info.baseline);
+        if self.bands.iter().all(|value| *value == baseline) {
+            return;
+        }
+        let snapshot = self.bands.clone();
+        self.bands.fill(baseline);
+        self.push_history(snapshot);
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.history.pop_back() else {
+            return false;
+        };
+        self.bands = snapshot;
+        if self.bands.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.bands.len() - 1);
+        }
+        true
     }
 }
 
@@ -351,6 +413,7 @@ pub struct ParametricEditor {
     selected_field: usize,
     input: Option<NumericInput>,
     original: Vec<ParametricBand>,
+    history: VecDeque<Vec<ParametricBand>>,
     discard_warned: bool,
 }
 
@@ -363,6 +426,7 @@ impl ParametricEditor {
             selected_band: 0,
             selected_field: 0,
             input: None,
+            history: VecDeque::new(),
             discard_warned: false,
         }
     }
@@ -374,6 +438,26 @@ impl ParametricEditor {
     /// Whether the draft differs from the bands loaded when the editor opened.
     pub fn is_dirty(&self) -> bool {
         self.bands != self.original
+    }
+
+    fn push_history(&mut self, snapshot: Vec<ParametricBand>) {
+        if self.history.len() == UNDO_HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(snapshot);
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.history.pop_back() else {
+            return false;
+        };
+        self.bands = snapshot;
+        if self.bands.is_empty() {
+            self.selected_band = 0;
+        } else {
+            self.selected_band = self.selected_band.min(self.bands.len() - 1);
+        }
+        true
     }
 
     pub fn selected_field(&self) -> ParametricField {
@@ -419,6 +503,7 @@ impl ParametricEditor {
         let field = self.selected_field();
         let bounds = self.gain_bounds();
         let step = self.gain_step();
+        let before = self.bands.clone();
         let Some(band) = self.bands.get_mut(self.selected_band) else {
             return;
         };
@@ -440,6 +525,22 @@ impl ParametricEditor {
                 band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX));
             }
             ParametricField::Kind => {}
+        }
+        if self.bands != before {
+            self.push_history(before);
+        }
+    }
+
+    fn cycle_selected_kind(&mut self) {
+        if self.selected_band >= self.bands.len() {
+            return;
+        }
+        let before = self.bands.clone();
+        if let Some(band) = self.bands.get_mut(self.selected_band) {
+            band.kind = band.kind.next();
+        }
+        if self.bands != before {
+            self.push_history(before);
         }
     }
 
@@ -497,6 +598,7 @@ impl ParametricEditor {
         let band_index = input.band;
         let bounds = self.gain_bounds();
         self.input = None;
+        let before = self.bands.clone();
         let Some(band) = self.bands.get_mut(band_index) else {
             return Ok(());
         };
@@ -518,6 +620,9 @@ impl ParametricEditor {
             }
             ParametricField::Kind => {}
         }
+        if self.bands != before {
+            self.push_history(before);
+        }
         Ok(())
     }
 
@@ -527,8 +632,10 @@ impl ParametricEditor {
                 "Parametric EQ supports at most {MAX_PARAMETRIC_BANDS} bands"
             ));
         }
+        let snapshot = self.bands.clone();
         self.bands.push(default_parametric_band(self.info.as_ref()));
         self.selected_band = self.bands.len() - 1;
+        self.push_history(snapshot);
         None
     }
 
@@ -536,10 +643,12 @@ impl ParametricEditor {
         if self.bands.len() <= 1 {
             return Some("Parametric EQ needs at least one band".to_string());
         }
+        let snapshot = self.bands.clone();
         self.bands.remove(self.selected_band);
         if self.selected_band >= self.bands.len() {
             self.selected_band = self.bands.len() - 1;
         }
+        self.push_history(snapshot);
         None
     }
 }
@@ -1560,25 +1669,25 @@ impl DeviceEditor {
             }
             KeyCode::Up | KeyCode::Down => {
                 let direction = if key.code == KeyCode::Up { 1.0 } else { -1.0 };
-                if let Some(value) = editor.bands.get_mut(editor.selected) {
-                    *value = editor.info.snap_gain(*value + direction * editor.info.step);
-                }
+                editor.adjust_selected(direction);
                 self.message = None;
                 self.view = DeviceView::EqualizerCurve(editor);
                 DeviceOutcome::Continue
             }
             KeyCode::Char('r') => {
-                let baseline = editor.info.clamp_gain(editor.info.baseline);
-                if let Some(value) = editor.bands.get_mut(editor.selected) {
-                    *value = baseline;
-                }
+                editor.reset_selected();
                 self.message = None;
                 self.view = DeviceView::EqualizerCurve(editor);
                 DeviceOutcome::Continue
             }
             KeyCode::Char('R') => {
-                let baseline = editor.info.clamp_gain(editor.info.baseline);
-                editor.bands.fill(baseline);
+                editor.reset_all();
+                self.message = None;
+                self.view = DeviceView::EqualizerCurve(editor);
+                DeviceOutcome::Continue
+            }
+            KeyCode::Char('u') => {
+                editor.undo();
                 self.message = None;
                 self.view = DeviceView::EqualizerCurve(editor);
                 DeviceOutcome::Continue
@@ -1675,19 +1784,15 @@ impl DeviceEditor {
                 }
                 KeyCode::Enter => {
                     if editor.selected_field() == ParametricField::Kind {
-                        if let Some(band) = editor.bands.get_mut(editor.selected_band) {
-                            band.kind = band.kind.next();
-                        }
+                        editor.cycle_selected_kind();
                     } else {
                         editor.start_input();
                     }
                     self.message = None;
                 }
                 KeyCode::Char(' ') => {
-                    if editor.selected_field() == ParametricField::Kind
-                        && let Some(band) = editor.bands.get_mut(editor.selected_band)
-                    {
-                        band.kind = band.kind.next();
+                    if editor.selected_field() == ParametricField::Kind {
+                        editor.cycle_selected_kind();
                     }
                     self.message = None;
                 }
@@ -1696,6 +1801,10 @@ impl DeviceEditor {
                 }
                 KeyCode::Char('d') | KeyCode::Delete => {
                     self.message = editor.delete_selected();
+                }
+                KeyCode::Char('u') => {
+                    editor.undo();
+                    self.message = None;
                 }
                 _ => {}
             }
@@ -4851,6 +4960,264 @@ mod tests {
         };
         assert!(editor.is_dirty());
         assert!(param.message.as_deref().unwrap().contains("frequency"));
+    }
+
+    #[test]
+    fn custom_editor_undo_restores_gains_resets_and_dirty_state() {
+        let mut editor = eq_editor(&["equalizer"]);
+        open_custom(&mut editor);
+        editor.handle_key(press(KeyCode::Up));
+        editor.handle_key(press(KeyCode::Up));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 0.0, 0.0]);
+        assert!(custom.is_dirty());
+
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![0.5, 0.0, 0.0]);
+        assert!(custom.is_dirty());
+
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+        assert!(!custom.is_dirty());
+        let undo_len = custom.history.len();
+        // Repeated undo with an empty history is a no-op.
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+        assert_eq!(custom.history.len(), undo_len);
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
+
+        // Single-band and all-band resets are undoable and restore clean state.
+        let mut reset = eq_editor(&["equalizer"]);
+        reset.equalizer_curve = Some(vec![1.0, 2.0, 3.0]);
+        open_custom(&mut reset);
+        reset.handle_key(press(KeyCode::Char('r')));
+        let DeviceView::EqualizerCurve(custom) = reset.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![0.0, 2.0, 3.0]);
+        assert!(custom.is_dirty());
+        reset.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = reset.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 2.0, 3.0]);
+        assert!(!custom.is_dirty());
+
+        reset.handle_key(press(KeyCode::Char('R')));
+        let DeviceView::EqualizerCurve(custom) = reset.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![0.0, 0.0, 0.0]);
+        assert!(custom.is_dirty());
+        reset.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = reset.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands, vec![1.0, 2.0, 3.0]);
+        assert!(!custom.is_dirty());
+    }
+
+    #[test]
+    fn custom_editor_undo_history_is_bounded_and_ignores_no_ops() {
+        let mut fresh = eq_editor(&["equalizer"]);
+        open_custom(&mut fresh);
+        // Reset and repeated adjust at the same baseline/bounds are no-ops.
+        fresh.handle_key(press(KeyCode::Char('r')));
+        fresh.handle_key(press(KeyCode::Char('R')));
+        let DeviceView::EqualizerCurve(custom) = fresh.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!custom.is_dirty());
+        assert!(custom.history.is_empty());
+
+        // Reach the upper bound, then verify an extra step is not recorded.
+        for _ in 0..24 {
+            fresh.handle_key(press(KeyCode::Up));
+        }
+        let DeviceView::EqualizerCurve(custom) = fresh.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands[0], 12.0);
+        assert_eq!(custom.history.len(), UNDO_HISTORY_LIMIT);
+        fresh.handle_key(press(KeyCode::Up));
+        let DeviceView::EqualizerCurve(custom) = fresh.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands[0], 12.0);
+        assert_eq!(custom.history.len(), UNDO_HISTORY_LIMIT);
+        fresh.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::EqualizerCurve(custom) = fresh.view() else {
+            panic!("expected custom editor");
+        };
+        assert_eq!(custom.bands[0], 11.5);
+    }
+
+    #[test]
+    fn parametric_editor_undo_covers_edits_kind_input_add_and_delete() {
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+
+        // Gain adjustment undo.
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Char('+')));
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.0);
+        assert!(!param.is_dirty());
+
+        // Confirmed numeric input undo.
+        editor.handle_key(press(KeyCode::Enter));
+        for character in ['1', '.', '5'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 1.5);
+        assert!(param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.0);
+        assert!(!param.is_dirty());
+
+        // Filter type cycle undo (Enter and Space).
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Right));
+        editor.handle_key(press(KeyCode::Enter));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].kind, ParametricKind::HighPass);
+        assert!(param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].kind, ParametricKind::Peaking);
+        assert!(!param.is_dirty());
+        editor.handle_key(press(KeyCode::Char(' ')));
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].kind, ParametricKind::Peaking);
+
+        // Add then undo clamps the selection back to the restored band list.
+        editor.handle_key(press(KeyCode::Char('a')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), 2);
+        assert_eq!(param.selected_band(), 1);
+        assert!(param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), 1);
+        assert_eq!(param.selected_band(), 0);
+        assert!(!param.is_dirty());
+
+        // Delete then undo restores the removed band, then undo removes it again.
+        editor.handle_key(press(KeyCode::Char('a')));
+        editor.handle_key(press(KeyCode::Char('d')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), 1);
+        assert!(!param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), 2);
+        assert!(param.is_dirty());
+        editor.handle_key(press(KeyCode::Char('u')));
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands.len(), 1);
+        assert!(!param.is_dirty());
+    }
+
+    #[test]
+    fn parametric_editor_history_is_bounded_and_ignores_no_ops() {
+        let mut no_op = eq_editor(&["parametric equalizer"]);
+        no_op.parametric_equalizer = Some(vec![band(20, 0.0, 1.0, ParametricKind::Peaking)]);
+        open_parametric(&mut no_op);
+        // Frequency is already at the lower bound, and deleting the last band
+        // fails; neither may create an undo snapshot.
+        no_op.handle_key(press(KeyCode::Char('-')));
+        no_op.handle_key(press(KeyCode::Enter));
+        no_op.handle_key(press(KeyCode::Enter));
+        no_op.handle_key(press(KeyCode::Char('d')));
+        let DeviceView::Parametric(param) = no_op.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].freq, 20);
+        assert!(!param.is_dirty());
+        assert!(param.history.is_empty());
+        assert!(no_op.message.as_deref().unwrap().contains("at least one"));
+
+        let mut editor = eq_editor(&["parametric equalizer"]);
+        open_parametric(&mut editor);
+        editor.handle_key(press(KeyCode::Right));
+        for _ in 0..17 {
+            editor.handle_key(press(KeyCode::Char('+')));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.history.len(), UNDO_HISTORY_LIMIT);
+        assert_eq!(param.bands[0].gain, 8.5);
+        for _ in 0..UNDO_HISTORY_LIMIT {
+            editor.handle_key(press(KeyCode::Char('u')));
+        }
+        let DeviceView::Parametric(param) = editor.view() else {
+            panic!("expected parametric editor");
+        };
+        assert_eq!(param.bands[0].gain, 0.5);
+        assert!(param.is_dirty());
+    }
+
+    #[test]
+    fn undo_clears_discard_warning_and_restores_clean_close() {
+        let mut editor = eq_editor(&["equalizer"]);
+        open_custom(&mut editor);
+        editor.handle_key(press(KeyCode::Up));
+        editor.handle_key(press(KeyCode::Esc));
+        assert_eq!(editor.message.as_deref(), Some(UNSAVED_CHANGES_WARNING));
+        editor.handle_key(press(KeyCode::Char('u')));
+        assert_eq!(editor.message, None);
+        let DeviceView::EqualizerCurve(custom) = editor.view() else {
+            panic!("expected custom editor");
+        };
+        assert!(!custom.is_dirty());
+        assert_eq!(
+            editor.handle_key(press(KeyCode::Esc)),
+            DeviceOutcome::Continue
+        );
+        assert_eq!(editor.view(), &DeviceView::List);
     }
 
     #[test]
