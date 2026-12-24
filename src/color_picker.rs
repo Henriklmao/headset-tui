@@ -395,7 +395,20 @@ impl ColorPickerLayout {
     }
 
     /// Palette `(row, column)` under terminal cell `(column, row)`.
+    ///
+    /// Degenerate layouts with an empty inner area and pointers outside the
+    /// unwrapped inner rect are rejected before grid math.
     pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        if self.inner.width == 0 || self.inner.height == 0 {
+            return None;
+        }
+        if column < self.inner.left()
+            || column >= self.inner.right()
+            || row < self.inner.top()
+            || row >= self.inner.bottom()
+        {
+            return None;
+        }
         let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
         if row < self.grid_y || row >= grid_bottom {
             return None;
@@ -748,5 +761,38 @@ mod tests {
         assert_eq!(tall.grid_row, 3);
         assert_eq!(tall.error_row, 10);
         assert_eq!(tall.grid_pad, 13);
+    }
+    #[test]
+    fn cell_at_rejects_degenerate_and_outside_inner_coordinates() {
+        let empty = ColorPickerLayout::new(Rect::new(0, 0, 0, 0));
+        for row in 0..8 {
+            for column in 0..40 {
+                assert_eq!(empty.cell_at(column, row), None, "{column},{row}");
+            }
+        }
+        let zero_width = ColorPickerLayout::new(Rect::new(0, 0, 0, 12));
+        assert_eq!(zero_width.inner.width, 0);
+        assert_eq!(zero_width.inner.height, 0);
+        assert_eq!(zero_width.cell_at(1, 1), None);
+
+        let layout = ColorPickerLayout::new(Rect::new(0, 0, 40, 12));
+        assert_eq!(
+            layout.cell_at(layout.grid_x + 1, layout.grid_y),
+            Some((0, 0))
+        );
+        for (column, row) in [
+            (layout.inner.left().saturating_sub(1), layout.grid_y),
+            (layout.inner.right(), layout.grid_y),
+            (layout.grid_x + 1, layout.inner.top().saturating_sub(1)),
+            (layout.grid_x + 1, layout.inner.bottom()),
+            (layout.modal.left(), layout.grid_y),
+            (layout.grid_x, layout.grid_y),
+        ] {
+            assert_eq!(
+                layout.cell_at(column, row),
+                None,
+                "outside inner or on gutter: {column},{row}"
+            );
+        }
     }
 }

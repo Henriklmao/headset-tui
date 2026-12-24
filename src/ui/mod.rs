@@ -1,7 +1,7 @@
 use crate::app::{UiState, format_minutes};
 use crate::config::KeyConfig;
 use crate::config_editor::ConfigEditor;
-use crate::device_editor::DeviceEditor;
+use crate::device_editor::{DeviceEditor, DeviceView};
 use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
@@ -295,18 +295,45 @@ fn dynamic_footer_hints(
     Vec::new()
 }
 
+fn device_equalizer_error(editor: &DeviceEditor, state_error: bool) -> bool {
+    if editor.message.is_none() && !state_error {
+        return false;
+    }
+    match editor.view() {
+        DeviceView::EqualizerCurve(custom) => custom.profile_overlay().is_none(),
+        DeviceView::Parametric(param) => param.profile_overlay().is_none(),
+        _ => false,
+    }
+}
+
+fn device_footer_budget(editor: &DeviceEditor, state_error: bool, area_height: u16) -> usize {
+    // Long equalizer errors need the modal's full height at the minimum
+    // terminal sizes; their essential editor hints still fit one footer row.
+    if device_equalizer_error(editor, state_error) && area_height <= 13 {
+        1
+    } else {
+        overlay_footer_budget(area_height, editor.is_color_picker_open())
+    }
+}
+
 /// Area above the dynamic footer for a device modal or its light color
 /// picker.
 ///
-/// Uses the same hint layout as [`draw_with_overlays`] so pointer hit testing
-/// shares the rendering geometry, including the picker's grid/hex/error hint
-/// states.
-pub(crate) fn device_overlay_area(editor: &DeviceEditor, width: u16, height: u16) -> Rect {
+/// Uses the same hint and budget layout as [`draw_with_overlays`], including
+/// picker grid/hex/error modes and the compact equalizer-error footer
+/// override, so pointer hit testing shares the rendering geometry for every
+/// device modal state.
+pub(crate) fn device_overlay_area(
+    editor: &DeviceEditor,
+    state: &UiState,
+    width: u16,
+    height: u16,
+) -> Rect {
     if width < MIN_TERMINAL_WIDTH || height < MIN_TERMINAL_HEIGHT {
         return Rect::new(0, 0, 0, 0);
     }
     let footer_width = usize::from(width.saturating_sub(2));
-    let budget = overlay_footer_budget(height, editor.is_color_picker_open());
+    let budget = device_footer_budget(editor, state.last_error.is_some(), height);
     let hints = device::footer_hints(editor);
     let footer_height =
         footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
@@ -475,31 +502,12 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
 
     let inner_height = area.height.saturating_sub(2);
     let footer_width = area.width.saturating_sub(2) as usize;
-    let picker_open = device.is_some_and(|editor| editor.is_color_picker_open());
     let overlay_active =
         editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
-    let equalizer_error = device.is_some_and(|editor| {
-        if editor.message.is_none() && state.last_error.is_none() {
-            return false;
-        }
-        match editor.view() {
-            crate::device_editor::DeviceView::EqualizerCurve(custom) => {
-                custom.profile_overlay().is_none()
-            }
-            crate::device_editor::DeviceView::Parametric(param) => {
-                param.profile_overlay().is_none()
-            }
-            _ => false,
-        }
-    });
     let footer_lines = if overlay_active {
-        // Long equalizer errors need the modal's full height at the minimum
-        // terminal sizes; their essential editor hints still fit one footer
-        // row.
-        let budget = if equalizer_error && area.height <= 13 {
-            1
-        } else {
-            overlay_footer_budget(area.height, picker_open)
+        let budget = match device {
+            Some(device) => device_footer_budget(device, state.last_error.is_some(), area.height),
+            None => overlay_footer_budget(area.height, false),
         };
         let hints = dynamic_footer_hints(state, keys, editor, help_scroll, device, picker, area);
         footer::build_dynamic_footer_lines(&hints, footer_width, budget)

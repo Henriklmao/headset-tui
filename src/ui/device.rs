@@ -164,8 +164,11 @@ pub(super) fn draw_device_modal(
             let message_rows = message
                 .map(|message| wrap_message(message, estimated_inner_width).len())
                 .unwrap_or(0);
-            let note_rows =
-                wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len();
+            let note_rows = if super::equalizer::equalizer_hub_shows_note(message.is_some()) {
+                wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len()
+            } else {
+                0
+            };
             let profile_rows = usize::from(editor.profile_count() > 0);
             let content_rows =
                 1 + hub.modes().len().max(1) + profile_rows + message_rows + note_rows;
@@ -1268,7 +1271,8 @@ mod tests {
         assert_eq!(preview.bg, Color::Rgb(255, 255, 255));
         assert_eq!(preview.fg, Color::Rgb(0, 0, 0));
 
-        let layout = ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, 120, 24));
+        let layout =
+            ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, &state(), 120, 24));
         let cell_at_grid = |row: usize, column: usize| {
             let x = layout.grid_x + 1 + column as u16 * 4;
             let y = layout.grid_y + row as u16;
@@ -1314,7 +1318,8 @@ mod tests {
         editor.handle_key(key(KeyCode::Down));
         editor.handle_key(key(KeyCode::Down));
         let buffer = render_device_with_theme(&editor, 120, 24, &theme);
-        let layout = ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, 120, 24));
+        let layout =
+            ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, &state(), 120, 24));
         let selected_x = layout.grid_x + 1;
         let selected_y = layout.grid_y + 2;
         let selected = &buffer[(selected_x, selected_y)];
@@ -2821,7 +2826,7 @@ mod tests {
             false,
         );
         open_light_color_picker(&mut editor);
-        let area = crate::ui::device_overlay_area(&editor, 80, 24);
+        let area = crate::ui::device_overlay_area(&editor, &state(), 80, 24);
         let layout = ColorPickerLayout::new(area);
         let mouse = crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Moved,
@@ -2861,7 +2866,7 @@ mod tests {
             );
             open_light_color_picker(&mut editor);
             let buffer = render_with_device_buffer(&state(), &editor, width, height);
-            let area = crate::ui::device_overlay_area(&editor, width, height);
+            let area = crate::ui::device_overlay_area(&editor, &state(), width, height);
             let layout = ColorPickerLayout::new(area);
             let selected_x = layout.grid_x + 1 + 7 * 4;
             let selected_y = layout.grid_y;
@@ -2903,8 +2908,12 @@ mod tests {
         open_light_color_picker(&mut editor);
         for (width, height) in [(80u16, 24u16), (120, 24)] {
             let buffer = render_with_device_buffer(&state(), &editor, width, height);
-            let layout =
-                ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, width, height));
+            let layout = ColorPickerLayout::new(crate::ui::device_overlay_area(
+                &editor,
+                &state(),
+                width,
+                height,
+            ));
             assert_eq!(layout.modal.width, 60);
             assert_eq!(layout.modal.height, 13);
             assert_eq!(layout.inner.height, 11);
@@ -2923,7 +2932,8 @@ mod tests {
             assert!(rendered.contains("███ ███"), "{rendered}");
             assert!(rendered.contains("▓▓▓"), "{rendered}");
         }
-        let compact = ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, 40, 12));
+        let compact =
+            ColorPickerLayout::new(crate::ui::device_overlay_area(&editor, &state(), 40, 12));
         assert_eq!(compact.modal.width, 36);
         assert_eq!(compact.modal.height, 9);
         assert_eq!(compact.inner.height, 7);
@@ -2986,7 +2996,7 @@ mod tests {
             );
             open_light_color_picker(&mut editor);
             let check = |editor: &DeviceEditor, footer: &str| {
-                let area = crate::ui::device_overlay_area(editor, width, height);
+                let area = crate::ui::device_overlay_area(editor, &state(), width, height);
                 let layout = ColorPickerLayout::new(area);
                 assert!(layout.modal.bottom() <= area.height);
                 let buffer = render_with_device_buffer(&state(), editor, width, height);

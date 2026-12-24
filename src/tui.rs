@@ -887,7 +887,7 @@ impl EventLoop {
         if width < ui::MIN_TERMINAL_WIDTH || height < ui::MIN_TERMINAL_HEIGHT {
             return false;
         }
-        let overlay_area = ui::device_overlay_area(active, width, height);
+        let overlay_area = ui::device_overlay_area(active, state, width, height);
         let outcome = active.handle_picker_mouse(mouse, overlay_area);
         let close = handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
         if close {
@@ -2004,7 +2004,8 @@ mod tests {
             panic!("expected device overlay");
         };
         let (width, height) = events.terminal_size;
-        let area = ui::device_overlay_area(editor, width, height);
+        let state = state();
+        let area = ui::device_overlay_area(editor, &state, width, height);
         crate::color_picker::ColorPickerLayout::new(area)
     }
 

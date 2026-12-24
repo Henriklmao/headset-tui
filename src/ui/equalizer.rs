@@ -596,6 +596,11 @@ fn compact_param_band_row(
 /// Note shown in the equalizer hub because the device cannot report its mode.
 pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
 
+/// Whether the hub note is shown; a message/error replaces the note.
+pub(super) fn equalizer_hub_shows_note(has_message: bool) -> bool {
+    !has_message
+}
+
 /// Dynamic footer hints for the equalizer hub.
 pub(super) fn hub_footer_hints() -> Vec<FooterHint> {
     vec![
@@ -733,15 +738,16 @@ pub(super) fn equalizer_hub_lines(
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
     let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
     let muted = theme.muted();
-    let rendered_note: Vec<Line<'static>> =
-        if rendered_messages.is_empty() && note_lines.len() <= remaining_rows {
-            note_lines
-                .into_iter()
-                .map(|line| Line::from(Span::styled(line, muted)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let rendered_note: Vec<Line<'static>> = if equalizer_hub_shows_note(!message_lines.is_empty())
+        && note_lines.len() <= remaining_rows
+    {
+        note_lines
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, muted)))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     lines.extend(rendered_messages);
     lines.extend(rendered_note);
@@ -1310,6 +1316,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn equalizer_hub_message_hides_note_without_extra_blank_rows() {
+        fn modal_height(buffer: &ratatui::buffer::Buffer) -> u16 {
+            let (x, top) = find_text(buffer, "┌ Device controls").expect("modal top border");
+            let bottom = (top..buffer.area().height)
+                .find(|&y| buffer[(x, y)].symbol() == "└")
+                .expect("modal bottom border");
+            bottom - top + 1
+        }
+
+        let mut editor = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        let without_message = render_with_device_buffer(&state(), &editor, 40, 24);
+        let without_text = buffer_to_string(&without_message);
+        assert_eq!(modal_height(&without_message), 11, "{without_text}");
+        assert!(
+            crate::ui::tests::compact_text(&without_text)
+                .contains(&crate::ui::tests::compact_text(EQUALIZER_HUB_NOTE)),
+            "{without_text}"
+        );
+
+        editor.message = Some("write failed".to_string());
+        let with_message = render_with_device_buffer(&state(), &editor, 40, 24);
+        let with_text = buffer_to_string(&with_message);
+        assert_eq!(
+            modal_height(&with_message),
+            10,
+            "message hidden note rows must not inflate modal height:\n{with_text}"
+        );
+        assert!(with_text.contains("write failed"), "{with_text}");
+        assert!(
+            !crate::ui::tests::compact_text(&with_text)
+                .contains(&crate::ui::tests::compact_text(EQUALIZER_HUB_NOTE)),
+            "{with_text}"
+        );
     }
 
     #[test]
