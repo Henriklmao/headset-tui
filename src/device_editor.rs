@@ -2348,11 +2348,16 @@ impl DeviceEditor {
 
     /// Route a terminal mouse event to the open light color picker.
     ///
-    /// `area` is the popup layout area in terminal coordinates. Hover updates
-    /// the highlighted swatch without writing; a left click selects and
-    /// applies the swatch through the same outcome path as Enter/Space.
+    /// `area` is the popup layout area in terminal coordinates. In grid mode,
+    /// hover updates the highlighted swatch without writing and a left click
+    /// selects and applies the swatch through the same outcome path as
+    /// Enter/Space. Hex mode ignores mouse events so the buffer and highlight
+    /// cannot desync.
     pub(crate) fn handle_picker_mouse(&mut self, mouse: MouseEvent, area: Rect) -> DeviceOutcome {
-        if !self.is_color_picker_open() {
+        let Some(picker) = self.color_picker.as_ref() else {
+            return DeviceOutcome::Continue;
+        };
+        if picker.is_hex_mode() {
             return DeviceOutcome::Continue;
         }
         let layout = ColorPickerLayout::new(area);
@@ -4549,6 +4554,42 @@ mod tests {
             editor.color_picker().unwrap().highlighted_color(),
             Rgb::new(255, 128, 0)
         );
+    }
+
+    #[test]
+    fn picker_hex_mode_ignores_mouse_hover_and_left_click() {
+        let mut editor = light_color_editor();
+        open_picker(&mut editor);
+        editor.handle_key(press(KeyCode::Tab));
+        for character in ['1', '2', '3'] {
+            editor.handle_key(press(KeyCode::Char(character)));
+        }
+        let area = Rect::new(0, 0, 40, 12);
+        let layout = ColorPickerLayout::new(area);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+        ] {
+            let mouse = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(
+                editor.handle_picker_mouse(mouse, area),
+                DeviceOutcome::Continue,
+                "{kind:?}"
+            );
+            assert!(editor.is_color_picker_open());
+            let picker = editor.color_picker().unwrap();
+            assert!(picker.is_hex_mode());
+            assert_eq!(picker.hex_buffer(), "123");
+            assert_eq!(picker.hex_preview(), None);
+            assert_eq!((picker.row(), picker.col()), (0, 7));
+        }
     }
 
     #[test]

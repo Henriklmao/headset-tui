@@ -2024,6 +2024,58 @@ mod tests {
     }
 
     #[test]
+    fn picker_hex_mode_ignores_mouse_hover_and_click() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mut keys = KeyConfig::default();
+        let mut state = state();
+        state.capabilities = vec!["light color".to_string()];
+        let mut headset = MockHeadset::available();
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = picker_overlay(None);
+        assert!(!events.handle_key(
+            Some(key(KeyCode::Tab)),
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+        let layout = picker_layout(&events);
+        let column = layout.grid_x + 1;
+        let row = layout.grid_y + 2;
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+        ] {
+            assert!(!events.handle_mouse(
+                mouse_event(kind, column, row),
+                &mut state,
+                &mut headset,
+                &paths,
+                &mut device_states,
+            ));
+        }
+        assert!(headset.light_color_calls.borrow().is_empty());
+        assert!(state.device_state.light_color.is_none());
+        assert!(!state.lights_on);
+        let Overlay::Device(editor) = &events.overlay else {
+            panic!("expected device overlay");
+        };
+        assert!(editor.is_color_picker_open());
+        let picker = editor.color_picker().unwrap();
+        assert!(picker.is_hex_mode());
+        assert_eq!(picker.hex_buffer(), "ffffff");
+        assert_eq!(
+            picker.highlighted_color(),
+            crate::headset::Rgb::new(255, 255, 255)
+        );
+    }
+
+    #[test]
     fn picker_mouse_tracks_state_dependent_footer_geometry() {
         use crossterm::event::MouseEventKind;
 
