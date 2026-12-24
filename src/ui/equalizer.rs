@@ -710,6 +710,14 @@ pub(super) fn equalizer_hub_lines(
         }
     }
 
+    let profile_count = editor.profile_count();
+    if profile_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("Saved profiles: {profile_count}"),
+            theme.muted(),
+        )));
+    }
+
     let mut hint_lines: Vec<Line<'static>> = wrap_message(EQUALIZER_HUB_HINT, inner_width)
         .into_iter()
         .map(|line| Line::from(Span::styled(line, hint_style)))
@@ -1277,6 +1285,53 @@ mod tests {
         assert_wrapped_text(&rendered, LONG_ERROR);
         assert!(
             rendered.contains("Esc back") || rendered.contains("Esc"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn equalizer_hub_shows_saved_profile_count_for_the_active_device() {
+        let mut editor = hub_editor(Some(crate::equalizer::EqualizerMode::Custom));
+        let rendered = render_with_device(&state(), &editor, WIDTH, HEIGHT);
+        assert!(!rendered.contains("Saved profiles"), "{rendered}");
+
+        let mut profiles = crate::eq_profiles::EqProfiles::default();
+        profiles.insert(
+            "unknown",
+            "Bass".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles.insert(
+            "unknown",
+            "Vocal".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        profiles.insert(
+            "f00b:a00c",
+            "Other".to_string(),
+            crate::eq_profiles::EqProfile::Custom(vec![0.0; 3]),
+        );
+        editor.set_profiles("unknown", profiles);
+        assert_eq!(editor.profile_count(), 2);
+
+        let buffer = render_with_device_buffer(&state(), &editor, WIDTH, HEIGHT);
+        let rendered = buffer_to_string(&buffer);
+        assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
+        assert!(!rendered.contains("Other"), "{rendered}");
+        assert_cell_style(&buffer, "Saved profiles: 2", theme().muted());
+
+        let rendered = render_with_device(&state(), &editor, 40, 12);
+        assert_eq!(rendered.lines().count(), 12);
+        assert!(
+            rendered.lines().all(|line| line.chars().count() <= 40),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Saved profiles: 2"), "{rendered}");
+        assert!(rendered.contains("* Custom: 3 bands"), "{rendered}");
+        assert!(
+            crate::ui::tests::compact_text(&rendered).contains(&crate::ui::tests::compact_text(
+                "↑/↓ select • Enter/Space choose • Esc back"
+            )),
             "{rendered}"
         );
     }
