@@ -701,6 +701,120 @@ fn list_eq_profiles_unparseable_file_warns_and_succeeds_empty() {
 
 // --- --eq-profile ---------------------------------------------------------
 
+#[cfg(unix)]
+#[test]
+fn list_eq_profiles_probes_device_in_test_mode_without_device_flag() {
+    let fake = FakeHeadset::new(EQ_STATUS_JSON);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        CUSTOM_PROFILES,
+    );
+
+    let output = fake.run(home.path(), &["--list-eq-profiles", "--test"]);
+
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Bass\tcustom\t3 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(fake.invocations(), vec!["--test-device -o json"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn list_eq_profiles_does_not_probe_when_device_is_configured_or_given() {
+    let fake = FakeHeadset::new(EQ_STATUS_JSON);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/config.toml",
+        "device = \"f00b:a00c\"\n",
+    );
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.toml",
+        CUSTOM_PROFILES,
+    );
+
+    let output = fake.run(home.path(), &["--list-eq-profiles"]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Bass\tcustom\t3 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert!(
+        !fake.log_exists(),
+        "configured device must not start headsetcontrol"
+    );
+
+    let output = fake.run(
+        home.path(),
+        &["--list-eq-profiles", "--device", "f00b:a00c"],
+    );
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Bass\tcustom\t3 bands\n");
+    assert!(
+        !fake.log_exists(),
+        "explicit --device must not start headsetcontrol"
+    );
+}
+
+#[test]
+fn list_eq_profiles_falls_back_to_unknown_when_probe_fails() {
+    let home = temp_dir();
+    let profiles = r#"
+[devices."unknown".profiles.Fallback]
+kind = "custom"
+bands = [1.0]
+"#;
+    write_home_file(home.path(), ".config/headset-tui/profiles.toml", profiles);
+    let output = run_profiles_list(home.path(), &["--list-eq-profiles"]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Fallback\tcustom\t1 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        profiles,
+    );
+    let output = run_profiles_list(home.path(), &["--list-eq-profiles", "--test"]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Fallback\tcustom\t1 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+}
+
+#[cfg(unix)]
+#[test]
+fn list_eq_profiles_falls_back_to_unknown_when_status_has_no_usb_id() {
+    let status_without_id = r#"{
+      "devices": [
+        {
+          "status": "success",
+          "product": "Test Device",
+          "capabilities_str": ["sidetone"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 42}
+        }
+      ]
+    }"#;
+    let fake = FakeHeadset::new(status_without_id);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        r#"
+[devices."unknown".profiles.Fallback]
+kind = "custom"
+bands = [1.0]
+"#,
+    );
+
+    let output = fake.run(home.path(), &["--list-eq-profiles", "--test"]);
+
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Fallback\tcustom\t1 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(fake.invocations(), vec!["--test-device -o json"]);
+}
+
 const CUSTOM_PROFILES: &str = r#"
 [devices."f00b:a00c".profiles.Bass]
 kind = "custom"

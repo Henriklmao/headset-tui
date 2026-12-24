@@ -207,18 +207,45 @@ fn print_profile_warnings(warnings: &[String]) {
     }
 }
 
+/// Resolve the device key used to look up profiles for `--list-eq-profiles`.
+///
+/// An explicit `--device` or `config.toml` device is used directly without
+/// contacting HeadsetControl. Otherwise the headset status is probed for its
+/// reported USB ID; probing or status failures, and statuses without a USB
+/// ID, fall back to `unknown`.
+fn resolve_profile_device_key(
+    mode: Mode,
+    device: Option<DeviceId>,
+    config: &config::Config,
+) -> String {
+    let resolved = config::resolve_device(device, config);
+    if resolved.is_some() {
+        return app::device_key(resolved);
+    }
+
+    let status = HeadsetControl::resolve(mode, None).and_then(|(headset, initial_status)| {
+        match initial_status {
+            Some(status) => Ok(status),
+            None => headset.status(),
+        }
+    });
+
+    match status {
+        Ok(status) => app::device_key(status.device_id),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
 /// One `--list-eq-profiles` run: list saved profiles for the selected device.
 ///
-/// The device key comes from `--device` or `config.toml` (falling back to
-/// `unknown`), matching how profiles are keyed; no headset is contacted and
-/// the profiles file is only read.
+/// The profiles file is only read. See [`resolve_profile_device_key`] for how
+/// the device key is determined.
 fn list_eq_profiles(
     mode: Mode,
     device: Option<DeviceId>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load(mode);
-    let resolved = config::resolve_device(device, &config);
-    let key = app::device_key(resolved);
+    let key = resolve_profile_device_key(mode, device, &config);
     let loaded = eq_profiles::load(&config::profiles_path(mode));
     print_profile_warnings(&loaded.warnings);
 
