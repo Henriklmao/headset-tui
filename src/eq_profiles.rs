@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 macro_rules! fn_table { ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => { $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )* }; }
 macro_rules! bail { ($($cond:expr => $msg:expr);+ $(;)?) => { $(if $cond { return Err($msg); })+ }; }
+macro_rules! skip { ($w:expr; $($msg:expr);+ $(;)?) => {{ $($w.push($msg);)+ continue; }}; }
+macro_rules! skip_entry { ($w:expr; $device:expr; $name:expr; $reason:expr) => { skip!($w; format!("Profiles: skipped {:?}/{:?}: {}", $device, $name, $reason)) }; }
+macro_rules! fail { ($loaded:expr; $($msg:expr);+ $(;)?) => { return LoadedProfiles::invalid($loaded, vec![$($msg),+]) }; }
+macro_rules! table_or { ($w:expr; $v:expr; $msg:expr $(;)?) => { match $v.as_table() { Some(t) => t, None => skip!($w; $msg) } }; }
+macro_rules! struct_lit { ($name:ident; $($field:ident: $value:expr);+ $(;)?) => { $name { $($field: $value),+ } }; }
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const MAX_PROFILE_NAME_CHARS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +59,7 @@ impl EqProfiles {
 }
 fn_table! {
     fn named(name: &str, reason: impl std::fmt::Display) -> String { format!("Profile \"{name}\": {reason}") }
+    fn sanitize(text: &str) -> String { text.escape_debug().to_string() }
     pub fn validate_profile_name(input: &str) -> Result<String, String> {
         let name = input.trim();
         bail!(input.chars().any(char::is_control) => "Profile name cannot contain control characters".to_string());
@@ -96,149 +102,72 @@ fn validate_profile_shape(profile: &EqProfile) -> Result<(), String> {
     }
     Ok(())
 }
-/// Result of loading the profiles file, including whether it is safe to write.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProfiles {
     pub profiles: EqProfiles,
     pub warnings: Vec<String>,
-    /// `true` only when the file is missing or was read and parsed cleanly.
     pub writable: bool,
 }
-
 impl LoadedProfiles {
-    fn clean(profiles: EqProfiles) -> Self {
-        Self {
-            profiles,
-            warnings: Vec::new(),
-            writable: true,
-        }
-    }
-
-    fn invalid(profiles: EqProfiles, warnings: Vec<String>) -> Self {
-        Self {
-            profiles,
-            writable: warnings.is_empty(),
-            warnings,
-        }
+    fn_table! {
+        fn clean(profiles: EqProfiles) -> Self { struct_lit!(LoadedProfiles; profiles: profiles; warnings: Vec::new(); writable: true) }
+        fn invalid(profiles: EqProfiles, warnings: Vec<String>) -> Self { struct_lit!(LoadedProfiles; profiles: profiles; writable: warnings.is_empty(); warnings: warnings) }
     }
 }
-
-/// Load profiles from `path`, tolerating missing, corrupt and invalid entries.
-///
-/// Returns the valid profiles, one warning per skipped entry or file problem,
-/// and whether the file is safe to overwrite. A missing or empty file produces
-/// an empty store without warnings and remains writable; any warning marks
-/// the load non-writable so existing user data is never discarded.
 pub fn load(path: &Path) -> LoadedProfiles {
     match fs::read_to_string(path) {
         Ok(content) => parse(&content),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            LoadedProfiles::clean(EqProfiles::default())
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LoadedProfiles::clean(Default::default()),
         Err(err) => {
+            let target = sanitize(&path.display().to_string());
             let detail = sanitize(&err.to_string());
-            LoadedProfiles::invalid(
-                EqProfiles::default(),
-                vec![format!(
-                    "Could not read profiles {}: {detail}",
-                    sanitize(&path.display().to_string())
-                )],
-            )
+            fail!(EqProfiles::default(); format!("Could not read profiles {target}: {detail}"));
         }
     }
 }
-
-fn sanitize(text: &str) -> String {
-    text.escape_debug().to_string()
-}
-
-/// Parse profile TOML text tolerantly, one profile entry at a time.
 pub fn parse(content: &str) -> LoadedProfiles {
     if content.trim().is_empty() {
         return LoadedProfiles::clean(EqProfiles::default());
     }
-
     let mut loaded = EqProfiles::default();
     let mut warnings = Vec::new();
-    let table: toml::Table = match content.parse() {
+    let parsed = content.parse::<toml::Table>();
+    let table = match parsed.map_err(|e| sanitize(&e.to_string())) {
         Ok(table) => table,
-        Err(err) => {
-            warnings.push(format!(
-                "Could not parse profiles file: {}",
-                sanitize(&err.to_string())
-            ));
-            return LoadedProfiles::invalid(loaded, warnings);
-        }
+        Err(detail) => fail!(loaded; format!("Could not parse profiles file: {detail}")),
     };
-
-    let Some(devices_value) = table.get("devices") else {
-        warnings.push("Profiles: missing 'devices' table; skipped".to_string());
-        return LoadedProfiles::invalid(loaded, warnings);
+    let Some(devices) = table.get("devices") else {
+        fail!(loaded; "Profiles: missing 'devices' table; skipped".to_string());
     };
-    let Some(devices) = devices_value.as_table() else {
-        warnings.push("Profiles: 'devices' must be a table; skipped".to_string());
-        return LoadedProfiles::invalid(loaded, warnings);
+    let Some(devices) = devices.as_table() else {
+        fail!(loaded; "Profiles: 'devices' must be a table; skipped".to_string());
     };
-
     for (device_key, device_value) in devices {
-        let Some(device_table) = device_value.as_table() else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} must be a table; skipped"
-            ));
-            continue;
-        };
+        let device_table = table_or!(warnings; device_value; format!("Profiles: device {device_key:?} must be a table; skipped"));
         let Some(profiles_value) = device_table.get("profiles") else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} has no profiles table; skipped"
-            ));
-            continue;
+            skip!(warnings; format!("Profiles: device {device_key:?} has no profiles table; skipped"));
         };
-        let Some(profile_table) = profiles_value.as_table() else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} profiles must be a table; skipped"
-            ));
-            continue;
-        };
-
+        let profile_table = table_or!(warnings; profiles_value; format!("Profiles: device {device_key:?} profiles must be a table; skipped"));
         for (name, value) in profile_table {
             let normalized = match validate_profile_name(name) {
                 Ok(normalized) => normalized,
-                Err(reason) => {
-                    warnings.push(format!(
-                        "Profiles: skipped {device_key:?}/{name:?}: {reason}"
-                    ));
-                    continue;
-                }
+                Err(reason) => skip_entry!(warnings; device_key; name; reason),
             };
             if normalized != *name {
-                warnings.push(format!(
-                    "Profiles: skipped {device_key:?}/{name:?}: profile name has surrounding whitespace"
-                ));
-                continue;
+                skip_entry!(warnings; device_key; name; "profile name has surrounding whitespace");
             }
             let profile = match value.clone().try_into::<EqProfile>() {
                 Ok(profile) => profile,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Profiles: skipped {device_key:?}/{name:?}: {}",
-                        sanitize(&err.to_string())
-                    ));
-                    continue;
-                }
+                Err(err) => skip_entry!(warnings; device_key; name; sanitize(&err.to_string())),
             };
             if let Err(reason) = validate_profile_shape(&profile) {
-                warnings.push(format!(
-                    "Profiles: skipped {device_key:?}/{name:?}: {reason}"
-                ));
-                continue;
+                skip_entry!(warnings; device_key; name; reason);
             }
             loaded.insert(device_key, name.clone(), profile);
         }
     }
-
     LoadedProfiles::invalid(loaded, warnings)
 }
-
 fn temp_path_for(parent: &Path, file_name: &std::ffi::OsStr, counter: u64) -> PathBuf {
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(file_name);
