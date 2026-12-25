@@ -27,6 +27,19 @@ pub enum EditorOutcome {
     Cancel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct EditState {
+    active: bool,
+    fresh: bool,
+    buffer: String,
+}
+
+#[derive(Clone, Copy)]
+enum EditKind {
+    Sidetone,
+    Presets,
+}
+
 /// State of the modal configuration form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigEditor {
@@ -34,15 +47,7 @@ pub struct ConfigEditor {
     /// Configuration loaded when the editor opened, used for dirty tracking.
     pub original: Config,
     selected: usize,
-    editing_sidetone: bool,
-    sidetone_buffer: String,
-    /// True when the buffer was prefilled with Enter and the next digit should
-    /// replace it instead of appending.
-    sidetone_fresh: bool,
-    editing_presets: bool,
-    presets_buffer: String,
-    /// True when Enter prefilled the buffer and the next digit should replace it.
-    presets_fresh: bool,
+    edits: [EditState; 2],
     capturing_key: Option<KeyField>,
     pub message: Option<String>,
 }
@@ -67,12 +72,7 @@ impl ConfigEditor {
             config,
             original,
             selected: 0,
-            editing_sidetone: false,
-            sidetone_buffer: String::new(),
-            sidetone_fresh: false,
-            editing_presets: false,
-            presets_buffer: String::new(),
-            presets_fresh: false,
+            edits: [EditState::default(), EditState::default()],
             capturing_key: None,
             message,
         }
@@ -81,10 +81,10 @@ impl ConfigEditor {
     getters! {
         pub fn selected(&self) -> usize = |this| this.selected;
         pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
-        pub fn is_editing_sidetone(&self) -> bool = |this| this.editing_sidetone;
-        pub fn sidetone_buffer(&self) -> &str = |this| &this.sidetone_buffer;
-        pub fn is_editing_presets(&self) -> bool = |this| this.editing_presets;
-        pub fn presets_buffer(&self) -> &str = |this| &this.presets_buffer;
+        pub fn is_editing_sidetone(&self) -> bool = |this| this.edits[0].active;
+        pub fn sidetone_buffer(&self) -> &str = |this| &this.edits[0].buffer;
+        pub fn is_editing_presets(&self) -> bool = |this| this.edits[1].active;
+        pub fn presets_buffer(&self) -> &str = |this| &this.edits[1].buffer;
         pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key;
         pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
     }
@@ -114,12 +114,12 @@ impl ConfigEditor {
     /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
         match (
-            self.editing_sidetone,
-            self.editing_presets,
+            self.edits[0].active,
+            self.edits[1].active,
             self.capturing_key.is_some(),
         ) {
-            (true, _, _) => return self.handle_sidetone_edit(key),
-            (_, true, _) => return self.handle_presets_edit(key),
+            (true, _, _) => return self.handle_edit(key, EditKind::Sidetone),
+            (_, true, _) => return self.handle_edit(key, EditKind::Presets),
             (_, _, true) => return self.handle_capture(key),
             _ => {}
         }
@@ -149,13 +149,12 @@ impl ConfigEditor {
 
     fn activate(&mut self) -> EditorOutcome {
         match self.selected_row() {
-            Row::DefaultSidetone => self.begin_sidetone_edit(),
-            Row::Presets => self.begin_presets_edit(),
+            Row::DefaultSidetone => self.begin(0, self.config.default_sidetone.to_string(), true),
+            Row::Presets => self.begin(1, format_presets(&self.config.presets), true),
             Row::Key(field) => self.begin_capture(field),
-            Row::Save => return self.save(),
-            Row::Cancel => return EditorOutcome::Cancel,
+            Row::Save => self.save(),
+            Row::Cancel => EditorOutcome::Cancel,
         }
-        EditorOutcome::Continue
     }
 
     fn save(&mut self) -> EditorOutcome {
@@ -166,53 +165,36 @@ impl ConfigEditor {
         EditorOutcome::Save(self.config.clone())
     }
 
-    fn type_character(&mut self, character: char) {
+    fn begin(&mut self, idx: usize, buffer: String, fresh: bool) -> EditorOutcome {
+        let state = &mut self.edits[idx];
+        state.active = true;
+        state.fresh = fresh;
+        state.buffer = buffer;
+        self.message = None;
+        EditorOutcome::Continue
+    }
+
+    fn start_char(&mut self, idx: usize, character: char) -> EditorOutcome {
+        self.begin(idx, character.to_string(), false)
+    }
+
+    fn type_character(&mut self, character: char) -> EditorOutcome {
         match self.selected_row() {
-            Row::DefaultSidetone => {
-                if character.is_ascii_digit() {
-                    self.editing_sidetone = true;
-                    self.sidetone_buffer = character.to_string();
-                    self.sidetone_fresh = false;
-                    self.message = None;
-                }
-            }
-            Row::Presets => {
-                if character.is_ascii_digit() {
-                    self.editing_presets = true;
-                    self.presets_buffer = character.to_string();
-                    self.presets_fresh = false;
-                    self.message = None;
-                }
-            }
+            Row::DefaultSidetone if character.is_ascii_digit() => self.start_char(0, character),
+            Row::Presets if character.is_ascii_digit() => self.start_char(1, character),
             Row::Key(field) => {
-                let key = KeyBinding::from_char(character);
-                self.bind_key(field, key);
+                self.bind_key(field, KeyBinding::from_char(character));
+                EditorOutcome::Continue
             }
-            // Save and Cancel are activated by Enter or Space in `handle_key`;
-            // other characters are ignored here.
-            Row::Save | Row::Cancel => {}
+            _ => EditorOutcome::Continue,
         }
     }
 
-    fn begin_sidetone_edit(&mut self) {
-        self.editing_sidetone = true;
-        self.sidetone_buffer = self.config.default_sidetone.to_string();
-        // Let the first typed digit replace the prefilled value.
-        self.sidetone_fresh = true;
-        self.message = None;
-    }
-
-    fn begin_presets_edit(&mut self) {
-        self.editing_presets = true;
-        self.presets_buffer = format_presets(&self.config.presets);
-        self.presets_fresh = true;
-        self.message = None;
-    }
-
-    fn begin_capture(&mut self, field: KeyField) {
+    fn begin_capture(&mut self, field: KeyField) -> EditorOutcome {
         self.capturing_key = Some(field);
-        self.editing_sidetone = false;
+        self.edits[0].active = false;
         self.message = None;
+        EditorOutcome::Continue
     }
 
     /// Bind `key` to `field`, swapping with another field when needed.
@@ -254,143 +236,80 @@ impl ConfigEditor {
         EditorOutcome::Continue
     }
 
-    fn handle_sidetone_edit(&mut self, key: KeyEvent) -> EditorOutcome {
-        match key.code {
-            KeyCode::Char(character) if character.is_ascii_digit() => {
-                let buffer = if self.sidetone_fresh {
-                    self.sidetone_fresh = false;
-                    String::new()
-                } else {
-                    self.sidetone_buffer.clone()
-                };
-
-                let candidate = format!("{buffer}{character}");
-                match candidate.parse::<u16>() {
-                    Ok(value) if value <= u16::from(SIDETONE_MAX) => {
-                        self.sidetone_buffer = candidate;
-                        self.message = None;
-                    }
-                    _ => {
-                        self.message =
-                            Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
-                    }
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Backspace => {
-                self.sidetone_buffer.pop();
-                self.sidetone_fresh = false;
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Enter => {
-                if self.commit_sidetone() {
-                    self.step(1);
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Esc => {
-                self.editing_sidetone = false;
-                self.sidetone_fresh = false;
-                self.sidetone_buffer.clear();
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::F(2) => {
-                if self.commit_sidetone() {
-                    self.save()
-                } else {
-                    EditorOutcome::Continue
-                }
-            }
-            _ => EditorOutcome::Continue,
-        }
-    }
-
-    fn handle_presets_edit(&mut self, key: KeyEvent) -> EditorOutcome {
-        if key.kind == KeyEventKind::Release {
+    fn handle_edit(&mut self, key: KeyEvent, kind: EditKind) -> EditorOutcome {
+        if matches!(kind, EditKind::Presets) && key.kind == KeyEventKind::Release {
             return EditorOutcome::Continue;
         }
-
         match key.code {
-            KeyCode::Char(character)
-                if character.is_ascii_digit() || character == ',' || character == ' ' =>
-            {
-                if self.presets_fresh {
-                    if !character.is_ascii_digit() {
-                        return EditorOutcome::Continue;
-                    }
-                    self.presets_fresh = false;
-                    self.presets_buffer.clear();
-                }
-                self.presets_buffer.push(character);
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Backspace => {
-                self.presets_buffer.pop();
-                self.presets_fresh = false;
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Enter => {
-                if self.commit_presets() {
-                    self.step(1);
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Esc => {
-                self.editing_presets = false;
-                self.presets_fresh = false;
-                self.presets_buffer.clear();
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::F(2) => {
-                if self.commit_presets() {
-                    self.save()
-                } else {
-                    EditorOutcome::Continue
-                }
-            }
-            _ => EditorOutcome::Continue,
+            KeyCode::Char(character) => self.edit_char(kind, character),
+            KeyCode::Backspace => self.edit_release(kind, false),
+            KeyCode::Esc => self.edit_release(kind, true),
+            KeyCode::Enter if self.commit_edit(kind) => return self.step(1),
+            KeyCode::F(2) if self.commit_edit(kind) => return self.save(),
+            _ => {}
+        }
+        EditorOutcome::Continue
+    }
+
+    fn edit_char(&mut self, kind: EditKind, character: char) {
+        let digit = character.is_ascii_digit();
+        let presets = matches!(kind, EditKind::Presets);
+        if !digit && (!presets || self.edits[1].fresh || !matches!(character, ',' | ' ')) {
+            return;
+        }
+        let state = &mut self.edits[kind as usize];
+        if state.fresh {
+            state.fresh = false;
+            state.buffer.clear();
+        }
+        if presets {
+            state.buffer.push(character);
+            self.message = None;
+            return;
+        }
+        let candidate = format!("{}{}", state.buffer, character);
+        let parsed = candidate.parse::<u16>();
+        if parsed.is_ok_and(|v| v <= u16::from(SIDETONE_MAX)) {
+            state.buffer = candidate;
+            self.message = None;
+        } else {
+            self.message = Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
         }
     }
 
-    /// Validate and store the preset edit buffer. Returns whether it was
-    /// committed.
-    fn commit_presets(&mut self) -> bool {
-        match parse_presets(&self.presets_buffer) {
-            Ok(presets) => {
-                self.config.presets = presets;
-                self.editing_presets = false;
-                self.presets_fresh = false;
-                self.message = None;
-                true
-            }
-            Err(message) => {
-                self.message = Some(message.to_string());
-                false
-            }
+    fn edit_release(&mut self, kind: EditKind, cancel: bool) {
+        let state = &mut self.edits[kind as usize];
+        if cancel {
+            state.active = false;
+            state.buffer.clear();
+        } else {
+            state.buffer.pop();
         }
+        state.fresh = false;
+        self.message = None;
     }
 
-    /// Validate and store the sidetone edit buffer. Returns whether it was
-    /// committed.
-    fn commit_sidetone(&mut self) -> bool {
-        match self.sidetone_buffer.parse::<u16>() {
-            Ok(value) if value <= u16::from(SIDETONE_MAX) => {
-                self.config.default_sidetone = value as u8;
-                self.editing_sidetone = false;
-                self.sidetone_fresh = false;
-                self.message = None;
-                true
-            }
-            _ => {
+    fn commit_edit(&mut self, kind: EditKind) -> bool {
+        if matches!(kind, EditKind::Sidetone) {
+            let parsed = self.edits[0].buffer.parse::<u16>().ok();
+            let Some(value) = parsed.filter(|v| *v <= u16::from(SIDETONE_MAX)) else {
                 self.message = Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
-                false
+                return false;
+            };
+            self.config.default_sidetone = value as u8;
+        } else {
+            match parse_presets(&self.edits[1].buffer) {
+                Ok(presets) => self.config.presets = presets,
+                Err(message) => {
+                    self.message = Some(message.to_string());
+                    return false;
+                }
             }
         }
+        self.edits[kind as usize].active = false;
+        self.edits[kind as usize].fresh = false;
+        self.message = None;
+        true
     }
 }
 
