@@ -368,12 +368,6 @@ impl FooterHint {
     }
 }
 
-impl FooterLine {
-    fn from_muted_text(text: String) -> Self {
-        Self::from_spans(spans!(text => Label))
-    }
-}
-
 fn pack_footer_hints(
     hints: &[&FooterHint],
     width: usize,
@@ -382,52 +376,34 @@ fn pack_footer_hints(
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for hint in hints {
-        let wrapped: Vec<String> = wrap_message(hint.text.trim(), width)
+        let mut wrapped: Vec<String> = wrap_message(hint.text.trim(), width)
             .into_iter()
             .map(|line| line.trim().to_string())
             .filter(|line| !line.is_empty())
             .collect();
-        if wrapped.is_empty() {
-            continue;
-        }
+        when!(wrapped.is_empty() => continue);
         if wrapped.len() == 1 {
             let text = &wrapped[0];
-            if current.is_empty() {
-                current.push_str(text);
-            } else {
+            if !current.is_empty() {
                 let candidate = format!("{current} • {text}");
-                if candidate.chars().count() <= width {
-                    current = candidate;
-                } else {
-                    lines.push(std::mem::take(&mut current));
-                    current.push_str(text);
-                }
+                when!(candidate.chars().count() <= width => { current = candidate; continue; });
+                lines.push(std::mem::take(&mut current));
             }
+            current.push_str(text);
             continue;
         }
-
-        // A hint longer than a row wraps via word wrapping on its own clean
-        // rows; no separator is inserted inside it, and its final row stays
-        // open for a following hint.
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-        }
-        let last_index = wrapped.len() - 1;
-        for (index, line) in wrapped.into_iter().enumerate() {
-            if index == last_index {
-                current = line;
-            } else {
-                lines.push(line);
-            }
-        }
+        when!(!current.is_empty() => lines.push(std::mem::take(&mut current)));
+        current = wrapped.pop().expect("wrapped is not empty");
+        lines.extend(wrapped);
     }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.len() > max_lines {
-        return None;
-    }
-    Some(lines.into_iter().map(FooterLine::from_muted_text).collect())
+    when!(!current.is_empty() => lines.push(current));
+    when!(lines.len() > max_lines => return None);
+    Some(
+        lines
+            .into_iter()
+            .map(|text| FooterLine::from_spans(spans!(text => Label)))
+            .collect(),
+    )
 }
 
 /// Build centered dynamic footer rows from prioritized hints within
@@ -440,30 +416,25 @@ pub(super) fn build_dynamic_footer_lines(
     width: usize,
     max_lines: usize,
 ) -> Vec<FooterLine> {
-    if width == 0 || max_lines == 0 || hints.is_empty() {
-        return Vec::new();
-    }
-
+    when!(width == 0 || max_lines == 0 || hints.is_empty() => return Vec::new());
     let mut selected: Vec<&FooterHint> = hints.iter().collect();
     loop {
         if let Some(lines) = pack_footer_hints(&selected, width, max_lines) {
             return lines;
         }
-        if let Some(position) = selected.iter().rposition(|hint| !hint.essential) {
-            selected.remove(position);
-            continue;
-        }
-        let mut lines = pack_footer_hints(&selected, width, usize::MAX).unwrap_or_default();
-        lines.truncate(max_lines);
-        return lines;
+        let Some(position) = selected.iter().rposition(|hint| !hint.essential) else {
+            let mut lines = pack_footer_hints(&selected, width, usize::MAX).unwrap_or_default();
+            lines.truncate(max_lines);
+            return lines;
+        };
+        selected.remove(position);
     }
 }
 
 /// Draw the precomputed footer rows centered below the main screen.
 pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine], theme: &Theme) {
     let text: Vec<Line> = lines.iter().map(|line| line.to_line(theme)).collect();
-    let footer = Paragraph::new(text).alignment(Alignment::Center);
-    f.render_widget(footer, area);
+    f.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
 }
 
 #[cfg(test)]
