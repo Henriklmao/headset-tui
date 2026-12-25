@@ -1,5 +1,3 @@
-//! Interactive TUI startup and event loop.
-
 use crate::app::{self, Outcome, UiState};
 use crate::cli::Mode;
 use crate::config::{self, KeyConfig};
@@ -20,10 +18,7 @@ use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-/// How often the battery is re-read while the TUI is idle.
 const STATUS_REFRESH: Duration = Duration::from_secs(2);
-
 pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = config::config_path(mode);
     let config = config::load_or_create(&config_path);
@@ -33,12 +28,11 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let device_state_path = config::device_state_path(mode);
     let profiles_path = config::profiles_path(mode);
     let explicit = config::resolve_device(device, &config);
-    let (mut headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
-    let status = initial_status.map_or_else(|| headset.status(), Ok);
+    let (mut hs, initial_status) = HeadsetControl::resolve(mode, explicit)?;
+    let status = initial_status.map_or_else(|| hs.status(), Ok);
     let reported = status.as_ref().ok().and_then(|s| s.sidetone_level);
     let saved = app::saved_level(&level_path);
     let initial = app::initial_level(reported, saved, config.default_sidetone);
-
     let mut state = UiState::new(initial, mode);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
@@ -50,48 +44,36 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         device_state: &device_state_path,
         profiles: &profiles_path,
     };
-    let (mut states, migrated) = load_device_states(&paths, &mut state);
-    apply_startup_sidetone(&headset, &mut state, &config, &paths, reported, saved);
-    if migrated && let Some(err) = save_device_states(&paths, &states) {
+    let (mut ds, migrated) = load_device_states(&paths, &mut state);
+    apply_startup_sidetone(&hs, &mut state, &config, &paths, reported, saved);
+    if migrated && let Some(err) = save_states(&paths, &ds) {
         state.last_error = Some(err);
     }
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
+    let mut term = Terminal::new(CrosstermBackend::new(out))?;
     let mut keys = config.keys.clone();
-    let result = run_app(
-        &mut terminal,
-        &mut keys,
-        &mut state,
-        &mut headset,
-        &paths,
-        &mut states,
-    );
-    let cleanup_error = restore_terminal(&mut terminal);
+    let result = run_app(&mut term, &mut keys, &mut state, &mut hs, &paths, &mut ds);
+    let cleanup_error = restore_terminal(&mut term);
     result?;
     cleanup_error.map_or(Ok(()), |err| Err(err.into()))
 }
-
+// Best-effort restore: attempt every step, keeping the first error.
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Option<io::Error> {
     let mut error = execute!(terminal.backend_mut(), DisableMouseCapture).err();
     error = error.or(disable_raw_mode().err());
     error = error.or(execute!(terminal.backend_mut(), LeaveAlternateScreen).err());
     error.or(terminal.show_cursor().err())
 }
-
-/// Cache file paths used by the interactive event loop.
 struct CachePaths<'a> {
     config: &'a Path,
     level: &'a Path,
     state: &'a Path,
-    /// Legacy lights file, read only as a fallback for older caches.
     lights: &'a Path,
     device_state: &'a Path,
     profiles: &'a Path,
 }
-
-/// Adopt or re-apply the sidetone level when the TUI starts or switches devices.
 fn apply_startup_sidetone(
     headset: &dyn Headset,
     state: &mut UiState,
@@ -109,10 +91,6 @@ fn apply_startup_sidetone(
         }
     }
 }
-
-/// Handle a device modal outcome, writing to the headset when requested.
-///
-/// Returns `true` when the modal should close.
 #[rustfmt::skip]
 fn handle_device_outcome(
     outcome: DeviceOutcome,
@@ -164,14 +142,10 @@ fn handle_device_outcome(
         DeviceOutcome::SetAncButtonModes(modes) => write!(app::write_anc_button_modes, modes, editor.anc_button_modes = modes),
     }
 }
-
-/// Scroll position of the open help overlay.
 #[derive(Default)]
 struct HelpState {
     scroll: usize,
 }
-
-/// Active modal or overlay above the main screen.
 enum Overlay {
     None,
     Help(HelpState),
@@ -179,19 +153,14 @@ enum Overlay {
     Device(Box<DeviceEditor>),
     Picker(DevicePicker),
 }
-
-/// Headset backend that can be replaced when the picker selects another device.
 trait Backend: Headset {
     fn reconnect(&mut self, mode: Mode, device: Option<DeviceId>);
 }
-
 impl Backend for HeadsetControl {
     fn reconnect(&mut self, mode: Mode, device: Option<DeviceId>) {
         *self = Self::with_device(mode, device);
     }
 }
-
-/// Mutable state of the interactive event loop.
 struct EventLoop {
     overlay: Overlay,
     theme: Theme,
@@ -201,27 +170,22 @@ struct EventLoop {
     last_refresh: Instant,
     terminal_size: (u16, u16),
 }
-
 fn load_device_states(paths: &CachePaths<'_>, state: &mut UiState) -> (app::DeviceStates, bool) {
-    let (mut states, migrated) =
-        app::load_device_states_migrating(paths.device_state, state.device_id);
-    state.lights_on = app::apply_legacy_lights(&mut states, state.device_id, paths.lights);
-    state.device_state = states.get(state.device_id).cloned().unwrap_or_default();
-    (states, migrated)
+    let (mut s, mig) = app::load_device_states_migrating(paths.device_state, state.device_id);
+    state.lights_on = app::apply_legacy_lights(&mut s, state.device_id, paths.lights);
+    state.device_state = s.get(state.device_id).cloned().unwrap_or_default();
+    (s, mig)
 }
-
-fn save_device_states(paths: &CachePaths<'_>, states: &app::DeviceStates) -> Option<String> {
+fn save_states(paths: &CachePaths<'_>, states: &app::DeviceStates) -> Option<String> {
     app::save_device_states(paths.device_state, states)
         .err()
         .map(|err| format!("could not save device state: {err}"))
 }
-
 fn help_bounds(state: &UiState, keys: &KeyConfig, (w, h): (u16, u16)) -> (usize, usize) {
     let total = ui::help_overlay_line_count(keys, &state.presets, w);
     let visible = ui::help_overlay_visible_lines(state, keys, w, h).max(1);
     (visible, total.saturating_sub(visible))
 }
-
 impl EventLoop {
     fn new(state: &UiState) -> Self {
         Self {
@@ -234,41 +198,31 @@ impl EventLoop {
             terminal_size: (120, 24),
         }
     }
-
     fn close_overlay(&mut self) {
         self.overlay = Overlay::None;
         self.last_refresh = Instant::now();
     }
-
-    /// Flush queued sidetone changes and clear the debounce bookkeeping.
     fn flush_pending(&mut self, state: &mut UiState, headset: &dyn Headset) {
         self.writer.flush(state, headset);
         self.pending_since = None;
         self.last_change = None;
     }
-
-    fn draw(&mut self, frame: &mut Frame, state: &UiState, keys: &KeyConfig) {
-        let area = frame.area();
+    fn draw(&mut self, f: &mut Frame, st: &UiState, k: &KeyConfig) {
+        let area = f.area();
         self.terminal_size = (area.width, area.height);
         if let Overlay::Help(help) = &mut self.overlay {
-            let (_, max_scroll) = help_bounds(state, keys, (area.width, area.height));
+            let (_, max_scroll) = help_bounds(st, k, (area.width, area.height));
             help.scroll = help.scroll.min(max_scroll);
         }
         let theme = &self.theme;
         match &self.overlay {
-            Overlay::None => ui::draw_with_modal(frame, state, keys, None, theme),
-            Overlay::Help(h) => {
-                ui::draw_with_help_scroll(frame, state, keys, None, h.scroll, theme)
-            }
-            Overlay::Config(e) => ui::draw_with_modal(frame, state, keys, Some(e.as_ref()), theme),
-            Overlay::Device(e) => {
-                ui::draw_with_device(frame, state, keys, None, Some(e.as_ref()), theme)
-            }
-            Overlay::Picker(p) => ui::draw_with_picker(frame, state, keys, Some(p), theme),
+            Overlay::None => ui::draw_with_modal(f, st, k, None, theme),
+            Overlay::Help(h) => ui::draw_with_help_scroll(f, st, k, None, h.scroll, theme),
+            Overlay::Config(e) => ui::draw_with_modal(f, st, k, Some(e.as_ref()), theme),
+            Overlay::Device(e) => ui::draw_with_device(f, st, k, None, Some(e.as_ref()), theme),
+            Overlay::Picker(p) => ui::draw_with_picker(f, st, k, Some(p), theme),
         }
     }
-
-    /// Process one polled key (or idle tick) and return whether to quit.
     fn handle_key<H: Backend>(
         &mut self,
         key: Option<KeyEvent>,
@@ -292,12 +246,12 @@ impl EventLoop {
                         }
                         *keys = cfg.keys.clone();
                         app::apply_saved_config(state, &cfg);
-                        self.close_overlay();
                         if changed && state.has_sidetone {
                             app::set_sidetone_level(state, &mut self.writer, cfg.default_sidetone);
                             self.flush_pending(state, &*headset);
                             remember_sidetone(state, paths);
                         }
+                        self.close_overlay();
                         return false;
                     }
                 }
@@ -326,13 +280,9 @@ impl EventLoop {
                         state.last_error = status.as_ref().err().map(|err| err.to_string());
                         app::apply_status(state, status);
                         apply_startup_sidetone(&*headset, state, &cfg, paths, rep, saved);
-                        let (states, mig) = load_device_states(paths, state);
-                        let cache_err = if mig {
-                            save_device_states(paths, &states)
-                        } else {
-                            None
-                        };
-                        *ds = states;
+                        let (s, mig) = load_device_states(paths, state);
+                        let cache_err = if mig { save_states(paths, &s) } else { None };
+                        *ds = s;
                         self.writer.sync_baseline(state.sidetone);
                         self.pending_since = None;
                         self.last_change = None;
@@ -372,7 +322,6 @@ impl EventLoop {
             }
             Overlay::None => {}
         }
-
         let action = key.map_or(Action::None, |k| input::key_to_action(k, keys));
         if action == Action::None && self.last_refresh.elapsed() >= STATUS_REFRESH {
             self.flush_pending(state, &*headset);
@@ -428,18 +377,15 @@ impl EventLoop {
         }
         if self.writer.has_pending() {
             let now = Instant::now();
-            let (first, last) = (
-                self.pending_since.unwrap_or(now),
-                self.last_change.unwrap_or(now),
-            );
+            let first = self.pending_since.unwrap_or(now);
+            let last = self.last_change.unwrap_or(now);
             if app::write_due(first, last, now) {
                 self.flush_pending(state, &*headset);
             }
         }
         false
     }
-
-    /// Process one mouse event, then run the normal idle tick fallback.
+    // Route mouse events through the idle tick so debounce and refresh keep running.
     fn handle_mouse_or_idle<H: Backend>(
         &mut self,
         mouse: MouseEvent,
@@ -452,9 +398,6 @@ impl EventLoop {
         self.handle_mouse(mouse, state, headset, paths, device_states)
             || self.handle_key(None, keys, state, headset, paths, device_states)
     }
-
-    /// Process one mouse event, routing it to the light color picker when the
-    /// device modal has the popup open.
     fn handle_mouse<H: Backend>(
         &mut self,
         mouse: MouseEvent,
@@ -478,7 +421,6 @@ impl EventLoop {
         false
     }
 }
-
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     k: &mut KeyConfig,
@@ -500,14 +442,11 @@ fn run_app(
     }
     Ok(())
 }
-
-/// Persist the level shown in the TUI and record any write error on the state.
 fn remember_sidetone(state: &mut UiState, paths: &CachePaths<'_>) {
     if let Err(err) = app::save_sidetone_state(paths.level, paths.state, state.sidetone) {
         state.last_error = Some(format!("could not save sidetone state: {err}"));
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
