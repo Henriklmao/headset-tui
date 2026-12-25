@@ -6,6 +6,7 @@ use crate::equalizer::{
     parse_equalizer_preset_curves,
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -363,18 +364,18 @@ impl<'de> serde::Deserialize<'de> for AncButtonModes {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        let value = Option::<Value>::deserialize(deserializer)?;
         let mut modes = Self::default();
 
         match value {
-            Some(serde_json::Value::Array(items)) => {
+            Some(Value::Array(items)) => {
                 for item in items {
-                    if let serde_json::Value::String(name) = item {
+                    if let Value::String(name) = item {
                         modes.enable_by_name(&name);
                     }
                 }
             }
-            Some(serde_json::Value::String(text)) => {
+            Some(Value::String(text)) => {
                 for name in text.split(',') {
                     modes.enable_by_name(name.trim());
                 }
@@ -743,76 +744,86 @@ struct HeadsetControlOutput {
 struct Device {
     product: String,
     #[serde(default)]
-    id_vendor: Option<serde_json::Value>,
+    id_vendor: Option<Value>,
     #[serde(default)]
-    id_product: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_capabilities")]
+    id_product: Option<Value>,
+    #[serde(default, deserialize_with = "de_capabilities")]
     capabilities_str: Vec<String>,
     battery: Battery,
     /// Present only on devices that can report the current sidetone level.
     #[serde(default)]
     sidetone: Option<SidetoneReading>,
-    #[serde(default, deserialize_with = "deserialize_optional_bool_flag")]
+    #[serde(default, deserialize_with = "de_bool_flag")]
     mic_muted: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_optional_bool_flag")]
+    #[serde(default, deserialize_with = "de_bool_flag")]
     mic_attached: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_optional_level")]
+    #[serde(default, deserialize_with = "de_level")]
     chatmix: Option<u8>,
-    #[serde(
-        default,
-        rename = "headset_volume",
-        deserialize_with = "deserialize_optional_volume"
-    )]
+    #[serde(default, rename = "headset_volume", deserialize_with = "de_volume")]
     volume: Option<u8>,
     #[serde(default)]
-    equalizer_presets: Option<serde_json::Value>,
+    equalizer_presets: Option<Value>,
     #[serde(
         default,
         rename = "equalizer_presets_count",
-        deserialize_with = "deserialize_optional_level"
+        deserialize_with = "de_level"
     )]
     equalizer_presets_count: Option<u8>,
     #[serde(default)]
-    equalizer: Option<serde_json::Value>,
+    equalizer: Option<Value>,
 }
 
-/// Keep the valid string entries of `capabilities_str` and ignore malformed
-/// values instead of rejecting the whole status document.
-fn deserialize_capabilities<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+macro_rules! value_deserializers {
+    ($( $name:ident($out:ty) = $parse:expr; )*) => {
+        $(
+            fn $name<'de, D>(deserializer: D) -> Result<$out, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = Option::<Value>::deserialize(deserializer)?;
+                Ok(($parse)(value.as_ref()))
+            }
+        )*
+    };
+}
 
-    Ok(match value {
-        Some(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .filter_map(|item| match item {
-                serde_json::Value::String(text) => Some(text),
-                _ => None,
-            })
+value_deserializers! {
+    de_capabilities(Vec<String>) = parse_capabilities;
+    de_bool_flag(Option<bool>) = parse_bool_flag;
+    de_level(Option<u8>) = parse_level;
+    de_volume(Option<u8>) = |value: Option<&Value>| value.and_then(Value::as_object).and_then(|object| parse_level(object.get("level")));
+    de_minutes(Option<i64>) = |value: Option<&Value>| value.and_then(json_i64);
+    de_voltage(Option<u32>) = parse_voltage;
+}
+
+fn parse_capabilities(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
             .collect(),
         _ => Vec::new(),
-    })
+    }
 }
 
-fn json_i64(value: &serde_json::Value) -> Option<i64> {
+fn json_i64(value: &Value) -> Option<i64> {
     match value {
-        serde_json::Value::Number(number) => number.as_i64().or_else(|| {
+        Value::Number(number) => number.as_i64().or_else(|| {
             number
                 .as_f64()
                 .filter(|value| value.is_finite())
                 .map(|value| value as i64)
         }),
-        serde_json::Value::String(text) => text.trim().parse::<i64>().ok(),
+        Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }
 }
 
-fn parse_bool_flag(value: Option<&serde_json::Value>) -> Option<bool> {
+fn parse_bool_flag(value: Option<&Value>) -> Option<bool> {
     match value? {
-        serde_json::Value::Bool(flag) => Some(*flag),
-        serde_json::Value::String(text) => match text.trim() {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim() {
             "0" | "false" => Some(false),
             "1" | "true" => Some(true),
             _ => None,
@@ -825,46 +836,18 @@ fn parse_bool_flag(value: Option<&serde_json::Value>) -> Option<bool> {
     }
 }
 
-fn deserialize_optional_bool_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(parse_bool_flag(value.as_ref()))
-}
-
 /// Parse a numeric reading and clamp it to 0-128. Missing, malformed and
 /// negative values are unavailable (`None`).
-fn parse_level(value: Option<&serde_json::Value>) -> Option<u8> {
+fn parse_level(value: Option<&Value>) -> Option<u8> {
     let value = json_i64(value?)?;
     (value >= 0).then(|| value.min(128) as u8)
 }
 
-fn deserialize_optional_level<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(parse_level(value.as_ref()))
-}
-
-fn deserialize_optional_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let level = value
-        .as_ref()
-        .and_then(serde_json::Value::as_object)
-        .and_then(|object| parse_level(object.get("level")));
-    Ok(level)
-}
-
 /// Equalizer preset names in JSON object order, which matches `-p` indices
 /// because `serde_json` is built with `preserve_order`.
-fn parse_equalizer_preset_names(value: Option<&serde_json::Value>) -> Vec<String> {
+fn parse_equalizer_preset_names(value: Option<&Value>) -> Vec<String> {
     match value {
-        Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
+        Some(Value::Object(map)) => map.keys().cloned().collect(),
         _ => Vec::new(),
     }
 }
@@ -875,7 +858,7 @@ fn parse_equalizer_preset_names(value: Option<&serde_json::Value>) -> Vec<String
 /// capability. Missing or invalid metadata falls back to conservative defaults
 /// (bands from the first non-empty preset curve, otherwise 10).
 fn resolve_equalizer_info(
-    metadata: Option<&serde_json::Value>,
+    metadata: Option<&Value>,
     capabilities: &[String],
     preset_curves: &[Vec<f64>],
 ) -> Option<EqualizerInfo> {
@@ -885,17 +868,14 @@ fn resolve_equalizer_info(
     {
         return None;
     }
-
-    if let Some(info) = parse_equalizer_info(metadata) {
-        return Some(info);
-    }
-
-    let bands = preset_curves
-        .iter()
-        .find(|curve| !curve.is_empty())
-        .map(|curve| curve.len().min(usize::from(u8::MAX)) as u8)
-        .unwrap_or(10);
-    Some(EqualizerInfo::fallback(bands))
+    parse_equalizer_info(metadata).or_else(|| {
+        let bands = preset_curves
+            .iter()
+            .find(|curve| !curve.is_empty())
+            .map(|curve| curve.len().min(usize::from(u8::MAX)) as u8)
+            .unwrap_or(10);
+        Some(EqualizerInfo::fallback(bands))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -904,42 +884,14 @@ struct Battery {
     level: i32,
     /// HeadsetControl reports these as `time_to_empty_min`/`time_to_full_min`;
     /// the shorter names are accepted as aliases for older or custom outputs.
-    #[serde(
-        default,
-        alias = "time_to_empty",
-        deserialize_with = "deserialize_optional_minutes"
-    )]
+    #[serde(default, alias = "time_to_empty", deserialize_with = "de_minutes")]
     time_to_empty_min: Option<i64>,
-    #[serde(
-        default,
-        alias = "time_to_full",
-        deserialize_with = "deserialize_optional_minutes"
-    )]
+    #[serde(default, alias = "time_to_full", deserialize_with = "de_minutes")]
     time_to_full_min: Option<i64>,
     /// Battery voltage in millivolts, when reported. Missing or malformed
     /// values are unavailable instead of rejecting the status document.
-    #[serde(default, deserialize_with = "deserialize_optional_voltage")]
+    #[serde(default, deserialize_with = "de_voltage")]
     voltage_mv: Option<u32>,
-}
-
-/// Accept missing, null or malformed optional minute values without rejecting
-/// the whole status document. Negative values are treated as unavailable.
-fn deserialize_optional_minutes<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-
-    Ok(match value {
-        Some(serde_json::Value::Number(number)) => number.as_i64().or_else(|| {
-            number
-                .as_f64()
-                .filter(|value| value.is_finite())
-                .map(|v| v as i64)
-        }),
-        Some(serde_json::Value::String(text)) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    })
 }
 
 fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
@@ -950,17 +902,9 @@ fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
 ///
 /// Accepts numbers and numeric strings. Missing, malformed, zero and negative
 /// values are unavailable (`None`).
-fn parse_voltage(value: Option<&serde_json::Value>) -> Option<u32> {
+fn parse_voltage(value: Option<&Value>) -> Option<u32> {
     let voltage = json_i64(value?)?;
     u32::try_from(voltage).ok().filter(|voltage| *voltage > 0)
-}
-
-fn deserialize_optional_voltage<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(parse_voltage(value.as_ref()))
 }
 
 /// Parse a JSON `id_vendor`/`id_product` value as a 16-bit USB ID.
@@ -968,24 +912,17 @@ where
 /// HeadsetControl emits strings such as `"0xf00b"`; plain hex strings and
 /// numbers are accepted too. Missing or malformed values yield `None` so a
 /// single unusual field does not invalidate the whole status document.
-fn parse_usb_id(value: Option<&serde_json::Value>) -> Option<u16> {
+fn parse_usb_id(value: Option<&Value>) -> Option<u16> {
     match value? {
-        serde_json::Value::Number(number) => {
-            number.as_u64().and_then(|value| u16::try_from(value).ok())
-        }
-        serde_json::Value::String(text) => parse_hex_component(text.trim()),
+        Value::Number(number) => number.as_u64().and_then(|value| u16::try_from(value).ok()),
+        Value::String(text) => parse_hex_component(text.trim()),
         _ => None,
     }
 }
 
 /// Build a [`DeviceId`] from parsed USB vendor and product values.
-fn device_id_from_parts(
-    id_vendor: Option<&serde_json::Value>,
-    id_product: Option<&serde_json::Value>,
-) -> Option<DeviceId> {
-    let vendor = parse_usb_id(id_vendor)?;
-    let product = parse_usb_id(id_product)?;
-    Some(DeviceId::new(vendor, product))
+fn device_id_from_parts(vendor: Option<&Value>, product: Option<&Value>) -> Option<DeviceId> {
+    Some(DeviceId::new(parse_usb_id(vendor)?, parse_usb_id(product)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -994,15 +931,14 @@ struct SidetoneReading {
     level: Option<i64>,
 }
 
+fn parse_error(err: serde_json::Error) -> HeadsetError {
+    HeadsetError::Parse(err.to_string())
+}
+
 /// Parse `headsetcontrol -o json` output into a [`HeadsetStatus`].
 pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
-    let output: HeadsetControlOutput =
-        serde_json::from_slice(json).map_err(|err| HeadsetError::Parse(err.to_string()))?;
-
+    let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
-
-    let device_id = device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref());
-
     let capabilities = device.capabilities_str.clone();
     let equalizer_preset_curves = parse_equalizer_preset_curves(device.equalizer_presets.as_ref());
     let equalizer_info = resolve_equalizer_info(
@@ -1010,29 +946,24 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         &capabilities,
         &equalizer_preset_curves,
     );
-
-    let mut status = HeadsetStatus {
+    let has_sidetone = capabilities
+        .iter()
+        .any(|capability| capability == "sidetone");
+    let battery = &device.battery;
+    let status = HeadsetStatus {
         device_name: device.product.clone(),
-        device_id,
-        battery_level: device.battery.level,
-        battery_state: BatteryState::from_headsetcontrol(
-            &device.battery.status,
-            device.battery.level,
-        ),
-        time_to_empty_min: non_negative_minutes(device.battery.time_to_empty_min),
-        time_to_full_min: non_negative_minutes(device.battery.time_to_full_min),
-        battery_voltage_mv: device.battery.voltage_mv,
-        has_sidetone: false,
+        device_id: device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref()),
+        battery_level: battery.level,
+        battery_state: BatteryState::from_headsetcontrol(&battery.status, battery.level),
+        time_to_empty_min: non_negative_minutes(battery.time_to_empty_min),
+        time_to_full_min: non_negative_minutes(battery.time_to_full_min),
+        battery_voltage_mv: battery.voltage_mv,
+        has_sidetone,
         sidetone_level: device
             .sidetone
             .as_ref()
             .and_then(|sidetone| sidetone.level)
-            .and_then(|level| {
-                // Negative values are sentinels for "unavailable"; clamp real
-                // readings to the protocol range instead of failing the whole
-                // status document.
-                (level >= 0).then(|| level.min(i64::from(SIDETONE_MAX)) as u8)
-            }),
+            .and_then(|level| (level >= 0).then(|| level.min(i64::from(SIDETONE_MAX)) as u8)),
         capabilities,
         mic_muted: device.mic_muted,
         mic_attached: device.mic_attached,
@@ -1043,37 +974,33 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         equalizer_info,
         equalizer_preset_curves,
     };
-    status.has_sidetone = status.has_capability("sidetone");
     Ok(status)
 }
 
 #[derive(Debug, Deserialize)]
 struct RawDeviceList {
-    devices: Vec<serde_json::Value>,
+    devices: Vec<Value>,
 }
 
-fn value_string(value: Option<&serde_json::Value>) -> String {
+fn value_string(value: Option<&Value>) -> String {
     value
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
 }
 
-fn parse_summary_battery(value: Option<&serde_json::Value>) -> (Option<i32>, Option<BatteryState>) {
-    let Some(object) = value.and_then(serde_json::Value::as_object) else {
+fn parse_summary_battery(value: Option<&Value>) -> (Option<i32>, Option<BatteryState>) {
+    let Some(object) = value.and_then(Value::as_object) else {
         return (None, None);
     };
-
     let level = object
         .get("level")
         .and_then(json_i64)
         .and_then(|level| i32::try_from(level).ok());
-    let status = object.get("status").and_then(serde_json::Value::as_str);
-    let state = match (status, level) {
-        (Some(status), Some(level)) => Some(BatteryState::from_headsetcontrol(status, level)),
-        _ => None,
-    };
-
+    let status = object.get("status").and_then(Value::as_str);
+    let state = status
+        .zip(level)
+        .map(|(status, level)| BatteryState::from_headsetcontrol(status, level));
     (level, state)
 }
 
@@ -1083,29 +1010,24 @@ fn parse_summary_battery(value: Option<&serde_json::Value>) -> (Option<i32>, Opt
 /// malformed optional fields (USB IDs, battery, status, product, vendor) are
 /// tolerated per device so one broken entry does not hide the others.
 pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
-    let output: RawDeviceList =
-        serde_json::from_slice(json).map_err(|err| HeadsetError::Parse(err.to_string()))?;
-
-    let mut summaries = Vec::with_capacity(output.devices.len());
-
-    for entry in output.devices {
-        let Some(object) = entry.as_object() else {
-            continue;
-        };
-
-        let device_id = device_id_from_parts(object.get("id_vendor"), object.get("id_product"));
-        let (battery_level, battery_state) = parse_summary_battery(object.get("battery"));
-
-        summaries.push(DeviceSummary {
-            device_id,
-            product: value_string(object.get("product")),
-            vendor: value_string(object.get("vendor")),
-            status: value_string(object.get("status")),
-            battery_level,
-            battery_state,
-        });
-    }
-
+    let output: RawDeviceList = serde_json::from_slice(json).map_err(parse_error)?;
+    let summaries = output
+        .devices
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|object| {
+            let device_id = device_id_from_parts(object.get("id_vendor"), object.get("id_product"));
+            let (battery_level, battery_state) = parse_summary_battery(object.get("battery"));
+            DeviceSummary {
+                device_id,
+                product: value_string(object.get("product")),
+                vendor: value_string(object.get("vendor")),
+                status: value_string(object.get("status")),
+                battery_level,
+                battery_state,
+            }
+        })
+        .collect();
     Ok(summaries)
 }
 
