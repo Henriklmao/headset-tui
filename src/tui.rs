@@ -34,30 +34,14 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let profiles_path = config::profiles_path(mode);
     let explicit = config::resolve_device(device, &config);
     let (mut headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
-
-    let status = match initial_status {
-        Some(status) => Ok(status),
-        None => headset.status(),
-    };
-    let reported = status
-        .as_ref()
-        .ok()
-        .and_then(|status| status.sidetone_level);
+    let status = initial_status.map_or_else(|| headset.status(), Ok);
+    let reported = status.as_ref().ok().and_then(|s| s.sidetone_level);
     let saved = app::saved_level(&level_path);
     let initial = app::initial_level(reported, saved, config.default_sidetone);
 
     let mut state = UiState::new(initial, mode);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
-    let (mut device_states, migrated) =
-        app::load_device_states_migrating(&device_state_path, state.device_id);
-    state.lights_on =
-        app::apply_legacy_lights(&mut device_states, state.device_id, &lights_state_path);
-    state.device_state = device_states
-        .get(state.device_id)
-        .cloned()
-        .unwrap_or_default();
-
     let paths = CachePaths {
         config: &config_path,
         level: &level_path,
@@ -66,14 +50,12 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         device_state: &device_state_path,
         profiles: &profiles_path,
     };
-
+    let (mut device_states, migrated) = load_device_states(&paths, &mut state);
     apply_startup_sidetone(&headset, &mut state, &config, &paths, reported, saved);
-
-    if migrated && let Err(err) = app::save_device_states(&device_state_path, &device_states) {
-        state.last_error = Some(format!("could not save device state: {err}"));
+    if migrated && let Some(err) = save_device_states(&paths, &device_states) {
+        state.last_error = Some(err);
     }
 
-    // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -89,29 +71,20 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
         &paths,
         &mut device_states,
     );
-
-    // Restore terminal. Disable mouse capture first, then attempt every
-    // remaining cleanup step even if an earlier one fails so raw mode, the
-    // alternate screen and the cursor are restored best-effort.
-    let mut cleanup_error: Option<io::Error> = None;
-    if let Err(err) = execute!(terminal.backend_mut(), DisableMouseCapture) {
-        cleanup_error = Some(err);
-    }
-    if let Err(err) = disable_raw_mode() {
-        cleanup_error.get_or_insert(err);
-    }
-    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
-        cleanup_error.get_or_insert(err);
-    }
-    if let Err(err) = terminal.show_cursor() {
-        cleanup_error.get_or_insert(err);
-    }
+    let cleanup_error = restore_terminal(&mut terminal);
 
     match (result, cleanup_error) {
         (Err(err), _) => Err(err),
         (Ok(()), Some(err)) => Err(err.into()),
         (Ok(()), None) => Ok(()),
     }
+}
+
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Option<io::Error> {
+    let mut error = execute!(terminal.backend_mut(), DisableMouseCapture).err();
+    error = error.or(disable_raw_mode().err());
+    error = error.or(execute!(terminal.backend_mut(), LeaveAlternateScreen).err());
+    error.or(terminal.show_cursor().err())
 }
 
 /// Cache file paths used by the interactive event loop.
@@ -126,10 +99,6 @@ struct CachePaths<'a> {
 }
 
 /// Adopt or re-apply the sidetone level when the TUI starts or switches devices.
-///
-/// A level reported by the device wins and is remembered; otherwise devices
-/// with sidetone support get the remembered/default level applied so it
-/// survives a headset power cycle or a new session.
 fn apply_startup_sidetone(
     headset: &dyn Headset,
     state: &mut UiState,
@@ -138,53 +107,28 @@ fn apply_startup_sidetone(
     reported: Option<u8>,
     saved: Option<u8>,
 ) {
-    let initial = app::initial_level(reported, saved, config.default_sidetone);
-
-    match reported {
-        // The device can report its level, so trust it and keep the local
-        // memory in sync with what is actually configured.
-        Some(level) => {
-            if let Err(err) = app::save_sidetone_state(paths.level, paths.state, level) {
-                state.last_error = Some(format!("could not save sidetone state: {err}"));
-            }
+    if reported.is_some() {
+        remember_sidetone(state, paths);
+    } else if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) {
+        let initial = app::initial_level(reported, saved, config.default_sidetone);
+        match headset.set_sidetone(initial) {
+            Ok(()) => remember_sidetone(state, paths),
+            Err(err) => state.last_error = Some(err.to_string()),
         }
-        // The device cannot report its level. Re-apply the remembered level so
-        // the sidetone survives a headset power cycle or a new TUI session.
-        None if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) => {
-            match headset.set_sidetone(initial) {
-                Ok(()) => {
-                    if let Err(err) = app::save_sidetone_state(paths.level, paths.state, initial) {
-                        state.last_error = Some(format!("could not save sidetone state: {err}"));
-                    }
-                }
-                Err(err) => state.last_error = Some(err.to_string()),
-            }
-        }
-        None => {}
     }
 }
 
-/// Apply a device write result to the modal and UI state.
-///
-/// On failure the editor and state messages show the error while the editor
-/// value and cache stay untouched. On success `on_success` applies the
-/// outcome-specific updates before the shared cache refresh and message reset.
-fn apply_device_write<F>(
+fn apply_device_write(
     editor: &mut DeviceEditor,
     state: &mut UiState,
-    device_states: &app::DeviceStates,
+    states: &app::DeviceStates,
     result: Result<(), String>,
-    on_success: F,
-) where
-    F: FnOnce(&mut DeviceEditor, &mut UiState),
-{
+    on_success: impl FnOnce(&mut DeviceEditor, &mut UiState),
+) {
     match result {
         Ok(()) => {
             on_success(editor, state);
-            state.device_state = device_states
-                .get(state.device_id)
-                .cloned()
-                .unwrap_or_default();
+            state.device_state = states.get(state.device_id).cloned().unwrap_or_default();
             editor.message = None;
             state.last_error = None;
         }
@@ -306,6 +250,12 @@ fn load_device_states(paths: &CachePaths<'_>, state: &mut UiState) -> (app::Devi
     (states, migrated)
 }
 
+fn save_device_states(paths: &CachePaths<'_>, states: &app::DeviceStates) -> Option<String> {
+    app::save_device_states(paths.device_state, states)
+        .err()
+        .map(|err| format!("could not save device state: {err}"))
+}
+
 fn help_scroll_bounds(
     state: &UiState,
     keys: &KeyConfig,
@@ -392,9 +342,7 @@ fn select_device<H: Backend>(
     apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
     let (loaded_states, migrated) = load_device_states(paths, state);
     let cache_error = if migrated {
-        app::save_device_states(paths.device_state, &loaded_states)
-            .err()
-            .map(|err| format!("could not save device state: {err}"))
+        save_device_states(paths, &loaded_states)
     } else {
         None
     };
@@ -664,16 +612,10 @@ fn run_app(
     device_states: &mut app::DeviceStates,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut events = EventLoop::new(state);
-
     loop {
         terminal.draw(|frame| events.draw(frame, state, keys))?;
-
-        let poll_timeout = if events.writer.has_pending() {
-            Duration::from_millis(25)
-        } else {
-            Duration::from_millis(100)
-        };
-        let quit = match input::poll_event(poll_timeout) {
+        let ms = if events.writer.has_pending() { 25 } else { 100 };
+        let quit = match input::poll_event(Duration::from_millis(ms)) {
             Some(InputEvent::Key(key)) => {
                 events.handle_key(Some(key), keys, state, headset, paths, device_states)
             }
@@ -682,12 +624,10 @@ fn run_app(
             }
             None => events.handle_key(None, keys, state, headset, paths, device_states),
         };
-
         if quit {
             break;
         }
     }
-
     Ok(())
 }
 
