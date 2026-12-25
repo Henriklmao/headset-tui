@@ -1,17 +1,26 @@
-use crate::app::UiState;
-use crate::device_picker::DevicePicker;
-use ratatui::{
-    Frame,
-    style::Style,
-    text::{Line, Span},
-    widgets::Paragraph,
-};
-
 use super::Theme;
 use super::footer::FooterHint;
 use super::modal::{ModalFrame, ScrollWindow, wrap_message};
-
-/// Draw the headset picker modal centered over the main screen.
+use crate::app::UiState;
+use crate::device_picker::DevicePicker;
+use crate::headset::DeviceSummary;
+use ratatui::Frame;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+#[rustfmt::skip]
+macro_rules! match_map { ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => { match $value { $($pat $(if $guard)? => $val),+ } }; }
+#[rustfmt::skip]
+macro_rules! hints { ($($kind:ident $text:expr),* $(,)?) => { vec![$(FooterHint::$kind($text)),*] }; }
+fn entry_text(picker: &DevicePicker, entry: &DeviceSummary, state: &UiState) -> String {
+    let product = match_map! { entry.product.is_empty(); true => "Unknown device", false => entry.product.as_str() };
+    let vendor = match_map! { entry.vendor.is_empty(); true => String::new(), false => format!(" — {}", entry.vendor) };
+    let id = match_map! { entry.device_id; Some(id) => format!(" [{id}]"), None => " [no USB ID]".to_string() };
+    let battery = match_map! { entry.battery_level; Some(level) if level >= 0 => format!(" {level}%{}", entry.battery_state.map(|s| format!(" {}", s.label())).unwrap_or_default()), _ => String::new() };
+    let mock = match_map! { state.mode.is_test() && (entry.vendor == "HeadsetControl" || entry.product == "Test Device"); true => " [mock]", false => "" };
+    let marker = match_map! { picker.active.is_some() && entry.device_id == picker.active; true => "*", false => " " };
+    format!("{marker} {product}{vendor}{id}{battery}{mock}")
+}
 pub(super) fn draw_device_picker(
     f: &mut Frame,
     area: ratatui::layout::Rect,
@@ -19,114 +28,41 @@ pub(super) fn draw_device_picker(
     picker: &DevicePicker,
     theme: &Theme,
 ) {
-    let content_rows = picker.entries.len().max(1);
     let message = picker.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let message_rows = message
-        .map(|message| wrap_message(message, estimated_inner_width).len())
-        .unwrap_or(0);
-    let desired_height = (content_rows as u16)
+    let message_rows = message.map_or(0, |m| wrap_message(m, estimated_inner_width).len());
+    let desired_height = (picker.entries.len().max(1) as u16)
         .saturating_add(message_rows as u16)
-        .saturating_add(5)
-        .min(area.height);
-    let modal = ModalFrame::new(area, 78, desired_height, " Select headset ", theme);
-    let inner = modal.render(f);
-    let inner_width = usize::from(inner.width);
-
-    let message_lines = message
-        .map(|message| wrap_message(message, inner_width))
-        .unwrap_or_default();
-    let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
-    let total = picker.entries.len();
-    let selected = if total == 0 {
-        0
-    } else {
-        picker.selected.min(total - 1)
-    };
-    let scroll = ScrollWindow::new(total, selected, list_height);
-
+        .saturating_add(5);
+    let desired_height = desired_height.min(area.height);
+    let inner = ModalFrame::new(area, 78, desired_height, " Select headset ", theme).render(f);
+    let width = usize::from(inner.width);
+    let wrapped = match_map! { message; Some(m) => wrap_message(m, width), None => Vec::new() };
+    let list_height = usize::from(inner.height).saturating_sub(wrapped.len());
+    let selected = picker.selected.min(picker.entries.len().saturating_sub(1));
+    let scroll = ScrollWindow::new(picker.entries.len(), selected, list_height);
     let mut lines = Vec::new();
-    let indicator_style = theme.muted();
-
-    if let Some(indicator) = scroll.up_indicator(indicator_style) {
-        lines.push(indicator);
-    }
-
+    lines.extend(scroll.up_indicator(theme.muted()));
     if picker.entries.is_empty() {
         lines.push(Line::from("No supported headset found"));
-    } else {
-        for (index, entry) in picker
-            .entries
-            .iter()
-            .enumerate()
-            .skip(scroll.start)
-            .take(scroll.end - scroll.start)
-        {
-            let is_selected = index == selected;
-            let line_style = if is_selected {
-                theme.selected()
-            } else {
-                Style::default()
-            };
-
-            let is_active = picker.active.is_some() && entry.device_id == picker.active;
-            let mut text = format!(
-                "{} {}",
-                if is_active { "*" } else { " " },
-                if entry.product.is_empty() {
-                    "Unknown device"
-                } else {
-                    entry.product.as_str()
-                }
-            );
-            if !entry.vendor.is_empty() {
-                text.push_str(&format!(" — {}", entry.vendor));
-            }
-            match entry.device_id {
-                Some(device_id) => text.push_str(&format!(" [{device_id}]")),
-                None => text.push_str(" [no USB ID]"),
-            }
-            if let Some(level) = entry.battery_level
-                && level >= 0
-            {
-                text.push_str(&format!(" {level}%"));
-                if let Some(battery_state) = entry.battery_state {
-                    text.push(' ');
-                    text.push_str(battery_state.label());
-                }
-            }
-            if state.mode.is_test()
-                && (entry.vendor == "HeadsetControl" || entry.product == "Test Device")
-            {
-                text.push_str(" [mock]");
-            }
-
-            let padded = format!("{text:<width$}", width = inner.width as usize);
-            lines.push(Line::from(Span::styled(padded, line_style)));
-        }
     }
-
-    if let Some(indicator) = scroll.down_indicator(indicator_style) {
-        lines.push(indicator);
+    for index in scroll.start..scroll.end {
+        let entry = &picker.entries[index];
+        let line_style =
+            match_map! { index == selected; true => theme.selected(), false => Style::default() };
+        let text = entry_text(picker, entry, state);
+        let padded = format!("{text:<width$}", width = inner.width as usize);
+        lines.push(Line::from(Span::styled(padded, line_style)));
     }
-
-    for message in &message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
+    lines.extend(scroll.down_indicator(theme.muted()));
+    for message in wrapped {
+        lines.push(Line::from(Span::styled(message, theme.error())));
     }
-
     f.render_widget(Paragraph::new(lines), inner);
 }
-
-/// Dynamic footer hints for the headset picker modal.
 pub(super) fn footer_hints() -> Vec<FooterHint> {
-    vec![
-        FooterHint::optional("↑/↓/Tab select"),
-        FooterHint::optional("PgUp/PgDn page"),
-        FooterHint::essential("Enter select"),
-        FooterHint::essential("Esc close"),
-    ]
+    hints![optional "↑/↓/Tab select", optional "PgUp/PgDn page", essential "Enter select", essential "Esc close"]
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
