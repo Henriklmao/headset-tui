@@ -15,7 +15,9 @@ use super::modal::wrap_message;
 macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHint::$kind($text)),*] }; }
 macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
 macro_rules! markers { ($($label:literal => $freq:expr),* $(,)?) => { [$(($label, $freq)),*] }; }
+macro_rules! styled_line { ($($text:expr => $style:expr);+ $(;)?) => { Line::from(vec![$(Span::styled($text, $style)),+]) }; }
 macro_rules! styled_span { ($($text:expr => $style:expr);+ $(;)?) => { { let (t, s) = [$(($text, $style)),+].into_iter().next().unwrap(); Span::styled(t, s) } }; }
+macro_rules! line_spans { ($($span:expr);+ $(;)?) => { vec![$($span),+] }; }
 macro_rules! eq_metrics { ($($f:ident = $v:expr);+ $(;)?) => { Metrics { $($f: $v),+ } }; }
 macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
 macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
@@ -211,15 +213,6 @@ fn eq_chart_lines(
     push_if!(col_width >= 5; label_lines; label_line(&metrics, &gain_labels, selected, theme));
     (chart_lines, label_lines)
 }
-fn response_axis_label_width(min: f64, max: f64, baseline: f64) -> usize {
-    [min, max, baseline]
-        .iter()
-        .map(|value| fmt_num(*value).chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(3)
-}
-
 fn frequency_to_column(freq: f64, plot_width: usize) -> usize {
     skip_if!(plot_width <= 1 => return 0);
     let freq = [FREQ_MIN, freq][usize::from(freq.is_finite())];
@@ -252,11 +245,12 @@ fn frequency_axis_labels(plot_width: usize) -> String {
     }
     cells.into_iter().collect()
 }
-/// Render the parametric frequency response as Braille cells.
-///
-/// Returns the plot rows, the frequency axis label row and the selected-band
-/// marker row. The curve is styled with `theme.accent()`, axis labels with
-/// `theme.axis()`, and the selected band marker and label with its band role.
+fn braille_char(bits: u8) -> char {
+    match bits {
+        0 => ' ',
+        bits => char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' '),
+    }
+}
 fn response_chart_lines(
     bands: &[ParametricBand],
     selected: usize,
@@ -266,138 +260,68 @@ fn response_chart_lines(
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Line<'static>, Line<'static>) {
     let EqScale { min, max, baseline } = scale;
-    let axis_label_width = response_axis_label_width(min, max, baseline);
-    let gutter_width = axis_label_width + 2;
-    let plot_width = inner_width.saturating_sub(gutter_width);
+    let label_width = axis_label_width(min, max, baseline);
+    let plot_width = inner_width.saturating_sub(label_width + 2);
     let rows = rows.max(1);
-    let axis_style = theme.axis();
-    let curve_style = theme.accent();
-
-    let mut chart_lines = Vec::with_capacity(rows);
+    let axis = theme.axis();
+    let curve = theme.accent();
     if bands.is_empty() || plot_width == 0 || max <= min {
-        return (
-            chart_lines,
-            Line::from(Span::styled(frequency_axis_labels(plot_width), axis_style)),
-            Line::from(Span::styled(String::new(), axis_style)),
-        );
+        let axis_line = styled_line!(frequency_axis_labels(plot_width) => axis);
+        return (Vec::new(), axis_line, styled_line!(String::new() => axis));
     }
-
     let subcolumns = plot_width * 2;
-    let samples: Vec<f64> = (0..subcolumns)
-        .map(|subcolumn| {
-            let t = if subcolumns <= 1 {
-                0.0
-            } else {
-                subcolumn as f64 / (subcolumns - 1) as f64
-            };
-            FREQ_MIN * (FREQ_MAX / FREQ_MIN).powf(t)
-        })
-        .collect();
+    let span = FREQ_MAX / FREQ_MIN;
+    let sample = |i: usize| FREQ_MIN * span.powf(i as f64 / (subcolumns - 1) as f64);
+    let samples: Vec<f64> = (0..subcolumns).map(sample).collect();
     let response = parametric_response(bands, &samples);
     let subrows = rows * 4;
     let mut bits = vec![vec![0u8; plot_width]; rows];
-    let to_subrow = |db: f64| -> Option<usize> {
-        if !db.is_finite() || max <= min {
-            return None;
-        }
-        let ratio = ((max - db) / (max - min)).clamp(0.0, 1.0);
-        Some((ratio * (subrows - 1) as f64).round() as usize)
+    let to_subrow = |db: f64| {
+        db.is_finite().then(|| {
+            let ratio = ((max - db) / (max - min)).clamp(0.0, 1.0);
+            (ratio * (subrows - 1) as f64).round() as usize
+        })
     };
     let mut previous: Option<usize> = None;
-    for (subcolumn_index, value) in response.iter().enumerate() {
+    for (index, value) in response.iter().enumerate() {
         let Some(subrow) = to_subrow(*value) else {
             previous = None;
             continue;
         };
-        let column = subcolumn_index / 2;
-        let subcolumn = subcolumn_index % 2;
-        let from = previous.unwrap_or(subrow);
-        let (low, high) = if from <= subrow {
-            (from, subrow)
-        } else {
-            (subrow, from)
-        };
-        for y in low..=high {
-            let row = y / 4;
-            let dot_row = y % 4;
-            if row < rows && column < plot_width {
-                bits[row][column] |= BRAILLE_DOTS[subcolumn][dot_row];
-            }
+        let (column, subcolumn, from) = (index / 2, index % 2, previous.unwrap_or(subrow));
+        for y in from.min(subrow)..=from.max(subrow) {
+            bits[y / 4][column] |= BRAILLE_DOTS[subcolumn][y % 4];
         }
         previous = Some(subrow);
     }
-
     let baseline_row = to_subrow(baseline)
         .map(|subrow| (subrow / 4).min(rows - 1))
         .unwrap_or_else(|| eq_value_row(baseline, min, max, rows));
+    let mut chart_lines = Vec::with_capacity(rows);
     for (row, row_bits) in bits.iter().enumerate() {
-        let label = if row == 0 {
-            fmt_num(max)
-        } else if row == rows - 1 {
-            fmt_num(min)
-        } else if row == baseline_row {
-            fmt_num(baseline)
-        } else {
-            String::new()
-        };
-        let gutter = format!("{label:>width$} │", width = axis_label_width);
-        let plot: String = row_bits
-            .iter()
-            .map(|bits| {
-                if *bits == 0 {
-                    ' '
-                } else {
-                    char::from_u32(0x2800 + u32::from(*bits)).unwrap_or(' ')
-                }
-            })
-            .collect();
-        chart_lines.push(Line::from(vec![
-            Span::styled(gutter, axis_style),
-            Span::styled(plot, curve_style),
-        ]));
+        let gutter = axis_gutter(&axis_row_label(row, rows, baseline_row, scale), label_width);
+        let plot: String = row_bits.iter().map(|&bits| braille_char(bits)).collect();
+        chart_lines.push(styled_line!(gutter => axis; plot => curve));
     }
-
-    let axis_gutter = format!("{:>width$} │", "", width = axis_label_width);
-    let axis_line = Line::from(vec![
-        Span::styled(axis_gutter.clone(), axis_style),
-        Span::styled(frequency_axis_labels(plot_width), axis_style),
-    ]);
-
+    let gutter = axis_gutter("", label_width);
+    let axis_line = styled_line!(gutter.clone() => axis; frequency_axis_labels(plot_width) => axis);
     let selected = selected.min(bands.len().saturating_sub(1));
-    let band = &bands[selected];
-    let marker_column = frequency_to_column(f64::from(band.freq), plot_width);
-    let marker_style = theme.band(selected).add_modifier(Modifier::BOLD);
+    let freq = bands[selected].freq;
+    let marker_column = frequency_to_column(f64::from(freq), plot_width);
     let band_style = theme.band(selected);
-    let label = format!("{}/{} {}Hz", selected + 1, bands.len(), band.freq);
+    let label = format!("{}/{} {}Hz", selected + 1, bands.len(), freq);
     let label_len = label.chars().count();
-    let mut spans = vec![Span::styled(axis_gutter, axis_style)];
+    let marker_style = band_style.add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled(gutter, axis)];
     if marker_column > label_len {
-        spans.push(Span::raw(" ".repeat(marker_column - label_len - 1)));
-        spans.push(Span::styled(label, band_style));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column - label_len - 1)); Span::styled(label, band_style); Span::raw(spaces(1)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 1)))]);
     } else if marker_column + 2 + label_len <= plot_width {
-        spans.push(Span::raw(" ".repeat(marker_column)));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(label, band_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 2 + label_len)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(1)); Span::styled(label, band_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 2 + label_len)))]);
     } else {
-        spans.push(Span::raw(" ".repeat(marker_column)));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 1)))]);
     }
-    let marker_line = Line::from(spans);
-    (chart_lines, axis_line, marker_line)
+    (chart_lines, axis_line, Line::from(spans))
 }
-
 fn compact_param_band_row(
     total: usize,
     selected: usize,
