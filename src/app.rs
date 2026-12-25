@@ -1167,45 +1167,9 @@ write_setters! {
     write_volume_limiter(on: bool), |h, v| h.set_volume_limiter(v), |e, v| e.volume_limiter = Some(v);
 }
 
-/// Write a custom equalizer curve from the device modal and persist it on
-/// success. The stored draft is replaced and the active mode becomes custom.
-pub fn write_equalizer_curve(
-    headset: &dyn Headset,
-    bands: &[f64],
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_equalizer(bands)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    let entry = states.entry(device);
-    entry.equalizer_curve = Some(bands.to_vec());
-    entry.equalizer_mode = Some(EqualizerMode::Custom);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write a parametric equalizer configuration from the device modal and
-/// persist it on success. The stored draft is replaced and the active mode
-/// becomes parametric.
-pub fn write_parametric_equalizer(
-    headset: &dyn Headset,
-    bands: &[ParametricBand],
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_parametric_equalizer(bands)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    let entry = states.entry(device);
-    entry.parametric_equalizer = Some(bands.to_vec());
-    entry.equalizer_mode = Some(EqualizerMode::Parametric);
-    commit_device_states(path, states, device, previous)
+write_setters! {
+    write_equalizer_curve(bands: &[f64]), |h, v| h.set_equalizer(v), |e, v| { e.equalizer_curve = Some(v.to_vec()); e.equalizer_mode = Some(EqualizerMode::Custom) };
+    write_parametric_equalizer(bands: &[ParametricBand]), |h, v| h.set_parametric_equalizer(v), |e, v| { e.parametric_equalizer = Some(v.to_vec()); e.equalizer_mode = Some(EqualizerMode::Parametric) };
 }
 
 /// Summary of a saved equalizer profile that was applied to a device.
@@ -1266,153 +1230,15 @@ pub fn apply_equalizer_profile(
     }
 }
 
-/// Write a light color from the device modal and persist it on success.
-///
-/// HeadsetControl turns the lights on when a color is written (and the color
-/// wins over `-l`), so a successful write also records `lights_on = true`.
-pub fn write_light_color(
-    headset: &dyn Headset,
-    color: Rgb,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_light_color(color)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    let entry = states.entry(device);
-    entry.light_color = Some(color);
-    entry.lights_on = Some(true);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the notification sound setting from the device modal and persist it
-/// on success.
-pub fn write_notification_sound(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_notification_sound(on)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).notification_sound = Some(on);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the voice prompt setting from the device modal and persist it on
-/// success.
-pub fn write_voice_prompts(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_voice_prompts(on)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).voice_prompts = Some(on);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the idle power-off time from the device modal and persist it on
-/// success, clamping it to the supported range.
-pub fn write_inactive_time(
-    headset: &dyn Headset,
-    minutes: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    let minutes = minutes.min(INACTIVE_TIME_MAX);
-    headset
-        .set_inactive_time(minutes)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).inactive_time = Some(minutes);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the Bluetooth-when-powered-on flag from the device modal and persist
-/// it on success.
-pub fn write_bt_when_powered_on(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_bt_when_powered_on(on)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).bt_when_powered_on = Some(on);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the Bluetooth call volume from the device modal and persist it on
-/// success, clamping it to the supported range.
-pub fn write_bt_call_volume(
-    headset: &dyn Headset,
-    level: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    let level = level.min(BT_CALL_VOLUME_MAX);
-    headset
-        .set_bt_call_volume(level)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).bt_call_volume = Some(level);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the ANC startup mode from the device modal and persist it on success.
-pub fn write_anc_startup_mode(
-    headset: &dyn Headset,
-    mode: AncStartupMode,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_anc_startup_mode(mode)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).anc_startup_mode = Some(mode);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the ANC button modes from the device modal and persist them on
-/// success. The modal blocks saving an empty selection before calling this.
-pub fn write_anc_button_modes(
-    headset: &dyn Headset,
-    modes: AncButtonModes,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_anc_button_modes(modes)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).anc_button_modes = Some(modes);
-    commit_device_states(path, states, device, previous)
+write_setters! {
+    write_light_color(color: Rgb), |h, v| h.set_light_color(v), |e, v| { e.light_color = Some(v); e.lights_on = Some(true) };
+    write_notification_sound(on: bool), |h, v| h.set_notification_sound(v), |e, v| e.notification_sound = Some(v);
+    write_voice_prompts(on: bool), |h, v| h.set_voice_prompts(v), |e, v| e.voice_prompts = Some(v);
+    write_inactive_time(minutes: u8), |h, v| h.set_inactive_time(v.min(INACTIVE_TIME_MAX)), |e, v| e.inactive_time = Some(v.min(INACTIVE_TIME_MAX));
+    write_bt_when_powered_on(on: bool), |h, v| h.set_bt_when_powered_on(v), |e, v| e.bt_when_powered_on = Some(v);
+    write_bt_call_volume(level: u8), |h, v| h.set_bt_call_volume(v.min(BT_CALL_VOLUME_MAX)), |e, v| e.bt_call_volume = Some(v.min(BT_CALL_VOLUME_MAX));
+    write_anc_startup_mode(mode: AncStartupMode), |h, v| h.set_anc_startup_mode(v), |e, v| e.anc_startup_mode = Some(v);
+    write_anc_button_modes(modes: AncButtonModes), |h, v| h.set_anc_button_modes(v), |e, v| e.anc_button_modes = Some(v);
 }
 
 #[cfg(test)]
