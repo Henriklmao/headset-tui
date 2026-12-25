@@ -45,28 +45,23 @@ impl EqualizerInfo {
     }
 }
 
-/// Which equalizer configuration is currently active on the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EqualizerMode {
-    Preset,
-    Custom,
-    Parametric,
-}
-
-macro_rules! equalizer_mode_impls {
-    ($err:literal; $($variant:ident => $text:literal / $label:literal),+ $(,)?) => {
-        impl EqualizerMode {
+macro_rules! labeled_enum {
+    ($name:ident, $err:literal; $($variant:ident => $text:literal / $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            #[allow(dead_code)]
             pub fn label(self) -> &'static str {
                 match self { $(Self::$variant => $label),+ }
             }
         }
-        impl fmt::Display for EqualizerMode {
+        impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(match self { $(Self::$variant => $text),+ })
             }
         }
-        impl FromStr for EqualizerMode {
+        impl FromStr for $name {
             type Err = String;
             fn from_str(value: &str) -> Result<Self, Self::Err> {
                 match value {
@@ -78,32 +73,11 @@ macro_rules! equalizer_mode_impls {
     };
 }
 
-equalizer_mode_impls! {
-    "unknown equalizer mode '{}', expected preset, custom or parametric";
-    Preset => "preset" / "Preset", Custom => "custom" / "Custom", Parametric => "parametric" / "Parametric",
-}
-
-/// Filter shape for a parametric equalizer band.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParametricKind {
-    LowShelf,
-    LowPass,
-    Peaking,
-    HighPass,
-    HighShelf,
-    Notch,
-}
-
-macro_rules! parametric_kind_impls {
-    ($err:literal; $($variant:ident => $arg:literal / $label:literal),+ $(,)?) => {
+macro_rules! parametric_kind_cycle {
+    ($($variant:ident => $arg:literal),+ $(,)?) => {
         impl ParametricKind {
             pub fn as_arg(self) -> &'static str {
                 match self { $(Self::$variant => $arg),+ }
-            }
-            #[allow(dead_code)]
-            pub fn label(self) -> &'static str {
-                match self { $(Self::$variant => $label),+ }
             }
             pub fn next(self) -> Self {
                 let kinds = [$(Self::$variant),+];
@@ -117,28 +91,12 @@ macro_rules! parametric_kind_impls {
                 kinds[(index + len - 1) % len]
             }
         }
-        impl fmt::Display for ParametricKind {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_arg())
-            }
-        }
-        impl FromStr for ParametricKind {
-            type Err = String;
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                match value {
-                    $($arg => Ok(Self::$variant),)+
-                    _ => Err(format!($err, value)),
-                }
-            }
-        }
     };
 }
 
-parametric_kind_impls! {
-    "unknown parametric filter type '{}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch";
-    LowShelf => "lowshelf" / "Low shelf", LowPass => "lowpass" / "Low pass", Peaking => "peaking" / "Peaking",
-    HighPass => "highpass" / "High pass", HighShelf => "highshelf" / "High shelf", Notch => "notch" / "Notch",
-}
+labeled_enum! { EqualizerMode, "unknown equalizer mode '{}', expected preset, custom or parametric"; Preset => "preset" / "Preset", Custom => "custom" / "Custom", Parametric => "parametric" / "Parametric" }
+labeled_enum! { ParametricKind, "unknown parametric filter type '{}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch"; LowShelf => "lowshelf" / "Low shelf", LowPass => "lowpass" / "Low pass", Peaking => "peaking" / "Peaking", HighPass => "highpass" / "High pass", HighShelf => "highshelf" / "High shelf", Notch => "notch" / "Notch" }
+parametric_kind_cycle! { LowShelf => "lowshelf", LowPass => "lowpass", Peaking => "peaking", HighPass => "highpass", HighShelf => "highshelf", Notch => "notch" }
 
 /// One band of a parametric equalizer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
