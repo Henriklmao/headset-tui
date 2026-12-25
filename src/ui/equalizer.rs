@@ -14,6 +14,7 @@ use super::footer::FooterHint;
 use super::modal::wrap_message;
 macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHint::$kind($text)),*] }; }
 macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
+macro_rules! markers { ($($label:literal => $freq:expr),* $(,)?) => { [$(($label, $freq)),*] }; }
 macro_rules! styled_span { ($($text:expr => $style:expr);+ $(;)?) => { { let (t, s) = [$(($text, $style)),+].into_iter().next().unwrap(); Span::styled(t, s) } }; }
 macro_rules! eq_metrics { ($($f:ident = $v:expr);+ $(;)?) => { Metrics { $($f: $v),+ } }; }
 macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
@@ -46,8 +47,8 @@ fn axis_row_label(row: usize, rows: usize, baseline_row: usize, scale: EqScale) 
         _ => String::new(),
     }
 }
-const EQ_FREQUENCY_MIN: f64 = 20.0;
-const EQ_FREQUENCY_MAX: f64 = 20_000.0;
+const FREQ_MIN: f64 = 20.0;
+const FREQ_MAX: f64 = 20_000.0;
 /// Minimum inner modal width (columns) for the Braille frequency response
 /// curve. Narrower terminals fall back to the band bar chart or compact index
 /// row, keeping 40-column layouts stable.
@@ -219,77 +220,38 @@ fn response_axis_label_width(min: f64, max: f64, baseline: f64) -> usize {
         .max(3)
 }
 
-/// Map a frequency to a plot column on the logarithmic 20 Hz–20 kHz axis.
 fn frequency_to_column(freq: f64, plot_width: usize) -> usize {
-    if plot_width <= 1 {
-        return 0;
-    }
-    let freq = if freq.is_finite() {
-        freq.clamp(EQ_FREQUENCY_MIN, EQ_FREQUENCY_MAX)
-    } else {
-        EQ_FREQUENCY_MIN
-    };
-    let ratio = (freq / EQ_FREQUENCY_MIN).log10() / (EQ_FREQUENCY_MAX / EQ_FREQUENCY_MIN).log10();
-    let ratio = ratio.clamp(0.0, 1.0);
+    skip_if!(plot_width <= 1 => return 0);
+    let freq = [FREQ_MIN, freq][usize::from(freq.is_finite())];
+    let freq = freq.clamp(FREQ_MIN, FREQ_MAX);
+    let span = (FREQ_MAX / FREQ_MIN).log10();
+    let ratio = ((freq / FREQ_MIN).log10() / span).clamp(0.0, 1.0);
     ((ratio * (plot_width - 1) as f64).round() as usize).min(plot_width - 1)
 }
-
-/// Build the frequency axis label row, keeping 20 Hz and 20 kHz anchored to
-/// the edges and dropping interior marks whose labels would collide.
 fn frequency_axis_labels(plot_width: usize) -> String {
-    let markers: [(&str, f64, u8); 5] = [
-        ("20 Hz", EQ_FREQUENCY_MIN, 0),
-        ("20 kHz", EQ_FREQUENCY_MAX, 0),
-        ("1 kHz", 1000.0, 1),
-        ("10 kHz", 10_000.0, 2),
-        ("100 Hz", 100.0, 3),
-    ];
+    let markers = markers!["20 Hz" => FREQ_MIN, "20 kHz" => FREQ_MAX, "1 kHz" => 1000.0, "10 kHz" => 10_000.0, "100 Hz" => 100.0];
     let mut cells = vec![' '; plot_width];
     let mut placed: Vec<(usize, usize)> = Vec::new();
-    let mut order: Vec<usize> = (0..markers.len()).collect();
-    order.sort_by_key(|index| markers[*index].2);
-    for index in order {
-        let (label, freq, _) = markers[index];
+    for (label, freq) in markers {
         let len = label.chars().count();
-        if len > plot_width {
-            continue;
-        }
-        let is_edge = freq <= EQ_FREQUENCY_MIN || freq >= EQ_FREQUENCY_MAX;
-        let preferred = if freq <= EQ_FREQUENCY_MIN {
-            0
-        } else if freq >= EQ_FREQUENCY_MAX {
-            plot_width - len
-        } else {
-            let column = frequency_to_column(freq, plot_width);
-            column
-                .saturating_sub(len / 2)
-                .min(plot_width.saturating_sub(len))
-        };
-        // Endpoint labels stay anchored; interior labels may shift at most half
-        // their width left so the true log-frequency column remains inside or
-        // adjacent to the label. Labels that still collide are dropped. Every
-        // placed label keeps at least one blank column from its neighbor.
-        let max_shift = if is_edge { 0 } else { len / 2 };
+        skip_if!(len > plot_width => continue);
+        let column = frequency_to_column(freq, plot_width);
+        let max_start = plot_width - len;
+        let preferred = column.saturating_sub(len / 2).min(max_start);
+        let edge = freq <= FREQ_MIN || freq >= FREQ_MAX;
+        let max_shift = if edge { 0 } else { len / 2 };
         let start = (0..=max_shift)
             .map(|shift| preferred.saturating_sub(shift))
-            .find(|candidate| {
-                let end = candidate + len;
-                placed.iter().all(|(placed_start, placed_end)| {
-                    end < *placed_start || *placed_end < *candidate
-                })
-            });
-        let Some(start) = start else {
-            continue;
-        };
-        let end = start + len;
+            .find(|&start| placed.iter().all(|&(a, b)| start + len < a || b < start))
+            .unwrap_or(usize::MAX);
+        skip_if!(start == usize::MAX => continue);
         for (offset, character) in label.chars().enumerate() {
             cells[start + offset] = character;
         }
-        placed.push((start, end));
+        placed.push((start, start + len));
     }
     cells.into_iter().collect()
 }
-
 /// Render the parametric frequency response as Braille cells.
 ///
 /// Returns the plot rows, the frequency axis label row and the selected-band
@@ -328,7 +290,7 @@ fn response_chart_lines(
             } else {
                 subcolumn as f64 / (subcolumns - 1) as f64
             };
-            EQ_FREQUENCY_MIN * (EQ_FREQUENCY_MAX / EQ_FREQUENCY_MIN).powf(t)
+            FREQ_MIN * (FREQ_MAX / FREQ_MIN).powf(t)
         })
         .collect();
     let response = parametric_response(bands, &samples);
