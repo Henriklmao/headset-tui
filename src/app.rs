@@ -1,5 +1,3 @@
-//! Application state and the actions that mutate it.
-
 use crate::cli::Mode;
 use crate::config::{Config, default_presets};
 use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
@@ -15,28 +13,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-/// Assumed volume used only when neither the device nor the cache reports one.
 pub const DEFAULT_VOLUME: u8 = 77;
-
-/// Maximum idle time in minutes before the headset turns off (0 means never).
 pub const INACTIVE_TIME_MAX: u8 = 90;
-
-/// Maximum Bluetooth call volume accepted by HeadsetControl.
 pub const BT_CALL_VOLUME_MAX: u8 = 100;
-
-/// Maximum microphone volume accepted by HeadsetControl.
 pub const MIC_VOLUME_MAX: u8 = 128;
-
-/// Assumed microphone volume used only when the cache has no value.
 pub const DEFAULT_MIC_VOLUME: u8 = 64;
-
-/// Maximum microphone mute LED brightness accepted by HeadsetControl.
 pub const MIC_MUTE_LED_MAX: u8 = 3;
-
-/// Assumed microphone mute LED brightness used only when the cache has no value.
 pub const DEFAULT_MIC_MUTE_LED_BRIGHTNESS: u8 = 1;
-
 macro_rules! device_state {
     ($($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)?) => {
         #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -44,7 +27,6 @@ macro_rules! device_state {
         pub struct DeviceState { $($(#[$attr])* pub $field: $ty,)* }
     };
 }
-
 device_state! {
     #[serde(skip_serializing_if = "Option::is_none")] volume: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")] anc: Option<AncMode>,
@@ -67,7 +49,6 @@ device_state! {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_parametric_equalizer")] parametric_equalizer: Option<Vec<ParametricBand>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_equalizer_mode")] equalizer_mode: Option<EqualizerMode>,
 }
-
 fn deserialize_tolerant<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     T: serde::de::DeserializeOwned,
@@ -75,14 +56,12 @@ where
 {
     Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
-
 fn clamped_u8(value: Option<toml::Value>, max: u8) -> Option<u8> {
     match value {
         Some(toml::Value::Integer(number)) if number >= 0 => Some(number.min(i64::from(max)) as u8),
         _ => None,
     }
 }
-
 macro_rules! clamped_deserializers {
     ($($name:ident = $max:expr;)*) => {
         $(fn $name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
@@ -90,28 +69,24 @@ macro_rules! clamped_deserializers {
         })*
     };
 }
-
 clamped_deserializers! {
     deserialize_mic_volume = MIC_VOLUME_MAX;
     deserialize_mic_mute_led_brightness = MIC_MUTE_LED_MAX;
     deserialize_inactive_time = INACTIVE_TIME_MAX;
     deserialize_bt_call_volume = BT_CALL_VOLUME_MAX;
 }
-
 fn deserialize_optional_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     Ok(match Option::<toml::Value>::deserialize(d)? {
         Some(toml::Value::Boolean(value)) => Some(value),
         _ => None,
     })
 }
-
 fn deserialize_optional_rgb<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Rgb>, D::Error> {
     Ok(match Option::<toml::Value>::deserialize(d)? {
         Some(toml::Value::String(text)) => Rgb::parse(&text),
         _ => None,
     })
 }
-
 fn deserialize_optional_equalizer_mode<'de, D>(d: D) -> Result<Option<EqualizerMode>, D::Error>
 where
     D: Deserializer<'de>,
@@ -121,7 +96,6 @@ where
         _ => None,
     })
 }
-
 fn deserialize_anc_startup_mode<'de, D>(d: D) -> Result<Option<AncStartupMode>, D::Error>
 where
     D: Deserializer<'de>,
@@ -129,7 +103,6 @@ where
     Ok(clamped_u8(Option::<toml::Value>::deserialize(d)?, u8::MAX)
         .and_then(AncStartupMode::from_index))
 }
-
 fn deserialize_optional_equalizer_curve<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<f64>>, D::Error>
@@ -153,7 +126,6 @@ where
     }
     Ok(Some(curve))
 }
-
 fn deserialize_optional_parametric_equalizer<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<ParametricBand>>, D::Error>
@@ -179,7 +151,6 @@ where
     }
     Ok(Some(bands))
 }
-
 fn deserialize_anc_button_modes<'de, D>(deserializer: D) -> Result<Option<AncButtonModes>, D::Error>
 where
     D: Deserializer<'de>,
@@ -195,51 +166,31 @@ where
         .map_err(|err: toml::de::Error| serde::de::Error::custom(err.to_string()))?;
     Ok(Some(modes))
 }
-
-/// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
 pub fn device_key(device: Option<DeviceId>) -> String {
     device
         .map(|device| device.to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
-
-/// Per-device cache persisted as `[devices."vid:pid"]` tables.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceStates {
     pub devices: BTreeMap<String, DeviceState>,
 }
-
 impl DeviceStates {
-    /// Cached state for `device`, if any.
     pub fn get(&self, device: Option<DeviceId>) -> Option<&DeviceState> {
         self.devices.get(&device_key(device))
     }
-
-    /// Mutable cached state for `device`, creating an empty entry when missing.
     pub fn entry(&mut self, device: Option<DeviceId>) -> &mut DeviceState {
         self.devices.entry(device_key(device)).or_default()
     }
 }
-
-/// Quiet period after the last sidetone change before it is written.
 pub const WRITE_DEBOUNCE: Duration = Duration::from_millis(60);
-
-/// Maximum time a pending sidetone write may wait while keys keep arriving.
 pub const WRITE_MAX_LATENCY: Duration = Duration::from_millis(200);
-
-/// Pending sidetone write queue with debounce support.
-///
-/// Key presses update [`UiState::sidetone`] immediately through
-/// [`apply_action`], while the device write waits until [`flush`] is called.
-/// Only the final desired level is sent, and a change that returns to the
-/// last written level is skipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidetoneWriter {
     pending: Option<u8>,
     baseline: u8,
 }
-
 impl SidetoneWriter {
     pub fn new(initial: u8) -> Self {
         Self {
@@ -247,112 +198,72 @@ impl SidetoneWriter {
             baseline: initial.min(SIDETONE_MAX),
         }
     }
-
     /// The level waiting to be written, if any.
     #[cfg(test)]
     pub fn pending(&self) -> Option<u8> {
         self.pending
     }
-
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
-
-    /// Remember a new desired level, replacing an earlier pending one.
     pub fn request(&mut self, level: u8) {
         self.pending = Some(level.min(SIDETONE_MAX));
     }
-
-    /// Update the level the device is believed to have after a status read.
     pub fn sync_baseline(&mut self, level: u8) {
         self.baseline = level.min(SIDETONE_MAX);
     }
-
-    /// Send the pending level to the device if it actually changed.
-    ///
-    /// Returns whether a write was attempted. Success clears `last_error`;
-    /// failure records it.
     pub fn flush(&mut self, state: &mut UiState, headset: &dyn Headset) -> bool {
         let Some(level) = self.pending.take() else {
             return false;
         };
-
         if !state.has_sidetone || level == self.baseline {
             return false;
         }
-
         self.baseline = level;
-
         match headset.set_sidetone(level) {
             Ok(()) => state.last_error = None,
             Err(err) => state.last_error = Some(err.to_string()),
         }
-
         true
     }
 }
-
-/// Whether a pending write should be flushed now.
 pub fn write_due(first_pending: Instant, last_change: Instant, now: Instant) -> bool {
     now.duration_since(last_change) >= WRITE_DEBOUNCE
         || now.duration_since(first_pending) >= WRITE_MAX_LATENCY
 }
-
-/// State rendered by the TUI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub sidetone: u8,
-    /// Battery percentage, or `None` when it cannot be read.
     pub battery: Option<i32>,
     pub battery_state: BatteryState,
-    /// Estimated minutes until the battery is empty, when reported.
     pub time_to_empty_min: Option<u32>,
-    /// Estimated minutes until the battery is full, when reported.
     pub time_to_full_min: Option<u32>,
-    /// Battery voltage in millivolts, when reported.
     pub battery_voltage_mv: Option<u32>,
     pub device_name: String,
-    /// USB vendor/product ID reported by HeadsetControl, when present.
     pub device_id: Option<DeviceId>,
     pub has_sidetone: bool,
-    /// Whether the level shown was read from the device instead of remembered.
     pub sidetone_reported: bool,
     pub verbose_mode: bool,
     pub mode: Mode,
-    /// Sidetone levels assigned to the fixed keys `1`-`5`.
     pub presets: [u8; 5],
-    /// Capabilities reported by the current device.
     pub capabilities: Vec<String>,
-    /// Whether the microphone is currently muted, when reported.
     pub mic_muted: Option<bool>,
-    /// Whether the boom microphone is attached, when reported.
     pub mic_attached: Option<bool>,
-    /// Chat-mix balance (0-128), when reported.
     pub chatmix: Option<u8>,
-    /// Headset volume level reported by the device, when readable.
     pub reported_volume: Option<u8>,
-    /// Equalizer preset names in device order.
     pub equalizer_presets: Vec<String>,
-    /// Number of built-in equalizer presets, when reported separately.
     pub equalizer_presets_count: Option<u8>,
-    /// Equalizer metadata reported by the device.
     pub equalizer_info: Option<EqualizerInfo>,
-    /// Preset curves in the same order as `equalizer_presets`.
     pub equalizer_preset_curves: Vec<Vec<f64>>,
-    /// Locally remembered volume, ANC and equalizer values.
     pub device_state: DeviceState,
-    /// Locally remembered lights state (there is no status read for lights).
     pub lights_on: bool,
-    /// Last failure reported by the headset backend, if any.
     pub last_error: Option<String>,
 }
-
 macro_rules! ui_state {
     ($($field:ident: $value:expr),* $(,)?) => {
         Self { $($field: $value),* }
     };
 }
-
 impl UiState {
     pub fn new(sidetone: u8, mode: Mode) -> Self {
         ui_state! {
@@ -365,42 +276,27 @@ impl UiState {
             lights_on: false, last_error: None,
         }
     }
-
-    /// Effective volume shown in the device modal.
-    ///
-    /// A status read wins over the locally remembered value; the neutral
-    /// default is only used when neither is known.
     pub fn current_volume(&self) -> u8 {
         self.reported_volume
             .or(self.device_state.volume)
             .unwrap_or(DEFAULT_VOLUME)
             .min(SIDETONE_MAX)
     }
-
-    /// Effective ANC mode shown in the device modal.
     pub fn current_anc(&self) -> AncMode {
         self.device_state.anc.unwrap_or_default()
     }
-
-    /// Effective microphone volume shown in the device modal.
     pub fn current_mic_volume(&self) -> u8 {
         self.device_state
             .mic_volume
             .unwrap_or(DEFAULT_MIC_VOLUME)
             .min(MIC_VOLUME_MAX)
     }
-
-    /// Effective noise filter shown in the device modal.
     pub fn current_noise_filter(&self) -> NoiseFilter {
         self.device_state.noise_filter.unwrap_or_default()
     }
-
-    /// Effective rotate-to-mute setting shown in the device modal.
     pub fn current_rotate_to_mute(&self) -> bool {
         self.device_state.rotate_to_mute.unwrap_or(false)
     }
-
-    /// Effective microphone mute LED brightness shown in the device modal.
     pub fn current_mic_mute_led_brightness(&self) -> u8 {
         self.device_state
             .mic_mute_led_brightness
@@ -408,8 +304,6 @@ impl UiState {
             .min(MIC_MUTE_LED_MAX)
     }
 }
-
-/// What the event loop should do after an action was applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Continue,
@@ -419,20 +313,16 @@ pub enum Outcome {
     OpenPicker,
     OpenHelp,
 }
-
 macro_rules! copy_fields {
     ($dst:ident, $src:ident; $($field:ident),* $(,)?) => {
         $( $dst.$field = $src.$field; )*
     };
 }
-
 macro_rules! set_fields {
     ($dst:ident; $($field:ident = $value:expr),* $(,)?) => {
         $( $dst.$field = $value; )*
     };
 }
-
-/// Copy a status (or its absence) into the UI state.
 pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetError>) {
     match result {
         Ok(status) => {
@@ -445,7 +335,6 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.battery = Some(status.battery_level);
             state.reported_volume = status.volume;
             state.sidetone_reported = status.sidetone_level.is_some();
-
             // Only devices that can report the level update the gauge; on all
             // others the level last set through this app stays visible.
             if let Some(level) = status.sidetone_level {
@@ -467,13 +356,6 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
         }
     }
 }
-
-/// Apply one key action and report what the event loop should do next.
-///
-/// The sidetone shown in the UI always follows the key press: the gauge is a
-/// level selector, not a read-back of the device (HeadsetControl cannot read
-/// sidetone on all devices). The device write is queued in `writer` so rapid
-/// key repeats collapse into one write; the event loop flushes it later.
 pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWriter) -> Outcome {
     match action {
         Action::DecBy1 => shift(state, writer, -1),
@@ -491,113 +373,66 @@ pub fn apply_action(action: Action, state: &mut UiState, writer: &mut SidetoneWr
         Action::Quit => return Outcome::Quit,
         Action::None => {}
     }
-
     Outcome::Continue
 }
-
 fn shift(state: &mut UiState, writer: &mut SidetoneWriter, delta: i16) {
     let level = (i16::from(state.sidetone) + delta).clamp(0, i16::from(SIDETONE_MAX)) as u8;
     set_sidetone_level(state, writer, level);
 }
-
-/// Apply preset `index` through the normal sidetone path.
-///
-/// Missing indices are ignored; stored values above the maximum are clamped.
 fn set_preset(state: &mut UiState, writer: &mut SidetoneWriter, index: u8) {
     let Some(&preset) = state.presets.get(usize::from(index)) else {
         return;
     };
-
     set_sidetone_level(state, writer, preset.min(SIDETONE_MAX));
 }
-
-/// Adopt the parts of a saved configuration that are mirrored in [`UiState`].
 pub fn apply_saved_config(state: &mut UiState, config: &Config) {
     state.presets = config.presets;
 }
-
-/// Set the sidetone level and update the gauge, queuing the device write.
-///
-/// Devices without sidetone support are left untouched: no write is queued
-/// and the gauge keeps its previous value.
 pub fn set_sidetone_level(state: &mut UiState, writer: &mut SidetoneWriter, level: u8) {
     let level = level.min(SIDETONE_MAX);
-
     if !state.has_sidetone || state.sidetone == level {
         return;
     }
-
     state.sidetone = level;
     // The displayed value now comes from this write, not a device read.
     state.sidetone_reported = false;
     writer.request(level);
 }
-
-/// Format a duration in minutes as a compact human readable string.
-///
-/// Examples: `0m`, `45m`, `2h 24m`.
 pub fn format_minutes(minutes: u32) -> String {
     let hours = minutes / 60;
     let remainder = minutes % 60;
-
     if hours > 0 {
         format!("{hours}h {remainder}m")
     } else {
         format!("{remainder}m")
     }
 }
-
-/// Pick the level shown when the TUI starts.
-///
-/// A level reported by the device wins (it may have been changed elsewhere),
-/// then the level this app set last, then the configured default.
 pub fn initial_level(reported: Option<u8>, saved: Option<u8>, default: u8) -> u8 {
     reported.or(saved).unwrap_or(default).min(SIDETONE_MAX)
 }
-
-/// Read the sidetone level last saved by this app.
 pub fn saved_level(path: &Path) -> Option<u8> {
     let text = std::fs::read_to_string(path).ok()?;
     let level = text.trim().parse::<u16>().ok()?;
-
     Some(level.min(u16::from(SIDETONE_MAX)) as u8)
 }
-
-/// Persist the sidetone level this app last set, creating its directory when
-/// missing.
 pub fn save_level(path: &Path, level: u8) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
     std::fs::write(path, level.min(SIDETONE_MAX).to_string())
 }
-
-/// A sidetone adjustment requested from the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidetoneChange {
     Increase(u8),
     Decrease(u8),
     Set(u8),
 }
-
-/// Outcome of applying a [`SidetoneChange`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidetoneChangeOutcome {
-    /// The device was written and the new level persisted.
     Changed(u8),
-    /// The requested level equals the current one; nothing was written.
     Unchanged(u8),
-    /// The device does not support sidetone; nothing was written.
     Unsupported,
 }
-
-/// Apply a relative or absolute sidetone change for the command line.
-///
-/// The current level follows the same precedence as [`initial_level`]: a level
-/// reported by the device, then the saved level, then the configured default.
-/// Devices without sidetone support are left untouched, and an unchanged level
-/// exits without writing the device or touching the cache files.
 pub fn change_sidetone(
     headset: &dyn Headset,
     change: SidetoneChange,
@@ -608,28 +443,21 @@ pub fn change_sidetone(
     let status = headset
         .status()
         .map_err(|err| io::Error::other(err.to_string()))?;
-
     if !status.has_sidetone {
         return Ok(SidetoneChangeOutcome::Unsupported);
     }
-
     let saved = saved_level(level_path);
     let current = initial_level(status.sidetone_level, saved, config.default_sidetone);
     let next = apply_change(current, change);
-
     if next == current {
         return Ok(SidetoneChangeOutcome::Unchanged(current));
     }
-
     headset
         .set_sidetone(next)
         .map_err(|err| io::Error::other(err.to_string()))?;
     save_sidetone_state(level_path, state_path, next)?;
-
     Ok(SidetoneChangeOutcome::Changed(next))
 }
-
-/// Compute the new sidetone level for `change`, clamped to the valid range.
 fn apply_change(current: u8, change: SidetoneChange) -> u8 {
     match change {
         SidetoneChange::Increase(steps) => current.saturating_add(steps).min(SIDETONE_MAX),
@@ -637,42 +465,30 @@ fn apply_change(current: u8, change: SidetoneChange) -> u8 {
         SidetoneChange::Set(level) => level.min(SIDETONE_MAX),
     }
 }
-
-/// Persist the sidetone level and whether sidetone is on (`level > 0`).
 pub fn save_sidetone_state(level_path: &Path, state_path: &Path, level: u8) -> io::Result<()> {
     let level = level.min(SIDETONE_MAX);
     save_level(level_path, level)?;
     save_toggle_state(state_path, level > 0)
 }
-
-/// Read whether sidetone is currently toggled on.
 pub fn toggle_state(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .map(|value| value.trim() == "on")
         .unwrap_or(false)
 }
-
-/// Toggle sidetone between off and `default_sidetone`.
-///
-/// Returns the new on/off state. A `default_sidetone` of 0 means "no default
-/// configured", so nothing is changed and the previous state is returned.
 pub fn toggle_sidetone(
     headset: &dyn Headset,
     default_sidetone: u8,
     state_path: &Path,
 ) -> io::Result<bool> {
     let was_on = toggle_state(state_path);
-
     if default_sidetone == 0 {
         return Ok(was_on);
     }
-
     // Never write to a device that cannot control sidetone (or whose status
     // cannot be read); the toggle state stays unchanged in that case.
     if !matches!(headset.status(), Ok(status) if status.has_sidetone) {
         return Ok(was_on);
     }
-
     let level = if was_on {
         0
     } else {
@@ -681,48 +497,30 @@ pub fn toggle_sidetone(
     headset
         .set_sidetone(level)
         .map_err(|err| io::Error::other(err.to_string()))?;
-
     let now_on = level > 0;
     save_toggle_state(state_path, now_on)?;
     Ok(now_on)
 }
-
-/// Persist the toggle state, creating its directory when missing.
 pub fn save_toggle_state(path: &Path, on: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
     std::fs::write(path, if on { "on" } else { "off" })
 }
-
-/// Read the legacy locally remembered lights state; a missing or invalid file is off.
-///
-/// The legacy `headset-tui-lights-state` file is only read as a fallback for
-/// existing caches and is no longer written.
 pub fn lights_state(path: &Path) -> bool {
     toggle_state(path)
 }
-
-/// Merge the legacy lights state into the active device's cache entry.
-///
-/// When the active device has no `lights_on` value yet but the legacy file
-/// exists, its value is copied into `states` so the next successful cache save
-/// persists it in the per-device format. Returns the effective lights state.
 pub fn apply_legacy_lights(
     states: &mut DeviceStates,
     device: Option<DeviceId>,
     legacy_path: &Path,
 ) -> bool {
     let state = states.entry(device);
-
     if state.lights_on.is_none() && legacy_path.exists() {
         state.lights_on = Some(lights_state(legacy_path));
     }
-
     state.lights_on.unwrap_or(false)
 }
-
 fn write_setting<T: Copy>(
     headset: &dyn Headset,
     value: T,
@@ -733,12 +531,10 @@ fn write_setting<T: Copy>(
     update: impl FnOnce(&mut DeviceState, T),
 ) -> Result<(), String> {
     set(headset, value).map_err(|err| err.to_string())?;
-
     let previous = states.get(device).cloned();
     update(states.entry(device), value);
     commit_device_states(path, states, device, previous)
 }
-
 macro_rules! write_setters {
     ($($name:ident($arg:ident: $ty:ty), $set:expr, $update:expr;)*) => {
         $(pub fn $name(
@@ -752,11 +548,6 @@ macro_rules! write_setters {
         })*
     };
 }
-
-/// Write the lights state from the device modal and persist it on success.
-///
-/// On a backend failure the cache file is left untouched. The returned error
-/// text is suitable for the modal message and `last_error`.
 pub fn write_lights(
     headset: &dyn Headset,
     on: bool,
@@ -774,13 +565,11 @@ pub fn write_lights(
         |entry, on| entry.lights_on = Some(on),
     )
 }
-
 macro_rules! clamp_fields {
     ($state:ident; $($field:ident = $max:expr),* $(,)?) => {
         $( $state.$field = $state.$field.map(|value| value.min($max)); )*
     };
 }
-
 fn sanitize_device_state(state: &mut DeviceState) {
     clamp_fields!(
         state;
@@ -798,25 +587,9 @@ fn sanitize_device_state(state: &mut DeviceState) {
         });
     }
 }
-
-/// Read the per-device cache.
-///
-/// Both the current `[devices."vid:pid"]` format and the old flat
-/// `volume`/`anc`/`equalizer_preset` format are accepted. A flat file is
-/// migrated into `active_device`'s entry at load time. Missing or corrupt
-/// files yield an empty cache. Out-of-range volumes and microphone values are
-/// clamped; invalid fields are ignored per field.
 pub fn load_device_states(path: &Path, active_device: Option<DeviceId>) -> DeviceStates {
     load_device_states_migrating(path, active_device).0
 }
-
-/// Read the per-device cache and report whether a legacy flat file was
-/// migrated into the active device's entry.
-///
-/// The boolean is `true` only when an existing flat file contained non-default
-/// data that was converted to the per-device format in memory. Callers that
-/// can write the cache should persist it immediately so later loads do not
-/// migrate the old values into a different device.
 pub fn load_device_states_migrating(
     path: &Path,
     active_device: Option<DeviceId>,
@@ -831,7 +604,6 @@ pub fn load_device_states_migrating(
     let Some(table) = value.as_table() else {
         return empty();
     };
-
     if table.contains_key("devices") {
         let Ok(mut states) = toml::from_str::<DeviceStates>(&text) else {
             return empty();
@@ -839,7 +611,6 @@ pub fn load_device_states_migrating(
         states.devices.values_mut().for_each(sanitize_device_state);
         return (states, false);
     }
-
     let Ok(mut state) = toml::from_str::<DeviceState>(&text) else {
         return empty();
     };
@@ -847,25 +618,17 @@ pub fn load_device_states_migrating(
         return empty();
     }
     sanitize_device_state(&mut state);
-
     let mut states = DeviceStates::default();
     states.devices.insert(device_key(active_device), state);
     (states, true)
 }
-
-/// Persist the per-device cache, creating its directory when missing.
 pub fn save_device_states(path: &Path, states: &DeviceStates) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
     let content = toml::to_string(states).map_err(io::Error::other)?;
-
     std::fs::write(path, content)
 }
-
-/// Persist `states` after a device write, restoring the previous device entry
-/// when the cache cannot be written.
 fn commit_device_states(
     path: &Path,
     states: &mut DeviceStates,
@@ -881,7 +644,6 @@ fn commit_device_states(
     }
     Ok(())
 }
-
 write_setters! {
     write_volume(level: u8), |h, v| h.set_volume(v.min(SIDETONE_MAX)), |e, v| e.volume = Some(v.min(SIDETONE_MAX));
     write_mic_volume(level: u8), |h, v| h.set_mic_volume(v.min(MIC_VOLUME_MAX)), |e, v| e.mic_volume = Some(v.min(MIC_VOLUME_MAX));
@@ -892,28 +654,15 @@ write_setters! {
     write_equalizer_preset(preset: u8), |h, v| h.set_equalizer_preset(v), |e, v| { e.equalizer_preset = Some(v); e.equalizer_mode = Some(EqualizerMode::Preset) };
     write_volume_limiter(on: bool), |h, v| h.set_volume_limiter(v), |e, v| e.volume_limiter = Some(v);
 }
-
 write_setters! {
     write_equalizer_curve(bands: &[f64]), |h, v| h.set_equalizer(v), |e, v| { e.equalizer_curve = Some(v.to_vec()); e.equalizer_mode = Some(EqualizerMode::Custom) };
     write_parametric_equalizer(bands: &[ParametricBand]), |h, v| h.set_parametric_equalizer(v), |e, v| { e.parametric_equalizer = Some(v.to_vec()); e.equalizer_mode = Some(EqualizerMode::Parametric) };
 }
-
-/// Summary of a saved equalizer profile that was applied to a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedEqProfile {
     pub kind: &'static str,
     pub bands: usize,
 }
-
-/// Validate and write a saved equalizer profile, updating the per-device cache.
-///
-/// Custom profiles require the `equalizer` capability and reported equalizer
-/// metadata, and are snapped/clamped to the device range before writing;
-/// parametric profiles require the `parametric equalizer` capability and use
-/// the reported gain limits when available. The write goes through
-/// [`write_equalizer_curve`] or [`write_parametric_equalizer`], so the cached
-/// curve/bands and `equalizer_mode` update only after a successful headset
-/// write and are rolled back when saving the cache fails.
 pub fn apply_equalizer_profile(
     headset: &dyn Headset,
     name: &str,
@@ -955,7 +704,6 @@ pub fn apply_equalizer_profile(
         }
     }
 }
-
 write_setters! {
     write_light_color(color: Rgb), |h, v| h.set_light_color(v), |e, v| { e.light_color = Some(v); e.lights_on = Some(true) };
     write_notification_sound(on: bool), |h, v| h.set_notification_sound(v), |e, v| e.notification_sound = Some(v);
@@ -966,7 +714,6 @@ write_setters! {
     write_anc_startup_mode(mode: AncStartupMode), |h, v| h.set_anc_startup_mode(v), |e, v| e.anc_startup_mode = Some(v);
     write_anc_button_modes(modes: AncButtonModes), |h, v| h.set_anc_button_modes(v), |e, v| e.anc_button_modes = Some(v);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
