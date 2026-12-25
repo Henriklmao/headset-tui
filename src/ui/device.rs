@@ -7,6 +7,8 @@ use crate::device_editor::{
 };
 use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
 use crate::headset::Rgb;
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -23,6 +25,22 @@ macro_rules! match_map {
     ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => {
         match $value { $($pat $(if $guard)? => $val),+ }
     };
+}
+
+fn styled_line(text: impl Into<Cow<'static, str>>, style: Style) -> Line<'static> {
+    Line::from(Span::styled(text, style))
+}
+
+fn extend_styled(lines: &mut Vec<Line<'static>>, texts: Vec<String>, style: Style) {
+    lines.extend(texts.into_iter().map(|line| styled_line(line, style)));
+}
+
+fn selected_style(selected: bool, theme: &Theme) -> Style {
+    match_map! { selected; true => theme.selected(), false => Style::default() }
+}
+
+fn wrapped_rows(text: Option<&str>, width: usize) -> usize {
+    text.map_or(0, |text| wrap_message(text, width).len())
 }
 
 /// One rendered entry in the device list. Section headings are not selectable;
@@ -132,8 +150,6 @@ fn row_text(editor: &DeviceEditor, row: DeviceRow) -> String {
     }
 }
 
-/// Style successful profile operations with the success role and other
-/// modal messages as errors.
 pub(super) fn message_style(message: &str, theme: &Theme) -> Style {
     if message.starts_with("Saved profile \"")
         || message.starts_with("Loaded profile \"")
@@ -145,7 +161,6 @@ pub(super) fn message_style(message: &str, theme: &Theme) -> Style {
     }
 }
 
-/// Draw the device controls modal centered over the main screen.
 pub(super) fn draw_device_modal(
     f: &mut Frame,
     area: Rect,
@@ -157,48 +172,21 @@ pub(super) fn draw_device_modal(
     let list_entries = device_list_entries(&rows);
     let message = editor.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let desired_height = match editor.view() {
-        DeviceView::List => {
-            let message_rows = message
-                .map(|message| wrap_message(message, estimated_inner_width).len())
-                .unwrap_or(0);
-            let content_rows = if rows.is_empty() {
-                1
-            } else {
-                list_entries.len()
-            };
-            (content_rows as u16)
-                .saturating_add(message_rows as u16)
-                .saturating_add(5)
-        }
-        DeviceView::AncButtonModes(_) => {
-            let message_rows = message
-                .map(|message| wrap_message(message, estimated_inner_width).len())
-                .unwrap_or(0);
-            let content_rows = 1 + ButtonModesEditor::LABELS.len() + message_rows;
-            (content_rows as u16).saturating_add(5)
-        }
+    let message_rows = wrapped_rows(message.map(String::as_str), estimated_inner_width);
+    let desired_height = match_map! { editor.view();
+        DeviceView::List => (list_entries.len().max(1) as u16).saturating_add(message_rows as u16).saturating_add(5),
+        DeviceView::AncButtonModes(_) => ((1 + ButtonModesEditor::LABELS.len() + message_rows) as u16).saturating_add(5),
         DeviceView::EqualizerHub(hub) => {
-            let message_rows = message
-                .map(|message| wrap_message(message, estimated_inner_width).len())
-                .unwrap_or(0);
-            let note_rows = if super::equalizer::equalizer_hub_shows_note(message.is_some()) {
-                wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len()
-            } else {
-                0
-            };
+            let note_rows = if super::equalizer::equalizer_hub_shows_note(message.is_some()) { wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len() } else { 0 };
             let profile_rows = usize::from(editor.profile_count() > 0);
-            let content_rows =
-                1 + hub.modes().len().max(1) + profile_rows + message_rows + note_rows;
+            let content_rows = 1 + hub.modes().len().max(1) + profile_rows + message_rows + note_rows;
             u16::try_from(content_rows.saturating_add(5)).unwrap_or(u16::MAX)
-        }
+        },
         DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
     };
     let desired_height = desired_height.min(area.height);
-    let device_name = if editor.device_name.is_empty() {
-        "Unknown Device"
-    } else {
-        editor.device_name.as_str()
+    let device_name = match_map! { editor.device_name.is_empty();
+        true => "Unknown Device", false => editor.device_name.as_str(),
     };
     let title = format!(" Device controls — {device_name} ");
     let modal = ModalFrame::new(area, 78, desired_height, title, theme);
@@ -209,88 +197,43 @@ pub(super) fn draw_device_modal(
             let style = message_style(message, theme);
             wrap_message(message, inner_width)
                 .into_iter()
-                .map(|line| Line::from(Span::styled(line, style)))
+                .map(|line| styled_line(line, style))
                 .collect()
         })
         .unwrap_or_default();
-
     if let DeviceView::AncButtonModes(subview) = editor.view() {
-        let mut lines = Vec::new();
-        lines.push(Line::from(Span::styled(
-            "ANC button modes",
-            theme.heading(),
-        )));
+        let mut lines = vec![styled_line("ANC button modes", theme.heading())];
         for (index, label) in ButtonModesEditor::LABELS.iter().enumerate() {
-            let line_style = if index == subview.selected() {
-                theme.selected()
-            } else {
-                Style::default()
-            };
+            let line_style = selected_style(index == subview.selected(), theme);
             let checkbox = if subview.is_checked(index) { "x" } else { " " };
             let text = format!("[{checkbox}] {label}");
             let padded = format!("{text:<width$}", width = inner_width);
-            lines.push(Line::from(Span::styled(padded, line_style)));
+            lines.push(styled_line(padded, line_style));
         }
         lines.extend(message_lines.iter().cloned());
         f.render_widget(Paragraph::new(lines), inner);
         return;
     }
-
-    let lines = match editor.view() {
-        DeviceView::List => {
-            device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme)
-        }
-        DeviceView::EqualizerHub(hub) => {
-            super::equalizer::equalizer_hub_lines(inner, editor, hub, &message_lines, theme)
-        }
-        DeviceView::EqualizerCurve(custom) => {
-            super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme)
-        }
-        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(
-            inner,
-            editor,
-            param,
-            &message_lines,
-            theme,
-        ),
+    let lines = match_map! { editor.view();
+        DeviceView::List => device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme),
+        DeviceView::EqualizerHub(hub) => super::equalizer::equalizer_hub_lines(inner, editor, hub, &message_lines, theme),
+        DeviceView::EqualizerCurve(custom) => super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme),
+        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(inner, editor, param, &message_lines, theme),
         DeviceView::AncButtonModes(_) => unreachable!("handled above"),
     };
-
     f.render_widget(Paragraph::new(lines), inner);
-
-    match editor.view() {
-        DeviceView::EqualizerCurve(custom) => {
-            if let Some(overlay) = custom.profile_overlay() {
-                draw_profile_overlay(
-                    f,
-                    area,
-                    editor,
-                    overlay,
-                    |name, profile| validate_custom_profile(name, profile, &custom.info).is_ok(),
-                    theme,
-                );
-            }
-        }
-        DeviceView::Parametric(param) => {
-            if let Some(overlay) = param.profile_overlay() {
-                draw_profile_overlay(
-                    f,
-                    area,
-                    editor,
-                    overlay,
-                    |name, profile| {
-                        validate_parametric_profile(name, profile, param.info.as_ref()).is_ok()
-                    },
-                    theme,
-                );
-            }
-        }
+    match_map! { editor.view();
+        DeviceView::EqualizerCurve(custom) => if let Some(overlay) = custom.profile_overlay() {
+            let info = &custom.info;
+            draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_custom_profile(name, profile, info).is_ok(), theme);
+        },
+        DeviceView::Parametric(param) => if let Some(overlay) = param.profile_overlay() {
+            let info = param.info.as_ref();
+            draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_parametric_profile(name, profile, info).is_ok(), theme);
+        },
         _ => {}
     }
-
-    if editor.is_color_picker_open()
-        && let Some(picker) = editor.color_picker()
-    {
+    if let Some(picker) = editor.color_picker() {
         draw_light_color_picker(f, area, picker, theme);
     }
 }
@@ -437,38 +380,26 @@ fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, them
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_profile_overlay<F>(
+fn draw_profile_overlay<F: Fn(&str, &EqProfile) -> bool>(
     f: &mut Frame,
     area: Rect,
     editor: &DeviceEditor,
     overlay: &ProfileOverlay,
     compatible: F,
     theme: &Theme,
-) where
-    F: Fn(&str, &EqProfile) -> bool,
-{
+) {
     let entries = editor.device_profiles();
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(60).saturating_sub(2));
-    let confirm_rows = overlay
+    let delete_text = overlay
         .delete_confirm()
-        .map(|name| {
-            wrap_message(
-                &format!("Delete profile \"{name}\"?"),
-                estimated_inner_width,
-            )
-            .len()
-        })
-        .unwrap_or(0);
-    let message_rows = editor
-        .message
-        .as_deref()
-        .map(|message| wrap_message(message, estimated_inner_width).len())
-        .unwrap_or(0);
-    let list_rows = entries.len().max(1);
-    let bottom_rows = confirm_rows + message_rows;
+        .map(|name| format!("Delete profile \"{name}\"?"));
+    let confirm_rows = wrapped_rows(delete_text.as_deref(), estimated_inner_width);
+    let message_rows = wrapped_rows(editor.message.as_deref(), estimated_inner_width);
     let max_height = usize::from(area.height).max(3);
-    let desired_height = list_rows
-        .saturating_add(bottom_rows)
+    let desired_height = entries
+        .len()
+        .max(1)
+        .saturating_add(confirm_rows + message_rows)
         .saturating_add(2)
         .min(max_height) as u16;
     let title = format!(" Saved profiles ({}) ", entries.len());
@@ -477,35 +408,29 @@ fn draw_profile_overlay<F>(
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
 
-    let confirm_lines: Vec<String> = overlay
-        .delete_confirm()
-        .map(|name| wrap_message(&format!("Delete profile \"{name}\"?"), inner_width))
+    let confirm_lines: Vec<String> = delete_text
+        .as_deref()
+        .map(|text| wrap_message(text, inner_width))
         .unwrap_or_default();
-    let bottom_fixed = confirm_lines.len();
-    let list_reserve = 1usize.min(inner_height.saturating_sub(bottom_fixed));
-    let message_budget = inner_height.saturating_sub(bottom_fixed + list_reserve);
+    let list_reserve = 1usize.min(inner_height.saturating_sub(confirm_lines.len()));
+    let message_budget = inner_height.saturating_sub(confirm_lines.len() + list_reserve);
     let message_lines: Vec<String> = editor
         .message
-        .as_deref()
-        .map(|message| wrap_message(message, inner_width))
-        .unwrap_or_default()
-        .into_iter()
+        .iter()
+        .flat_map(|message| wrap_message(message, inner_width))
         .take(message_budget)
         .collect();
-    let bottom_rows = confirm_lines.len() + message_lines.len();
-    let list_height = inner_height.saturating_sub(bottom_rows);
+    let list_height = inner_height.saturating_sub(confirm_lines.len() + message_lines.len());
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines = Vec::new();
     if list_height > 0 {
         if entries.is_empty() {
-            lines.push(Line::from(Span::styled("No saved profiles", theme.muted())));
+            lines.push(styled_line("No saved profiles", theme.muted()));
         } else {
             let selected = overlay.selected().min(entries.len() - 1);
             let scroll = ScrollWindow::new(entries.len(), selected, list_height);
             let indicator_style = theme.muted();
-            if let Some(indicator) = scroll.up_indicator(indicator_style) {
-                lines.push(indicator);
-            }
+            lines.extend(scroll.up_indicator(indicator_style));
             for (index, (name, profile)) in entries
                 .iter()
                 .enumerate()
@@ -516,31 +441,19 @@ fn draw_profile_overlay<F>(
                 let marker = if is_compatible { "  " } else { "! " };
                 let text = format!("{marker}{name} ({})", profile.summary());
                 let padded = fit_display_width(&text, inner_width);
-                let style = if index == selected {
-                    theme.selected()
-                } else if is_compatible {
-                    Style::default()
-                } else {
-                    theme.read_only()
+                let style = match_map! { (index == selected, is_compatible);
+                    (true, _) => theme.selected(),
+                    (false, true) => Style::default(),
+                    (false, false) => theme.read_only(),
                 };
-                lines.push(Line::from(Span::styled(padded, style)));
+                lines.push(styled_line(padded, style));
             }
-            if let Some(indicator) = scroll.down_indicator(indicator_style) {
-                lines.push(indicator);
-            }
+            lines.extend(scroll.down_indicator(indicator_style));
         }
     }
-    for line in confirm_lines {
-        lines.push(Line::from(Span::styled(line, theme.warning())));
-    }
-    let overlay_message_style = editor
-        .message
-        .as_deref()
-        .map(|message| message_style(message, theme))
-        .unwrap_or_else(|| theme.error());
-    for line in message_lines {
-        lines.push(Line::from(Span::styled(line, overlay_message_style)));
-    }
+    extend_styled(&mut lines, confirm_lines, theme.warning());
+    let overlay_message_style = message_style(editor.message.as_deref().unwrap_or_default(), theme);
+    extend_styled(&mut lines, message_lines, overlay_message_style);
     f.render_widget(Paragraph::new(lines), inner);
 }
 
