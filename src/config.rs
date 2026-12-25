@@ -9,68 +9,79 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-/// Keybindings.
-#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
-pub struct KeyConfig {
-    pub dec1: KeyBinding,
-    pub dec10: KeyBinding,
-    pub inc1: KeyBinding,
-    pub inc10: KeyBinding,
-    pub full: KeyBinding,
-    pub none: KeyBinding,
-    pub quit: KeyBinding,
-    pub config: KeyBinding,
-    pub device: KeyBinding,
-    pub device_select: KeyBinding,
-    pub verbose: KeyBinding,
-    pub help: KeyBinding,
-}
+macro_rules! key_config {
+    (
+        fields { $($field:ident: $variant:ident, $name:literal, $label:literal, $default:literal;)+ }
+        enum [$($ordered:ident),+ $(,)?]
+    ) => {
+        #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+        pub struct KeyConfig { $(pub $field: KeyBinding,)+ }
 
-/// Raw keybindings used to fill missing fields from defaults.
-#[derive(Deserialize)]
-struct RawKeyConfig {
-    dec1: Option<KeyBinding>,
-    dec10: Option<KeyBinding>,
-    inc1: Option<KeyBinding>,
-    inc10: Option<KeyBinding>,
-    full: Option<KeyBinding>,
-    none: Option<KeyBinding>,
-    quit: Option<KeyBinding>,
-    config: Option<KeyBinding>,
-    device: Option<KeyBinding>,
-    device_select: Option<KeyBinding>,
-    verbose: Option<KeyBinding>,
-    help: Option<KeyBinding>,
-}
+        #[derive(Deserialize)]
+        struct RawKeyConfig { $($field: Option<KeyBinding>,)+ }
 
-impl<'de> Deserialize<'de> for KeyConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = RawKeyConfig::deserialize(deserializer)?;
-        let defaults = KeyConfig::default();
-        let mut keys = KeyConfig {
-            dec1: raw.dec1.unwrap_or(defaults.dec1),
-            dec10: raw.dec10.unwrap_or(defaults.dec10),
-            inc1: raw.inc1.unwrap_or(defaults.inc1),
-            inc10: raw.inc10.unwrap_or(defaults.inc10),
-            full: raw.full.unwrap_or(defaults.full),
-            none: raw.none.unwrap_or(defaults.none),
-            quit: raw.quit.unwrap_or(defaults.quit),
-            config: raw.config.unwrap_or(defaults.config),
-            device: raw.device.unwrap_or(defaults.device),
-            device_select: raw.device_select.unwrap_or(defaults.device_select),
-            verbose: raw.verbose.unwrap_or(defaults.verbose),
-            help: raw.help.unwrap_or(defaults.help),
-        };
-
-        if raw.device_select.is_none() {
-            keys.device_select = default_device_select(&keys, defaults.device_select);
+        impl Default for KeyConfig {
+            fn default() -> Self {
+                Self { $($field: KeyBinding::Char($default),)+ }
+            }
         }
 
-        Ok(keys)
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum KeyField { $($ordered,)+ }
+
+        impl KeyField {
+            pub const ALL: [KeyField; 12] = [$(KeyField::$ordered),+];
+
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label,)+ }
+            }
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name,)+ }
+            }
+
+            pub fn get(self, keys: &KeyConfig) -> KeyBinding {
+                match self { $(Self::$variant => keys.$field,)+ }
+            }
+
+            pub fn set(self, keys: &mut KeyConfig, value: KeyBinding) {
+                match self { $(Self::$variant => keys.$field = value,)+ }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for KeyConfig {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = RawKeyConfig::deserialize(deserializer)?;
+                let defaults = KeyConfig::default();
+                let mut keys = KeyConfig { $($field: raw.$field.unwrap_or(defaults.$field),)+ };
+                if raw.device_select.is_none() {
+                    keys.device_select = default_device_select(&keys, defaults.device_select);
+                }
+                Ok(keys)
+            }
+        }
+    };
+}
+
+key_config! {
+    fields {
+        dec1: Dec1, "dec1", "Decrease sidetone by 1", 'a';
+        dec10: Dec10, "dec10", "Decrease sidetone by 10", 's';
+        inc1: Inc1, "inc1", "Increase sidetone by 1", 'd';
+        inc10: Inc10, "inc10", "Increase sidetone by 10", 'w';
+        full: Full, "full", "Set sidetone to full (128)", 'f';
+        none: None, "none", "Set sidetone to none (0)", 'e';
+        quit: Quit, "quit", "Quit the application", 'q';
+        config: Config, "config", "Open configuration menu", 'c';
+        device: Device, "device", "Open device controls", 'm';
+        device_select: DeviceSelect, "device_select", "Select headset", 'p';
+        verbose: Verbose, "verbose", "Toggle verbose mode", 'v';
+        help: Help, "help", "Show key help", '?';
     }
+    enum [Dec1, Dec10, Inc1, Inc10, Full, None, Config, Device, DeviceSelect, Verbose, Help, Quit]
 }
 
 /// Choose the default `device_select` binding without shadowing an existing
@@ -78,10 +89,9 @@ impl<'de> Deserialize<'de> for KeyConfig {
 fn default_device_select(keys: &KeyConfig, preferred: KeyBinding) -> KeyBinding {
     let used = |candidate: KeyBinding| {
         let candidate = candidate.normalised();
-        KeyField::ALL
-            .into_iter()
-            .filter(|field| *field != KeyField::DeviceSelect)
-            .any(|field| field.get(keys).normalised() == candidate)
+        KeyField::ALL.iter().any(|field| {
+            *field != KeyField::DeviceSelect && field.get(keys).normalised() == candidate
+        })
     };
 
     let preferred = preferred.normalised();
@@ -89,140 +99,10 @@ fn default_device_select(keys: &KeyConfig, preferred: KeyBinding) -> KeyBinding 
         return preferred;
     }
 
-    for byte in b'a'..=b'z' {
-        let candidate = KeyBinding::Char(char::from(byte));
-        if !is_reserved_binding(candidate) && !used(candidate) {
-            return candidate;
-        }
-    }
-
-    preferred
-}
-
-impl Default for KeyConfig {
-    fn default() -> Self {
-        Self {
-            dec1: KeyBinding::Char('a'),
-            dec10: KeyBinding::Char('s'),
-            inc1: KeyBinding::Char('d'),
-            inc10: KeyBinding::Char('w'),
-            full: KeyBinding::Char('f'),
-            none: KeyBinding::Char('e'),
-            quit: KeyBinding::Char('q'),
-            config: KeyBinding::Char('c'),
-            device: KeyBinding::Char('m'),
-            device_select: KeyBinding::Char('p'),
-            verbose: KeyBinding::Char('v'),
-            help: KeyBinding::Char('?'),
-        }
-    }
-}
-
-/// One configurable keybinding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyField {
-    Dec1,
-    Dec10,
-    Inc1,
-    Inc10,
-    Full,
-    None,
-    Config,
-    Device,
-    DeviceSelect,
-    Verbose,
-    Help,
-    Quit,
-}
-
-impl KeyField {
-    /// Every keybinding, in the order the dialogs list them.
-    pub const ALL: [KeyField; 12] = [
-        KeyField::Dec1,
-        KeyField::Dec10,
-        KeyField::Inc1,
-        KeyField::Inc10,
-        KeyField::Full,
-        KeyField::None,
-        KeyField::Config,
-        KeyField::Device,
-        KeyField::DeviceSelect,
-        KeyField::Verbose,
-        KeyField::Help,
-        KeyField::Quit,
-    ];
-
-    /// Human readable description, matching the key binding dialogs.
-    pub fn label(self) -> &'static str {
-        match self {
-            KeyField::Dec1 => "Decrease sidetone by 1",
-            KeyField::Dec10 => "Decrease sidetone by 10",
-            KeyField::Inc1 => "Increase sidetone by 1",
-            KeyField::Inc10 => "Increase sidetone by 10",
-            KeyField::Full => "Set sidetone to full (128)",
-            KeyField::None => "Set sidetone to none (0)",
-            KeyField::Config => "Open configuration menu",
-            KeyField::Device => "Open device controls",
-            KeyField::DeviceSelect => "Select headset",
-            KeyField::Verbose => "Toggle verbose mode",
-            KeyField::Help => "Show key help",
-            KeyField::Quit => "Quit the application",
-        }
-    }
-
-    /// Name used in the TOML file and in conflict messages.
-    pub fn name(self) -> &'static str {
-        match self {
-            KeyField::Dec1 => "dec1",
-            KeyField::Dec10 => "dec10",
-            KeyField::Inc1 => "inc1",
-            KeyField::Inc10 => "inc10",
-            KeyField::Full => "full",
-            KeyField::None => "none",
-            KeyField::Config => "config",
-            KeyField::Device => "device",
-            KeyField::DeviceSelect => "device_select",
-            KeyField::Verbose => "verbose",
-            KeyField::Help => "help",
-            KeyField::Quit => "quit",
-        }
-    }
-
-    /// The binding currently assigned to this field.
-    pub fn get(self, keys: &KeyConfig) -> KeyBinding {
-        match self {
-            KeyField::Dec1 => keys.dec1,
-            KeyField::Dec10 => keys.dec10,
-            KeyField::Inc1 => keys.inc1,
-            KeyField::Inc10 => keys.inc10,
-            KeyField::Full => keys.full,
-            KeyField::None => keys.none,
-            KeyField::Config => keys.config,
-            KeyField::Device => keys.device,
-            KeyField::DeviceSelect => keys.device_select,
-            KeyField::Verbose => keys.verbose,
-            KeyField::Help => keys.help,
-            KeyField::Quit => keys.quit,
-        }
-    }
-
-    /// Bind `value` to this field.
-    pub fn set(self, keys: &mut KeyConfig, value: KeyBinding) {
-        match self {
-            KeyField::Dec1 => keys.dec1 = value,
-            KeyField::Dec10 => keys.dec10 = value,
-            KeyField::Inc1 => keys.inc1 = value,
-            KeyField::Inc10 => keys.inc10 = value,
-            KeyField::Full => keys.full = value,
-            KeyField::None => keys.none = value,
-            KeyField::Config => keys.config = value,
-            KeyField::Device => keys.device = value,
-            KeyField::DeviceSelect => keys.device_select = value,
-            KeyField::Verbose => keys.verbose = value,
-            KeyField::Help => keys.help = value,
-            KeyField::Quit => keys.quit = value,
-        }
-    }
+    (b'a'..=b'z')
+        .map(|byte| KeyBinding::Char(char::from(byte)))
+        .find(|&candidate| !is_reserved_binding(candidate) && !used(candidate))
+        .unwrap_or(preferred)
 }
 
 /// Whether a binding is reserved for a built-in fixed shortcut.
