@@ -2,226 +2,112 @@ use crate::config::{KeyConfig, KeyField};
 use crate::keybinding::{KeyBinding, SpecialKey, normalise_char};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use std::time::Duration;
-
+#[rustfmt::skip]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    DecBy1,
-    DecBy10,
-    IncBy1,
-    IncBy10,
-    SetFull,
-    SetNone,
-    SetPreset(u8),
-    ToggleVerbose,
-    Config,
-    Device,
-    PickDevice,
-    Help,
-    Quit,
-    None,
-}
-
+pub enum Action { DecBy1, DecBy10, IncBy1, IncBy10, SetFull, SetNone, SetPreset(u8), ToggleVerbose, Config, Device, PickDevice, Help, Quit, None }
 impl KeyField {
-    /// The action this configurable field triggers.
     pub fn action(self) -> Action {
-        match self {
-            KeyField::Dec1 => Action::DecBy1,
-            KeyField::Dec10 => Action::DecBy10,
-            KeyField::Inc1 => Action::IncBy1,
-            KeyField::Inc10 => Action::IncBy10,
-            KeyField::Full => Action::SetFull,
-            KeyField::None => Action::SetNone,
-            KeyField::Config => Action::Config,
-            KeyField::Device => Action::Device,
-            KeyField::DeviceSelect => Action::PickDevice,
-            KeyField::Verbose => Action::ToggleVerbose,
-            KeyField::Help => Action::Help,
-            KeyField::Quit => Action::Quit,
-        }
+        macro_rules! map { ($($field:ident => $action:ident),* $(,)?) => {
+            match self { $(KeyField::$field => Action::$action,)* }
+        }; }
+        map! { Dec1 => DecBy1, Dec10 => DecBy10, Inc1 => IncBy1, Inc10 => IncBy10, Full => SetFull, None => SetNone, Config => Config, Device => Device, DeviceSelect => PickDevice, Verbose => ToggleVerbose, Help => Help, Quit => Quit }
     }
 }
-
-/// One raw terminal input event relevant to the TUI.
+#[rustfmt::skip]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputEvent {
-    Key(KeyEvent),
-    Mouse(MouseEvent),
-}
-
+pub enum InputEvent { Key(KeyEvent), Mouse(MouseEvent) }
 fn input_event_from(event: Event) -> Option<InputEvent> {
-    match event {
-        Event::Key(key) => Some(InputEvent::Key(key)),
-        Event::Mouse(mouse) => Some(InputEvent::Mouse(mouse)),
-        _ => None,
-    }
+    macro_rules! wrap { ($($variant:ident),*) => {
+        match event { $(Event::$variant(value) => Some(InputEvent::$variant(value)),)* _ => None }
+    }; }
+    wrap!(Key, Mouse)
 }
-
-/// Poll the terminal for up to `timeout` and return a raw key or mouse event.
-///
-/// Resize and other terminal events are ignored. The configuration modal and
-/// device controls need raw events, while the main screen maps keys to an
-/// [`Action`] with [`key_to_action`].
 pub fn poll_event(timeout: Duration) -> Option<InputEvent> {
-    if !event::poll(timeout).unwrap_or(false) {
-        return None;
-    }
-
-    input_event_from(event::read().ok()?)
+    let ready = event::poll(timeout).unwrap_or(false);
+    ready
+        .then(|| event::read().ok().and_then(input_event_from))
+        .flatten()
 }
-
 fn has_unsupported_modifiers(modifiers: KeyModifiers) -> bool {
-    modifiers.intersects(
-        KeyModifiers::CONTROL
-            | KeyModifiers::ALT
-            | KeyModifiers::SUPER
-            | KeyModifiers::HYPER
-            | KeyModifiers::META,
-    )
+    modifiers.intersects(KeyModifiers::all() & !KeyModifiers::SHIFT)
 }
-
 fn special_key_code(code: KeyCode, special: SpecialKey) -> bool {
-    match special {
-        SpecialKey::Space => matches!(code, KeyCode::Char(' ')),
-        SpecialKey::Enter => code == KeyCode::Enter,
-        SpecialKey::Tab => code == KeyCode::Tab,
-        SpecialKey::BackTab => code == KeyCode::BackTab,
-        SpecialKey::Backspace => code == KeyCode::Backspace,
-        SpecialKey::Delete => code == KeyCode::Delete,
-        SpecialKey::Insert => code == KeyCode::Insert,
-        SpecialKey::Home => code == KeyCode::Home,
-        SpecialKey::End => code == KeyCode::End,
-        SpecialKey::PageUp => code == KeyCode::PageUp,
-        SpecialKey::PageDown => code == KeyCode::PageDown,
-        SpecialKey::Esc => code == KeyCode::Esc,
-        SpecialKey::Left => code == KeyCode::Left,
-        SpecialKey::Right => code == KeyCode::Right,
-        SpecialKey::Up => code == KeyCode::Up,
-        SpecialKey::Down => code == KeyCode::Down,
-        SpecialKey::F(number) => code == KeyCode::F(number),
-    }
+    macro_rules! table { ($($variant:ident => $pattern:pat),* $(,)?) => {
+        match special { $(SpecialKey::$variant => matches!(code, $pattern),)* SpecialKey::F(number) => code == KeyCode::F(number) }
+    }; }
+    table! { Space => KeyCode::Char(' '), Enter => KeyCode::Enter, Tab => KeyCode::Tab, BackTab => KeyCode::BackTab, Backspace => KeyCode::Backspace, Delete => KeyCode::Delete, Insert => KeyCode::Insert, Home => KeyCode::Home, End => KeyCode::End, PageUp => KeyCode::PageUp, PageDown => KeyCode::PageDown, Esc => KeyCode::Esc, Left => KeyCode::Left, Right => KeyCode::Right, Up => KeyCode::Up, Down => KeyCode::Down }
 }
-
 fn binding_matches(key: &KeyEvent, binding: KeyBinding) -> bool {
+    let modifiers = key.modifiers;
     match binding.normalised() {
         KeyBinding::Char(expected) => {
-            !has_unsupported_modifiers(key.modifiers)
-                && matches!(key.code, KeyCode::Char(character) if normalise_char(character) == expected)
+            !has_unsupported_modifiers(modifiers)
+                && matches!(key.code, KeyCode::Char(c) if normalise_char(c) == expected)
         }
         KeyBinding::Ctrl(expected) => {
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.modifiers.intersects(
-                    KeyModifiers::ALT
-                        | KeyModifiers::SUPER
-                        | KeyModifiers::HYPER
-                        | KeyModifiers::META,
-                )
-            {
-                return false;
-            }
-            if key.modifiers.contains(KeyModifiers::SHIFT) && !expected.is_alphabetic() {
-                return false;
-            }
-            matches!(key.code, KeyCode::Char(character) if normalise_char(character) == expected)
+            let blocked =
+                KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+            modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.intersects(blocked)
+                && (expected.is_alphabetic() || !modifiers.contains(KeyModifiers::SHIFT))
+                && matches!(key.code, KeyCode::Char(c) if normalise_char(c) == expected)
         }
         KeyBinding::Special(special) => {
-            !has_unsupported_modifiers(key.modifiers) && special_key_code(key.code, special)
+            !has_unsupported_modifiers(modifiers) && special_key_code(key.code, special)
         }
     }
 }
-
-/// Fixed shortcuts that are always available and win over configured bindings.
 fn fixed_action(key: &KeyEvent) -> Option<Action> {
     if has_unsupported_modifiers(key.modifiers) {
         return None;
     }
-
+    macro_rules! table { ($text:expr; $($pattern:pat => $action:expr),* $(,)?) => {
+        match normalise_char($text) { $($pattern => Some($action),)* _ => None }
+    }; }
     match key.code {
         KeyCode::Left => Some(Action::DecBy1),
         KeyCode::Right => Some(Action::IncBy1),
         KeyCode::Up => Some(Action::IncBy10),
         KeyCode::Down => Some(Action::DecBy10),
         KeyCode::Esc => Some(Action::Quit),
-        KeyCode::Char(character) => match normalise_char(character) {
-            'h' | '-' => Some(Action::DecBy1),
-            'j' => Some(Action::DecBy10),
-            'k' => Some(Action::IncBy10),
-            'l' | '+' => Some(Action::IncBy1),
-            digit @ '1'..='5' => Some(Action::SetPreset(digit as u8 - b'1')),
-            _ => None,
-        },
+        KeyCode::Char(character) => {
+            table!(character; 'h' | '-' => Action::DecBy1, 'j' => Action::DecBy10, 'k' => Action::IncBy10, 'l' | '+' => Action::IncBy1, digit @ '1'..='5' => Action::SetPreset(digit as u8 - b'1'))
+        }
         _ => None,
     }
 }
-
-/// Whether a key press closes the help overlay.
-///
-/// The help overlay owns the keyboard while it is open: `Esc`, `Enter`, `?`
-/// or the configured help binding close it, and every other key is ignored.
 pub fn help_overlay_closes(key: KeyEvent, keys: &KeyConfig) -> bool {
-    if key.kind == KeyEventKind::Release {
-        return false;
-    }
-
-    if !has_unsupported_modifiers(key.modifiers)
-        && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?'))
-    {
-        return true;
-    }
-
-    key_to_action(key, keys) == Action::Help
+    key.kind != KeyEventKind::Release
+        && ((!has_unsupported_modifiers(key.modifiers)
+            && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')))
+            || key_to_action(key, keys) == Action::Help)
 }
-
-/// Number of rows moved by PgUp/PgDn in modal lists.
 pub const PAGE_STEP: usize = 5;
-
-/// Scrolling action while the help overlay is open.
+#[rustfmt::skip]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelpScrollAction {
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-}
-
-/// Map a key press to a help-overlay scroll action.
+pub enum HelpScrollAction { Up, Down, PageUp, PageDown }
 pub fn help_overlay_scroll(key: KeyEvent) -> Option<HelpScrollAction> {
     if key.kind == KeyEventKind::Release || has_unsupported_modifiers(key.modifiers) {
         return None;
     }
-    match key.code {
-        KeyCode::Up => Some(HelpScrollAction::Up),
-        KeyCode::Down => Some(HelpScrollAction::Down),
-        KeyCode::PageUp => Some(HelpScrollAction::PageUp),
-        KeyCode::PageDown => Some(HelpScrollAction::PageDown),
-        _ => None,
-    }
+    macro_rules! table { ($($code:pat => $variant:ident),* $(,)?) => {
+        match key.code { $($code => Some(HelpScrollAction::$variant),)* _ => None }
+    }; }
+    table! { KeyCode::Up => Up, KeyCode::Down => Down, KeyCode::PageUp => PageUp, KeyCode::PageDown => PageDown }
 }
-
-/// Map a key event to an action.
-///
-/// The arrow keys, `h`/`j`/`k`/`l`, `+`/`-` and digits `1`-`5` are fixed
-/// sidetone shortcuts. They win over configured bindings, and the
-/// configuration editors refuse to assign them to an action.
 pub fn key_to_action(key: KeyEvent, keys: &KeyConfig) -> Action {
-    // Releases are not key presses (crossterm reports Releases on some
-    // terminals and platforms); repeats are handled like fresh presses.
     if key.kind == KeyEventKind::Release {
         return Action::None;
     }
-
     if let Some(action) = fixed_action(&key) {
         return action;
     }
-
-    for field in KeyField::ALL {
-        if binding_matches(&key, field.get(keys)) {
-            return field.action();
-        }
-    }
-
-    Action::None
+    KeyField::ALL
+        .into_iter()
+        .find(|&field| binding_matches(&key, field.get(keys)))
+        .map(KeyField::action)
+        .unwrap_or(Action::None)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
