@@ -110,31 +110,9 @@ fn apply_startup_sidetone(
     if reported.is_some() {
         remember_sidetone(state, paths);
     } else if state.has_sidetone && (saved.is_some() || config.default_sidetone > 0) {
-        let initial = app::initial_level(reported, saved, config.default_sidetone);
-        match headset.set_sidetone(initial) {
+        match headset.set_sidetone(state.sidetone) {
             Ok(()) => remember_sidetone(state, paths),
             Err(err) => state.last_error = Some(err.to_string()),
-        }
-    }
-}
-
-fn apply_device_write(
-    editor: &mut DeviceEditor,
-    state: &mut UiState,
-    states: &app::DeviceStates,
-    result: Result<(), String>,
-    on_success: impl FnOnce(&mut DeviceEditor, &mut UiState),
-) {
-    match result {
-        Ok(()) => {
-            on_success(editor, state);
-            state.device_state = states.get(state.device_id).cloned().unwrap_or_default();
-            editor.message = None;
-            state.last_error = None;
-        }
-        Err(message) => {
-            editor.message = Some(message.clone());
-            state.last_error = Some(message);
         }
     }
 }
@@ -154,7 +132,22 @@ fn handle_device_outcome(
     macro_rules! write {
         ($writer:path, $value:expr, |$ed:ident, $st:pat_param| $($update:tt)*) => {{
             let result = $writer(headset, $value, device_states, state.device_id, paths.device_state);
-            apply_device_write(editor, state, device_states, result, |$ed, $st| $($update)*);
+            match result {
+                Ok(()) => {
+                    {
+                        let $ed = &mut *editor;
+                        let $st = &mut *state;
+                        $($update)*
+                    }
+                    state.device_state = device_states.get(state.device_id).cloned().unwrap_or_default();
+                    editor.message = None;
+                    state.last_error = None;
+                }
+                Err(message) => {
+                    editor.message = Some(message.clone());
+                    state.last_error = Some(message);
+                }
+            }
             false
         }};
     }
@@ -198,28 +191,6 @@ enum Overlay {
     Picker(DevicePicker),
 }
 
-fn draw_overlay(
-    frame: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    overlay: &Overlay,
-    theme: &Theme,
-) {
-    match overlay {
-        Overlay::None => ui::draw_with_modal(frame, state, keys, None, theme),
-        Overlay::Help(help) => {
-            ui::draw_with_help_scroll(frame, state, keys, None, help.scroll, theme);
-        }
-        Overlay::Config(editor) => {
-            ui::draw_with_modal(frame, state, keys, Some(editor.as_ref()), theme)
-        }
-        Overlay::Device(editor) => {
-            ui::draw_with_device(frame, state, keys, None, Some(editor.as_ref()), theme)
-        }
-        Overlay::Picker(picker) => ui::draw_with_picker(frame, state, keys, Some(picker), theme),
-    }
-}
-
 /// Headset backend that can be replaced when the picker selects another device.
 trait Backend: Headset {
     fn reconnect(&mut self, mode: Mode, device: Option<DeviceId>);
@@ -256,42 +227,10 @@ fn save_device_states(paths: &CachePaths<'_>, states: &app::DeviceStates) -> Opt
         .map(|err| format!("could not save device state: {err}"))
 }
 
-fn help_scroll_bounds(
-    state: &UiState,
-    keys: &KeyConfig,
-    width: u16,
-    height: u16,
-) -> (usize, usize) {
-    let total = ui::help_overlay_line_count(keys, &state.presets, width);
-    let visible = ui::help_overlay_visible_lines(state, keys, width, height).max(1);
+fn help_bounds(state: &UiState, keys: &KeyConfig, (w, h): (u16, u16)) -> (usize, usize) {
+    let total = ui::help_overlay_line_count(keys, &state.presets, w);
+    let visible = ui::help_overlay_visible_lines(state, keys, w, h).max(1);
     (visible, total.saturating_sub(visible))
-}
-
-fn handle_help_key(
-    help: &mut HelpState,
-    key: Option<KeyEvent>,
-    keys: &KeyConfig,
-    state: &UiState,
-    (width, height): (u16, u16),
-) -> bool {
-    let Some(key) = key else {
-        return false;
-    };
-    if input::help_overlay_closes(key, keys) {
-        return true;
-    }
-    let Some(action) = input::help_overlay_scroll(key) else {
-        return false;
-    };
-    let (visible, max_scroll) = help_scroll_bounds(state, keys, width, height);
-    let current = help.scroll.min(max_scroll);
-    help.scroll = match action {
-        input::HelpScrollAction::Up => current.saturating_sub(1),
-        input::HelpScrollAction::Down => current.saturating_add(1).min(max_scroll),
-        input::HelpScrollAction::PageUp => current.saturating_sub(visible),
-        input::HelpScrollAction::PageDown => current.saturating_add(visible).min(max_scroll),
-    };
-    false
 }
 
 fn handle_config_save(
@@ -310,13 +249,13 @@ fn handle_config_save(
     }
     *keys = config.keys.clone();
     app::apply_saved_config(state, &config);
-    if changed && state.has_sidetone {
+    let flushed = changed && state.has_sidetone;
+    if flushed {
         app::set_sidetone_level(state, writer, config.default_sidetone);
         writer.flush(state, headset);
         remember_sidetone(state, paths);
-        return Some(true);
     }
-    Some(false)
+    Some(flushed)
 }
 
 fn select_device<H: Backend>(
@@ -334,10 +273,7 @@ fn select_device<H: Backend>(
     let status = headset.status();
     let reported = status.as_ref().ok().and_then(|s| s.sidetone_level);
     state.sidetone = app::initial_level(reported, saved, new_config.default_sidetone);
-    match &status {
-        Ok(_) => state.last_error = None,
-        Err(err) => state.last_error = Some(err.to_string()),
-    }
+    state.last_error = status.as_ref().err().map(|err| err.to_string());
     app::apply_status(state, status);
     apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
     let (loaded_states, migrated) = load_device_states(paths, state);
@@ -348,20 +284,18 @@ fn select_device<H: Backend>(
     };
     *device_states = loaded_states;
     writer.sync_baseline(state.sidetone);
-    let mut errors = Vec::new();
-    if let Some(err) = config_error {
-        errors.push(err);
-    }
+    let mut errors: Vec<String> = config_error.into_iter().collect();
     if let Some(err) = cache_error {
         state.last_error = Some(err.clone());
         errors.push(err);
     }
     if errors.is_empty() {
-        return true;
+        true
+    } else {
+        active.active = Some(id);
+        active.message = Some(errors.join("; "));
+        false
     }
-    active.active = Some(id);
-    active.message = Some(errors.join("; "));
-    false
 }
 
 impl EventLoop {
@@ -393,10 +327,25 @@ impl EventLoop {
         let area = frame.area();
         self.terminal_size = (area.width, area.height);
         if let Overlay::Help(help) = &mut self.overlay {
-            let (_, max_scroll) = help_scroll_bounds(state, keys, area.width, area.height);
+            let (_, max_scroll) = help_bounds(state, keys, (area.width, area.height));
             help.scroll = help.scroll.min(max_scroll);
         }
-        draw_overlay(frame, state, keys, &self.overlay, &self.theme);
+        let theme = &self.theme;
+        match &self.overlay {
+            Overlay::None => ui::draw_with_modal(frame, state, keys, None, theme),
+            Overlay::Help(help) => {
+                ui::draw_with_help_scroll(frame, state, keys, None, help.scroll, theme);
+            }
+            Overlay::Config(editor) => {
+                ui::draw_with_modal(frame, state, keys, Some(editor.as_ref()), theme)
+            }
+            Overlay::Device(editor) => {
+                ui::draw_with_device(frame, state, keys, None, Some(editor.as_ref()), theme)
+            }
+            Overlay::Picker(picker) => {
+                ui::draw_with_picker(frame, state, keys, Some(picker), theme)
+            }
+        }
     }
 
     /// Process one polled key (or idle tick) and return whether to quit.
@@ -471,8 +420,23 @@ impl EventLoop {
                 return false;
             }
             Overlay::Help(help) => {
-                if handle_help_key(help, key, keys, state, self.terminal_size) {
-                    self.close_overlay();
+                if let Some(key) = key {
+                    if input::help_overlay_closes(key, keys) {
+                        self.close_overlay();
+                    } else if let Some(action) = input::help_overlay_scroll(key) {
+                        let (visible, max_scroll) = help_bounds(state, keys, self.terminal_size);
+                        let current = help.scroll.min(max_scroll);
+                        help.scroll = match action {
+                            input::HelpScrollAction::Up => current.saturating_sub(1),
+                            input::HelpScrollAction::Down => {
+                                current.saturating_add(1).min(max_scroll)
+                            }
+                            input::HelpScrollAction::PageUp => current.saturating_sub(visible),
+                            input::HelpScrollAction::PageDown => {
+                                current.saturating_add(visible).min(max_scroll)
+                            }
+                        };
+                    }
                 }
                 return false;
             }
@@ -584,20 +548,17 @@ impl EventLoop {
         paths: &CachePaths<'_>,
         device_states: &mut app::DeviceStates,
     ) -> bool {
-        let Overlay::Device(active) = &mut self.overlay else {
-            return false;
-        };
-        if !active.is_color_picker_open() {
-            return false;
-        }
-        let (width, height) = self.terminal_size;
-        if width < ui::MIN_TERMINAL_WIDTH || height < ui::MIN_TERMINAL_HEIGHT {
-            return false;
-        }
-        let overlay_area = ui::device_overlay_area(active, state, width, height);
-        let outcome = active.handle_picker_mouse(mouse, overlay_area);
-        if handle_device_outcome(outcome, active, state, &*headset, paths, device_states) {
-            self.close_overlay();
+        if let Overlay::Device(active) = &mut self.overlay
+            && active.is_color_picker_open()
+            && let (width, height) = self.terminal_size
+            && width >= ui::MIN_TERMINAL_WIDTH
+            && height >= ui::MIN_TERMINAL_HEIGHT
+        {
+            let overlay_area = ui::device_overlay_area(active, state, width, height);
+            let outcome = active.handle_picker_mouse(mouse, overlay_area);
+            if handle_device_outcome(outcome, active, state, &*headset, paths, device_states) {
+                self.close_overlay();
+            }
         }
         false
     }
@@ -605,28 +566,22 @@ impl EventLoop {
 
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    keys: &mut KeyConfig,
-    state: &mut UiState,
-    headset: &mut HeadsetControl,
-    paths: &CachePaths<'_>,
-    device_states: &mut app::DeviceStates,
+    k: &mut KeyConfig,
+    st: &mut UiState,
+    hs: &mut HeadsetControl,
+    p: &CachePaths<'_>,
+    ds: &mut app::DeviceStates,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut events = EventLoop::new(state);
-    loop {
-        terminal.draw(|frame| events.draw(frame, state, keys))?;
-        let ms = if events.writer.has_pending() { 25 } else { 100 };
-        let quit = match input::poll_event(Duration::from_millis(ms)) {
-            Some(InputEvent::Key(key)) => {
-                events.handle_key(Some(key), keys, state, headset, paths, device_states)
-            }
-            Some(InputEvent::Mouse(mouse)) => {
-                events.handle_mouse_or_idle(mouse, keys, state, headset, paths, device_states)
-            }
-            None => events.handle_key(None, keys, state, headset, paths, device_states),
+    let mut ev = EventLoop::new(st);
+    let mut quit = false;
+    while !quit {
+        terminal.draw(|frame| ev.draw(frame, st, k))?;
+        let ms = if ev.writer.has_pending() { 25 } else { 100 };
+        quit = match input::poll_event(Duration::from_millis(ms)) {
+            Some(InputEvent::Key(key)) => ev.handle_key(Some(key), k, st, hs, p, ds),
+            Some(InputEvent::Mouse(m)) => ev.handle_mouse_or_idle(m, k, st, hs, p, ds),
+            None => ev.handle_key(None, k, st, hs, p, ds),
         };
-        if quit {
-            break;
-        }
     }
     Ok(())
 }
