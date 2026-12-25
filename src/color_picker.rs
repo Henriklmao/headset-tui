@@ -88,12 +88,6 @@ pub(crate) fn contrast_color(color: Rgb) -> Rgb {
     Rgb::new(v, v, v)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PickerMode {
-    Grid,
-    Hex { buffer: String, fresh: bool },
-}
-
 /// Result of handling a picker key or mouse action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorPickerAction {
@@ -108,7 +102,8 @@ pub(crate) struct ColorPicker {
     original: Rgb,
     row: usize,
     col: usize,
-    mode: PickerMode,
+    hex_buffer: Option<String>,
+    fresh: bool,
     error: Option<String>,
 }
 
@@ -120,7 +115,8 @@ impl ColorPicker {
             original: current,
             row: index / PICKER_COLS,
             col: index % PICKER_COLS,
-            mode: PickerMode::Grid,
+            hex_buffer: None,
+            fresh: false,
             error: None,
         }
     }
@@ -138,23 +134,17 @@ impl ColorPicker {
     }
 
     pub(crate) fn is_hex_mode(&self) -> bool {
-        matches!(self.mode, PickerMode::Hex { .. })
+        self.hex_buffer.is_some()
     }
 
     /// Current hex input buffer (empty in grid mode).
     pub(crate) fn hex_buffer(&self) -> &str {
-        match &self.mode {
-            PickerMode::Hex { buffer, .. } => buffer,
-            PickerMode::Grid => "",
-        }
+        self.hex_buffer.as_deref().unwrap_or("")
     }
 
     /// Live preview color when the hex buffer is a complete valid color.
     pub(crate) fn hex_preview(&self) -> Option<Rgb> {
-        match &self.mode {
-            PickerMode::Hex { buffer, .. } => Rgb::parse(buffer),
-            PickerMode::Grid => None,
-        }
+        self.hex_buffer.as_deref().and_then(Rgb::parse)
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
@@ -177,13 +167,11 @@ impl ColorPicker {
 
     fn toggle_mode(&mut self) {
         if self.is_hex_mode() {
-            self.mode = PickerMode::Grid;
+            self.hex_buffer = None;
         } else {
             let prefill = self.highlighted_color().to_hex();
-            self.mode = PickerMode::Hex {
-                buffer: prefill,
-                fresh: true,
-            };
+            self.hex_buffer = Some(prefill);
+            self.fresh = true;
         }
         self.error = None;
     }
@@ -192,11 +180,10 @@ impl ColorPicker {
         if !character.is_ascii_hexdigit() {
             return;
         }
-        let PickerMode::Hex { buffer, fresh } = &mut self.mode else {
+        let Some(buffer) = &mut self.hex_buffer else {
             return;
         };
-        let mut next = if *fresh {
-            *fresh = false;
+        let mut next = if std::mem::take(&mut self.fresh) {
             String::new()
         } else {
             buffer.clone()
@@ -209,17 +196,17 @@ impl ColorPicker {
     }
 
     fn handle_hex_backspace(&mut self) {
-        if let PickerMode::Hex { buffer, fresh } = &mut self.mode {
+        if let Some(buffer) = &mut self.hex_buffer {
             buffer.pop();
-            *fresh = false;
+            self.fresh = false;
         }
         self.error = None;
     }
 
     fn handle_hex_enter(&mut self) -> ColorPickerAction {
-        let parsed = match &self.mode {
-            PickerMode::Hex { buffer, .. } => Rgb::parse(buffer),
-            PickerMode::Grid => return self.apply_highlighted(),
+        let parsed = match &self.hex_buffer {
+            Some(buffer) => Rgb::parse(buffer),
+            None => return self.apply_highlighted(),
         };
         match parsed {
             Some(color) => self.apply(color),
@@ -276,8 +263,29 @@ impl ColorPicker {
     /// Apply one key press to the picker. Shortcut modifiers are filtered by
     /// the caller before this runs.
     pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
-        match &mut self.mode {
-            PickerMode::Grid => match code {
+        if self.is_hex_mode() {
+            match code {
+                KeyCode::Tab => {
+                    self.toggle_mode();
+                    ColorPickerAction::Continue
+                }
+                KeyCode::Esc => {
+                    self.error = None;
+                    ColorPickerAction::Close
+                }
+                KeyCode::Backspace => {
+                    self.handle_hex_backspace();
+                    ColorPickerAction::Continue
+                }
+                KeyCode::Enter => self.handle_hex_enter(),
+                KeyCode::Char(character) => {
+                    self.handle_hex_char(character);
+                    ColorPickerAction::Continue
+                }
+                _ => ColorPickerAction::Continue,
+            }
+        } else {
+            match code {
                 KeyCode::Tab => {
                     self.toggle_mode();
                     ColorPickerAction::Continue
@@ -299,27 +307,7 @@ impl ColorPicker {
                     ColorPickerAction::Continue
                 }
                 _ => ColorPickerAction::Continue,
-            },
-            PickerMode::Hex { .. } => match code {
-                KeyCode::Tab => {
-                    self.toggle_mode();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Esc => {
-                    self.error = None;
-                    ColorPickerAction::Close
-                }
-                KeyCode::Backspace => {
-                    self.handle_hex_backspace();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Enter => self.handle_hex_enter(),
-                KeyCode::Char(character) => {
-                    self.handle_hex_char(character);
-                    ColorPickerAction::Continue
-                }
-                _ => ColorPickerAction::Continue,
-            },
+            }
         }
     }
 }
