@@ -1,5 +1,5 @@
 use crate::headset::{DeviceId, SIDETONE_MAX};
-use std::{fmt, iter::Peekable};
+use std::{collections::HashSet, fmt, iter::Peekable};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -82,8 +82,14 @@ fn parse_value(flag: &'static str, value: &str, min: u8, max: u8) -> Result<u8, 
 fn option_like(arg: &str) -> bool {
     arg.starts_with('-') && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
 }
-fn take_optional_value(args: &mut Peekable<impl Iterator<Item = String>>) -> Option<String> {
+fn take_value(args: &mut Peekable<impl Iterator<Item = String>>) -> Option<String> {
     args.next_if(|arg| !option_like(arg))
+}
+fn command_value(
+    inline: Option<&str>,
+    args: &mut Peekable<impl Iterator<Item = String>>,
+) -> Option<String> {
+    inline.map(str::to_string).or_else(|| take_value(args))
 }
 fn parse_device(value: &str) -> Result<DeviceId, ParseError> {
     let parsed: Result<DeviceId, _> = value.parse();
@@ -102,11 +108,38 @@ fn set_device(selected: &mut Option<DeviceId>, value: DeviceId) -> Result<(), Pa
     *selected = Some(value);
     Ok(())
 }
+fn parse_command(
+    arg: &str,
+    args: &mut Peekable<impl Iterator<Item = String>>,
+) -> Result<Command, ParseError> {
+    let (flag, inline) = match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    };
+    let mut num = |flag: &'static str, min: u8, d: Option<u8>| match command_value(inline, args) {
+        Some(value) => parse_value(flag, &value, min, SIDETONE_MAX),
+        None => d.ok_or(ParseError::MissingValue(flag)),
+    };
+    match (flag, inline) {
+        ("--help" | "-h", None) => Ok(Command::Help),
+        ("--config", None) => Ok(Command::Config),
+        ("--install-waybar-config", None) => Ok(Command::InstallWaybarConfig),
+        ("--toggle-sidetone", None) => Ok(Command::ToggleSidetone),
+        ("--waybar-status", None) => Ok(Command::WaybarStatus),
+        ("--list-eq-profiles", None) => Ok(Command::ListEqProfiles),
+        ("--eq-profile", _) => {
+            let value =
+                command_value(inline, args).ok_or(ParseError::MissingValue("--eq-profile"))?;
+            let profile = parse_profile_name("--eq-profile", &value)?;
+            Ok(Command::EqProfile(profile))
+        }
+        ("--increase", _) => Ok(Command::Increase(num("--increase", 1, Some(1))?)),
+        ("--decrease", _) => Ok(Command::Decrease(num("--decrease", 1, Some(1))?)),
+        ("--set-sidetone", _) => Ok(Command::SetSidetone(num("--set-sidetone", 0, None)?)),
+        _ => Err(ParseError::UnknownArgument(arg.to_string())),
+    }
+}
 impl Cli {
-    /// Parse the arguments that follow the binary name.
-    ///
-    /// `--test` and `--device` are modifiers and may appear anywhere; every
-    /// other known flag selects one command.
     pub fn parse<I, S>(args: I) -> Result<Self, ParseError>
     where
         I: IntoIterator<Item = S>,
@@ -115,93 +148,30 @@ impl Cli {
         let mut mode = Mode::Normal;
         let mut device = None;
         let mut commands: Vec<Command> = Vec::new();
-        let mut args = args
-            .into_iter()
-            .map(|argument| argument.as_ref().to_string())
-            .peekable();
+        let mut args = args.into_iter().map(|s| s.as_ref().to_owned()).peekable();
         while let Some(argument) = args.next() {
-            let argument = argument.as_str();
-            if let Some(value) = argument.strip_prefix("--device=") {
+            let arg = argument.as_str();
+            if arg == "--test" {
+                mode = Mode::Test;
+            } else if let Some(value) = arg.strip_prefix("--device=") {
                 set_device(&mut device, parse_device(value)?)?;
-                continue;
-            }
-            if argument == "--device" {
-                let Some(value) = take_optional_value(&mut args) else {
-                    return Err(ParseError::MissingValue("--device"));
-                };
+            } else if arg == "--device" {
+                let value = take_value(&mut args).ok_or(ParseError::MissingValue("--device"))?;
                 set_device(&mut device, parse_device(&value)?)?;
-                continue;
-            }
-            let command = if let Some(value) = argument.strip_prefix("--increase=") {
-                Command::Increase(parse_value("--increase", value, 1, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--decrease=") {
-                Command::Decrease(parse_value("--decrease", value, 1, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--set-sidetone=") {
-                Command::SetSidetone(parse_value("--set-sidetone", value, 0, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--eq-profile=") {
-                Command::EqProfile(parse_profile_name("--eq-profile", value)?)
             } else {
-                match argument {
-                    "--test" => {
-                        mode = Mode::Test;
-                        continue;
-                    }
-                    "--help" | "-h" => Command::Help,
-                    "--config" => Command::Config,
-                    "--install-waybar-config" => Command::InstallWaybarConfig,
-                    "--toggle-sidetone" => Command::ToggleSidetone,
-                    "--waybar-status" => Command::WaybarStatus,
-                    "--list-eq-profiles" => Command::ListEqProfiles,
-                    "--eq-profile" => {
-                        let Some(value) = take_optional_value(&mut args) else {
-                            return Err(ParseError::MissingValue("--eq-profile"));
-                        };
-                        Command::EqProfile(parse_profile_name("--eq-profile", &value)?)
-                    }
-                    "--increase" => {
-                        let steps = match take_optional_value(&mut args) {
-                            Some(value) => parse_value("--increase", &value, 1, SIDETONE_MAX)?,
-                            None => 1,
-                        };
-                        Command::Increase(steps)
-                    }
-                    "--decrease" => {
-                        let steps = match take_optional_value(&mut args) {
-                            Some(value) => parse_value("--decrease", &value, 1, SIDETONE_MAX)?,
-                            None => 1,
-                        };
-                        Command::Decrease(steps)
-                    }
-                    "--set-sidetone" => {
-                        let Some(value) = take_optional_value(&mut args) else {
-                            return Err(ParseError::MissingValue("--set-sidetone"));
-                        };
-                        Command::SetSidetone(parse_value(
-                            "--set-sidetone",
-                            &value,
-                            0,
-                            SIDETONE_MAX,
-                        )?)
-                    }
-                    unknown => return Err(ParseError::UnknownArgument(unknown.to_string())),
+                let command = parse_command(arg, &mut args)?;
+                if !commands.contains(&command) {
+                    commands.push(command);
                 }
-            };
-            if !commands.contains(&command) {
-                commands.push(command);
             }
         }
         let command = match commands.as_slice() {
             [] => Command::Tui,
             [command] => command.clone(),
             _ => {
-                let mut flags: Vec<&'static str> = Vec::new();
-                for command in &commands {
-                    if let Some(flag) = command.flag()
-                        && !flags.contains(&flag)
-                    {
-                        flags.push(flag);
-                    }
-                }
+                let mut flags: Vec<_> = commands.iter().filter_map(Command::flag).collect();
+                let mut seen = HashSet::new();
+                flags.retain(|flag| seen.insert(*flag));
                 return Err(ParseError::ConflictingCommands(flags));
             }
         };
