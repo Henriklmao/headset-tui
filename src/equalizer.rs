@@ -82,40 +82,33 @@ pub enum EqualizerMode {
     Parametric,
 }
 
-impl EqualizerMode {
-    /// UI label for the mode.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preset => "Preset",
-            Self::Custom => "Custom",
-            Self::Parametric => "Parametric",
+macro_rules! equalizer_mode_impls {
+    ($err:literal; $($variant:ident => $text:literal / $label:literal),+ $(,)?) => {
+        impl EqualizerMode {
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
         }
-    }
+        impl fmt::Display for EqualizerMode {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$variant => $text),+ })
+            }
+        }
+        impl FromStr for EqualizerMode {
+            type Err = String;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(format!($err, value)),
+                }
+            }
+        }
+    };
 }
 
-impl fmt::Display for EqualizerMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Preset => "preset",
-            Self::Custom => "custom",
-            Self::Parametric => "parametric",
-        })
-    }
-}
-
-impl FromStr for EqualizerMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "preset" => Ok(Self::Preset),
-            "custom" => Ok(Self::Custom),
-            "parametric" => Ok(Self::Parametric),
-            _ => Err(format!(
-                "unknown equalizer mode '{value}', expected preset, custom or parametric"
-            )),
-        }
-    }
+equalizer_mode_impls! {
+    "unknown equalizer mode '{}', expected preset, custom or parametric";
+    Preset => "preset" / "Preset", Custom => "custom" / "Custom", Parametric => "parametric" / "Parametric",
 }
 
 /// Filter shape for a parametric equalizer band.
@@ -130,79 +123,49 @@ pub enum ParametricKind {
     Notch,
 }
 
-impl ParametricKind {
-    /// Argument spelling accepted by `headsetcontrol --parametric-equalizer`.
-    pub fn as_arg(self) -> &'static str {
-        match self {
-            Self::LowShelf => "lowshelf",
-            Self::LowPass => "lowpass",
-            Self::Peaking => "peaking",
-            Self::HighPass => "highpass",
-            Self::HighShelf => "highshelf",
-            Self::Notch => "notch",
+macro_rules! parametric_kind_impls {
+    ($err:literal; $($variant:ident => $arg:literal / $label:literal),+ $(,)?) => {
+        impl ParametricKind {
+            pub fn as_arg(self) -> &'static str {
+                match self { $(Self::$variant => $arg),+ }
+            }
+            #[allow(dead_code)]
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+            pub fn next(self) -> Self {
+                let kinds = [$(Self::$variant),+];
+                let index = kinds.iter().position(|kind| *kind == self).unwrap_or(0);
+                kinds[(index + 1) % kinds.len()]
+            }
+            pub fn previous(self) -> Self {
+                let kinds = [$(Self::$variant),+];
+                let len = kinds.len();
+                let index = kinds.iter().position(|kind| *kind == self).unwrap_or(0);
+                kinds[(index + len - 1) % len]
+            }
         }
-    }
-
-    /// Human-readable label for the UI.
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LowShelf => "Low shelf",
-            Self::LowPass => "Low pass",
-            Self::Peaking => "Peaking",
-            Self::HighPass => "High pass",
-            Self::HighShelf => "High shelf",
-            Self::Notch => "Notch",
+        impl fmt::Display for ParametricKind {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_arg())
+            }
         }
-    }
-
-    /// Cycle through all filter types in display order.
-    pub fn next(self) -> Self {
-        match self {
-            Self::LowShelf => Self::LowPass,
-            Self::LowPass => Self::Peaking,
-            Self::Peaking => Self::HighPass,
-            Self::HighPass => Self::HighShelf,
-            Self::HighShelf => Self::Notch,
-            Self::Notch => Self::LowShelf,
+        impl FromStr for ParametricKind {
+            type Err = String;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($arg => Ok(Self::$variant),)+
+                    _ => Err(format!($err, value)),
+                }
+            }
         }
-    }
-
-    /// Cycle through all filter types in reverse display order.
-    pub fn previous(self) -> Self {
-        match self {
-            Self::LowShelf => Self::Notch,
-            Self::LowPass => Self::LowShelf,
-            Self::Peaking => Self::LowPass,
-            Self::HighPass => Self::Peaking,
-            Self::HighShelf => Self::HighPass,
-            Self::Notch => Self::HighShelf,
-        }
-    }
+    };
 }
 
-impl fmt::Display for ParametricKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_arg())
-    }
-}
-
-impl FromStr for ParametricKind {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "lowshelf" => Ok(Self::LowShelf),
-            "lowpass" => Ok(Self::LowPass),
-            "peaking" => Ok(Self::Peaking),
-            "highpass" => Ok(Self::HighPass),
-            "highshelf" => Ok(Self::HighShelf),
-            "notch" => Ok(Self::Notch),
-            _ => Err(format!(
-                "unknown parametric filter type '{value}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch"
-            )),
-        }
-    }
+parametric_kind_impls! {
+    "unknown parametric filter type '{}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch";
+    LowShelf => "lowshelf" / "Low shelf", LowPass => "lowpass" / "Low pass", Peaking => "peaking" / "Peaking",
+    HighPass => "highpass" / "High pass", HighShelf => "highshelf" / "High shelf", Notch => "notch" / "Notch",
 }
 
 /// One band of a parametric equalizer.
