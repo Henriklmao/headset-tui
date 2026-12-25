@@ -1,134 +1,56 @@
-//! Named equalizer profiles stored per device.
-//!
-//! Profiles live in `~/.config/headset-tui/profiles.toml` (or
-//! `profiles.test.toml` in test mode) as nested tables keyed by the device's
-//! canonical `vid:pid` key:
-//!
-//! ```toml
-//! [devices."1038:12ad".profiles.Bass]
-//! kind = "custom"
-//! bands = [4.0, 2.0, 0.0]
-//!
-//! [devices."1038:12ad".profiles.Vocal]
-//! kind = "parametric"
-//! bands = [{ freq = 250, gain = -2.0, q = 1.0, kind = "lowshelf" }]
-//! ```
-//!
-//! Loading is tolerant per profile entry: malformed or invalid profiles are
-//! skipped and reported as warnings while the rest of the file is kept. A
-//! completely unparseable file yields an empty store plus a warning. Saving
-//! writes a temporary file in the same directory and atomically renames it
-//! over the target.
-
-use crate::equalizer::{
-    EqualizerInfo, ParametricBand, validate_equalizer_curve, validate_parametric_bands,
-};
+use crate::equalizer::{self as eq, EqualizerInfo, ParametricBand};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Counter making temporary file names unique within a process.
+macro_rules! fn_table { ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => { $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )* }; }
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Maximum accepted profile name length in characters.
 pub const MAX_PROFILE_NAME_CHARS: usize = 32;
-
-/// One saved equalizer profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "bands", rename_all = "lowercase")]
 pub enum EqProfile {
     Custom(Vec<f64>),
     Parametric(Vec<ParametricBand>),
 }
-
 impl EqProfile {
-    /// Short kind label used in the profile list and messages.
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Custom(_) => "custom",
-            Self::Parametric(_) => "parametric",
-        }
-    }
-
-    /// Number of bands stored in the profile.
-    pub fn band_count(&self) -> usize {
-        match self {
-            Self::Custom(bands) => bands.len(),
-            Self::Parametric(bands) => bands.len(),
-        }
-    }
-
-    /// Compact summary such as `custom · 10 bands`.
-    pub fn summary(&self) -> String {
-        format!("{} · {} bands", self.kind_label(), self.band_count())
+    fn_table! {
+        pub fn kind_label(&self) -> &'static str { match self { Self::Custom(_) => "custom", Self::Parametric(_) => "parametric" } }
+        pub fn band_count(&self) -> usize { match self { Self::Custom(b) => b.len(), Self::Parametric(b) => b.len() } }
+        pub fn summary(&self) -> String { format!("{} · {} bands", self.kind_label(), self.band_count()) }
     }
 }
-
-/// Profiles stored for one device key.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceProfiles {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, EqProfile>,
 }
-
-/// All saved profiles keyed by device (`vid:pid` or `unknown`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EqProfiles {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<String, DeviceProfiles>,
 }
-
 impl EqProfiles {
-    /// Profiles for `device_key`, if the device has any.
-    pub fn profiles_for(&self, device_key: &str) -> Option<&BTreeMap<String, EqProfile>> {
-        self.devices
-            .get(device_key)
-            .map(|device| &device.profiles)
-            .filter(|profiles| !profiles.is_empty())
+    fn_table! {
+        pub fn profiles_for(&self, device_key: &str) -> Option<&BTreeMap<String, EqProfile>> { self.devices.get(device_key).map(|d| &d.profiles).filter(|p| !p.is_empty()) }
+        pub fn get(&self, device_key: &str, name: &str) -> Option<&EqProfile> { self.profiles_for(device_key)?.get(name) }
+        pub fn insert(&mut self, device_key: &str, name: String, profile: EqProfile) { self.devices.entry(device_key.to_string()).or_default().profiles.insert(name, profile); }
+        pub fn count_for(&self, device_key: &str) -> usize { self.profiles_for(device_key).map_or(0, BTreeMap::len) }
     }
-
-    /// Profile named `name` for `device_key`, if present.
-    pub fn get(&self, device_key: &str, name: &str) -> Option<&EqProfile> {
-        self.profiles_for(device_key)?.get(name)
-    }
-
-    /// Insert or replace a profile for `device_key`.
-    pub fn insert(&mut self, device_key: &str, name: String, profile: EqProfile) {
-        self.devices
-            .entry(device_key.to_string())
-            .or_default()
-            .profiles
-            .insert(name, profile);
-    }
-
-    /// Remove a profile for `device_key`, returning it when it existed.
     pub fn remove(&mut self, device_key: &str, name: &str) -> Option<EqProfile> {
-        let removed = self
-            .devices
-            .get_mut(device_key)
-            .and_then(|device| device.profiles.remove(name));
-        let empty = self
-            .devices
-            .get(device_key)
-            .is_some_and(|device| device.profiles.is_empty());
+        let device = self.devices.get_mut(device_key);
+        let removed = device.and_then(|d| d.profiles.remove(name));
+        let device = self.devices.get(device_key);
+        let empty = device.is_some_and(|d| d.profiles.is_empty());
         if empty {
             self.devices.remove(device_key);
         }
         removed
     }
-
-    /// Number of saved profiles for `device_key`.
-    pub fn count_for(&self, device_key: &str) -> usize {
-        self.profiles_for(device_key).map_or(0, BTreeMap::len)
-    }
 }
-
 /// Trim and validate a profile name.
 ///
 /// Names must be non-empty, at most 32 characters after trimming, and contain
@@ -159,7 +81,7 @@ pub fn validate_custom_profile(
     info: &EqualizerInfo,
 ) -> Result<Vec<f64>, String> {
     match profile {
-        EqProfile::Custom(bands) => validate_equalizer_curve(bands, info)
+        EqProfile::Custom(bands) => eq::validate_equalizer_curve(bands, info)
             .map_err(|reason| format!("Profile \"{name}\": {reason}")),
         EqProfile::Parametric(_) => Err(format!(
             "Profile \"{name}\": saved as parametric, not custom"
@@ -176,7 +98,7 @@ pub fn validate_parametric_profile(
     info: Option<&EqualizerInfo>,
 ) -> Result<Vec<ParametricBand>, String> {
     match profile {
-        EqProfile::Parametric(bands) => validate_parametric_bands(bands, info)
+        EqProfile::Parametric(bands) => eq::validate_parametric_bands(bands, info)
             .map(|()| bands.clone())
             .map_err(|reason| format!("Profile \"{name}\": {reason}")),
         EqProfile::Custom(_) => Err(format!(
