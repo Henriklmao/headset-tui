@@ -79,6 +79,54 @@ fn navigate_index(selected: &mut usize, total: usize, step: impl FnOnce(usize, u
     };
 }
 
+fn cycle_index(selected: &mut usize, total: usize, forward: bool) {
+    if total > 0 {
+        *selected = if forward {
+            (*selected + 1) % total
+        } else {
+            (*selected + total - 1) % total
+        };
+    }
+}
+
+macro_rules! inline_input_key {
+    ($self:ident, $editor:ident, $code:expr) => {
+        match $code {
+            KeyCode::Char(character) => match $editor.edit_char(character) {
+                Ok(()) => $self.message = None,
+                Err(error) => $self.message = Some(error),
+            },
+            KeyCode::Backspace => {
+                $editor.backspace();
+                $self.message = None;
+            }
+            KeyCode::Enter => match $editor.confirm_input() {
+                Ok(()) => $self.message = None,
+                Err(error) => $self.message = Some(error),
+            },
+            KeyCode::Esc => {
+                $editor.input = None;
+                $editor.discard_warned = false;
+                $self.message = None;
+            }
+            _ => {}
+        }
+    };
+}
+
+macro_rules! clear_key_actions {
+    ($self:ident, $code:expr, $($pat:pat => $body:expr),* $(,)?) => {{
+        let mut clear = false;
+        match $code {
+            $( $pat => { $body; clear = true; } )*
+            _ => {}
+        }
+        if clear {
+            $self.message = None;
+        }
+    }};
+}
+
 /// Inline prompt used while saving an equalizer profile with `F5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProfilePrompt {
@@ -2111,32 +2159,11 @@ impl DeviceEditor {
                 self.message = None;
             }
         }
-
         if editor.input.is_some() {
-            match key.code {
-                KeyCode::Char(character) => match editor.edit_char(character) {
-                    Ok(()) => self.message = None,
-                    Err(error) => self.message = Some(error),
-                },
-                KeyCode::Backspace => {
-                    editor.backspace();
-                    self.message = None;
-                }
-                KeyCode::Enter => match editor.confirm_input() {
-                    Ok(()) => self.message = None,
-                    Err(error) => self.message = Some(error),
-                },
-                KeyCode::Esc => {
-                    editor.input = None;
-                    editor.discard_warned = false;
-                    self.message = None;
-                }
-                _ => {}
-            }
+            inline_input_key!(self, editor, key.code);
             self.view = DeviceView::EqualizerCurve(editor);
             return DeviceOutcome::Continue;
         }
-
         if editor.profile_prompt.is_some() {
             if !has_shortcut_modifier(key.modifiers) {
                 self.handle_custom_profile_prompt_key(&mut editor, key.code);
@@ -2151,130 +2178,49 @@ impl DeviceEditor {
             self.view = DeviceView::EqualizerCurve(editor);
             return DeviceOutcome::Continue;
         }
-
+        let mut outcome = DeviceOutcome::Continue;
+        let mut keep_view = true;
         match key.code {
             KeyCode::Esc => {
-                if !editor.is_dirty() {
+                if !editor.is_dirty() || editor.discard_warned {
                     editor.discard_warned = false;
                     self.message = None;
-                } else if editor.discard_warned {
-                    editor.discard_warned = false;
-                    self.message = None;
-                    return DeviceOutcome::Continue;
+                    keep_view = false;
                 } else {
                     editor.discard_warned = true;
                     self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
-                    self.view = DeviceView::EqualizerCurve(editor);
                 }
-                DeviceOutcome::Continue
             }
             KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
                 Ok(bands) => {
                     self.message = None;
-                    self.view = DeviceView::EqualizerCurve(editor);
-                    DeviceOutcome::SetEqualizerCurve(bands)
+                    outcome = DeviceOutcome::SetEqualizerCurve(bands);
                 }
-                Err(error) => {
-                    self.message = Some(error);
-                    self.view = DeviceView::EqualizerCurve(editor);
-                    DeviceOutcome::Continue
-                }
+                Err(error) => self.message = Some(error),
             },
-            KeyCode::F(5) => {
-                editor.profile_prompt = Some(ProfilePrompt::name());
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::F(6) => {
-                editor.profile_overlay = Some(ProfileOverlay::new());
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Left => {
-                let total = editor.bands.len();
-                if total > 0 {
-                    editor.selected = (editor.selected + total - 1) % total;
-                }
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Right => {
-                let total = editor.bands.len();
-                if total > 0 {
-                    editor.selected = (editor.selected + 1) % total;
-                }
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Home => {
-                editor.selected = 0;
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::End => {
-                editor.selected = editor.bands.len().saturating_sub(1);
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Up => {
-                editor.adjust_selected(1.0);
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Down => {
-                editor.adjust_selected(-1.0);
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                editor.adjust_selected(5.0);
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                editor.adjust_selected(-5.0);
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Enter => {
-                editor.start_input();
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Char('r') => {
-                editor.reset_selected();
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Char('R') => {
-                editor.reset_all();
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Char('u') => {
-                editor.undo();
-                self.message = None;
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
-            _ => {
-                self.view = DeviceView::EqualizerCurve(editor);
-                DeviceOutcome::Continue
-            }
+            code => clear_key_actions!(
+                self,
+                code,
+                KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
+                KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
+                KeyCode::Left => cycle_index(&mut editor.selected, editor.bands.len(), false),
+                KeyCode::Right => cycle_index(&mut editor.selected, editor.bands.len(), true),
+                KeyCode::Home => editor.selected = 0,
+                KeyCode::End => editor.selected = editor.bands.len().saturating_sub(1),
+                KeyCode::Up => editor.adjust_selected(1.0),
+                KeyCode::Down => editor.adjust_selected(-1.0),
+                KeyCode::PageUp => editor.adjust_selected(5.0),
+                KeyCode::PageDown => editor.adjust_selected(-5.0),
+                KeyCode::Enter => editor.start_input(),
+                KeyCode::Char('r') => editor.reset_selected(),
+                KeyCode::Char('R') => editor.reset_all(),
+                KeyCode::Char('u') => editor.undo(),
+            ),
         }
+        if keep_view {
+            self.view = DeviceView::EqualizerCurve(editor);
+        }
+        outcome
     }
 
     fn handle_parametric_key(&mut self, key: KeyEvent) -> DeviceOutcome {
@@ -2288,140 +2234,74 @@ impl DeviceEditor {
                 self.message = None;
             }
         }
-
-        let mut outcome = DeviceOutcome::Continue;
-        let mut keep_view = true;
-
         if editor.input.is_some() {
-            match key.code {
-                KeyCode::Char(character) => match editor.edit_char(character) {
-                    Ok(()) => self.message = None,
-                    Err(error) => self.message = Some(error),
-                },
-                KeyCode::Backspace => {
-                    editor.backspace();
-                    self.message = None;
-                }
-                KeyCode::Enter => match editor.confirm_input() {
-                    Ok(()) => self.message = None,
-                    Err(error) => self.message = Some(error),
-                },
-                KeyCode::Esc => {
-                    editor.input = None;
-                    editor.discard_warned = false;
-                    self.message = None;
-                }
-                _ => {}
-            }
-        } else if editor.profile_prompt.is_some() {
+            inline_input_key!(self, editor, key.code);
+            self.view = DeviceView::Parametric(editor);
+            return DeviceOutcome::Continue;
+        }
+        if editor.profile_prompt.is_some() {
             if !has_shortcut_modifier(key.modifiers) {
                 self.handle_parametric_profile_prompt_key(&mut editor, key.code);
             }
-        } else if editor.profile_overlay.is_some() {
+            self.view = DeviceView::Parametric(editor);
+            return DeviceOutcome::Continue;
+        }
+        if editor.profile_overlay.is_some() {
             if !has_shortcut_modifier(key.modifiers) {
                 self.handle_parametric_profile_overlay_key(&mut editor, key.code);
             }
-        } else {
-            match key.code {
-                KeyCode::Esc => {
-                    if !editor.is_dirty() || editor.discard_warned {
-                        editor.discard_warned = false;
-                        self.message = None;
-                        keep_view = false;
-                    } else {
-                        editor.discard_warned = true;
-                        self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
-                    }
-                }
-                KeyCode::F(2) => {
-                    match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
-                        Ok(()) => {
-                            self.message = None;
-                            outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone());
-                        }
-                        Err(error) => self.message = Some(error),
-                    }
-                }
-                KeyCode::F(5) => {
-                    editor.profile_prompt = Some(ProfilePrompt::name());
-                    self.message = None;
-                }
-                KeyCode::F(6) => {
-                    editor.profile_overlay = Some(ProfileOverlay::new());
-                    self.message = None;
-                }
-                KeyCode::Left => {
-                    editor.previous_band();
-                    self.message = None;
-                }
-                KeyCode::Right => {
-                    editor.next_band();
-                    self.message = None;
-                }
-                KeyCode::Tab => {
-                    editor.next_field();
-                    self.message = None;
-                }
-                KeyCode::BackTab => {
-                    editor.previous_field();
-                    self.message = None;
-                }
-                KeyCode::Home => {
-                    editor.selected_band = 0;
-                    self.message = None;
-                }
-                KeyCode::End => {
-                    editor.selected_band = editor.bands.len().saturating_sub(1);
-                    self.message = None;
-                }
-                KeyCode::Up => {
-                    editor.adjust_selected(1, false);
-                    self.message = None;
-                }
-                KeyCode::Down => {
-                    editor.adjust_selected(-1, false);
-                    self.message = None;
-                }
-                KeyCode::PageUp => {
-                    editor.adjust_selected(1, true);
-                    self.message = None;
-                }
-                KeyCode::PageDown => {
-                    editor.adjust_selected(-1, true);
-                    self.message = None;
-                }
-                KeyCode::Enter => {
-                    if editor.selected_field() == ParametricField::Kind {
-                        editor.cycle_selected_kind();
-                    } else {
-                        editor.start_input();
-                    }
-                    self.message = None;
-                }
-                KeyCode::Char(' ') => {
-                    if editor.selected_field() == ParametricField::Kind {
-                        editor.cycle_selected_kind();
-                    }
-                    self.message = None;
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.message = editor.add_band();
-                }
-                KeyCode::Char('d') | KeyCode::Delete => {
-                    self.message = editor.delete_selected();
-                }
-                KeyCode::Char('s') => {
-                    editor.sort_bands();
-                    self.message = None;
-                }
-                KeyCode::Char('u') => {
-                    editor.undo();
-                    self.message = None;
-                }
-                _ => {}
-            }
+            self.view = DeviceView::Parametric(editor);
+            return DeviceOutcome::Continue;
         }
-
+        let mut outcome = DeviceOutcome::Continue;
+        let mut keep_view = true;
+        match key.code {
+            KeyCode::Esc => {
+                if !editor.is_dirty() || editor.discard_warned {
+                    editor.discard_warned = false;
+                    self.message = None;
+                    keep_view = false;
+                } else {
+                    editor.discard_warned = true;
+                    self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+                }
+            }
+            KeyCode::F(2) => match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
+                Ok(()) => {
+                    self.message = None;
+                    outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone());
+                }
+                Err(error) => self.message = Some(error),
+            },
+            KeyCode::Char('a') | KeyCode::Char('A') => self.message = editor.add_band(),
+            KeyCode::Char('d') | KeyCode::Delete => self.message = editor.delete_selected(),
+            code => clear_key_actions!(
+                self,
+                code,
+                KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
+                KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
+                KeyCode::Left => editor.previous_band(),
+                KeyCode::Right => editor.next_band(),
+                KeyCode::Tab => editor.next_field(),
+                KeyCode::BackTab => editor.previous_field(),
+                KeyCode::Home => editor.selected_band = 0,
+                KeyCode::End => editor.selected_band = editor.bands.len().saturating_sub(1),
+                KeyCode::Up => editor.adjust_selected(1, false),
+                KeyCode::Down => editor.adjust_selected(-1, false),
+                KeyCode::PageUp => editor.adjust_selected(1, true),
+                KeyCode::PageDown => editor.adjust_selected(-1, true),
+                KeyCode::Enter => if editor.selected_field() == ParametricField::Kind {
+                    editor.cycle_selected_kind();
+                } else {
+                    editor.start_input();
+                },
+                KeyCode::Char(' ') => if editor.selected_field() == ParametricField::Kind {
+                    editor.cycle_selected_kind();
+                },
+                KeyCode::Char('s') => editor.sort_bands(),
+                KeyCode::Char('u') => editor.undo(),
+            ),
+        }
         if keep_view {
             self.view = DeviceView::Parametric(editor);
         }
