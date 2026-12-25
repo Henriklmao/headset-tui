@@ -11,27 +11,16 @@ use std::str::FromStr;
 pub const TEST_DEVICE_FLAG: &str = "--test-device";
 pub const SIDETONE_MAX: u8 = 128;
 macro_rules! indexed_enum {
-    (
-        $name:ident, error = $error:literal, modulo = $modulo:literal,
-        [ $( $(#[$variant_meta:meta])* $variant:ident = $index:literal => $label:literal ),+ $(,)? ]
-    ) => {
+    ($name:ident, error = $error:literal, modulo = $modulo:literal,
+     [$( $(#[$variant_meta:meta])* $variant:ident = $index:literal => $label:literal ),+ $(,)?]) => {
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-        pub enum $name {
-            $( $(#[$variant_meta])* $variant, )+
-        }
+        pub enum $name { $( $(#[$variant_meta])* $variant, )+ }
         impl $name {
-            pub const fn index(self) -> u8 {
-                match self { $( Self::$variant => $index, )+ }
-            }
+            pub const fn index(self) -> u8 { match self { $( Self::$variant => $index, )+ } }
             pub const fn from_index(index: u8) -> Option<Self> {
                 match index { $( $index => Some(Self::$variant), )+ _ => None }
             }
-            pub const fn next(self) -> Self {
-                match Self::from_index((self.index() + 1) % $modulo) {
-                    Some(next) => next,
-                    None => unreachable!(),
-                }
-            }
+            pub const fn next(self) -> Self { Self::from_index((self.index() + 1) % $modulo).unwrap() }
             pub const fn as_arg(self) -> &'static str {
                 match self { $( Self::$variant => stringify!($index), )+ }
             }
@@ -40,18 +29,12 @@ macro_rules! indexed_enum {
             }
         }
         impl serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_u8(self.index())
             }
         }
         impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let index = u8::deserialize(deserializer)?;
                 Self::from_index(index)
                     .ok_or_else(|| serde::de::Error::custom(format!("{} {index}", $error)))
@@ -59,19 +42,76 @@ macro_rules! indexed_enum {
         }
     };
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DeviceId {
-    pub vendor: u16,
-    pub product: u16,
+macro_rules! string_serde {
+    ($ty:ty, $to:expr, $from:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&($to)(self))
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                ($from)(&text)
+            }
+        }
+    };
+}
+macro_rules! data_struct {
+    ($( $(#[$attr:meta])* $vis:vis struct $name:ident {
+        $( $(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty ),* $(,)?
+    } )*) => {
+        $(
+            $(#[$attr])*
+            $vis struct $name {
+                $( $(#[$field_attr])* $field_vis $field: $ty, )*
+            }
+        )*
+    };
+}
+data_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] pub struct DeviceId { pub vendor: u16, pub product: u16 }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct DeviceIdParseError { value: String }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct AncButtonModes { pub off: bool, pub anc: bool, pub ambient: bool }
+    #[derive(Debug, Clone, PartialEq)] pub struct HeadsetStatus {
+        pub device_name: String, pub device_id: Option<DeviceId>, pub battery_level: i32, pub battery_state: BatteryState,
+        pub time_to_empty_min: Option<u32>, pub time_to_full_min: Option<u32>, pub battery_voltage_mv: Option<u32>, pub has_sidetone: bool,
+        pub sidetone_level: Option<u8>, pub capabilities: Vec<String>, pub mic_muted: Option<bool>, pub mic_attached: Option<bool>,
+        pub chatmix: Option<u8>, pub volume: Option<u8>, pub equalizer_presets: Vec<String>, pub equalizer_presets_count: Option<u8>,
+        pub equalizer_info: Option<EqualizerInfo>, pub equalizer_preset_curves: Vec<Vec<f64>>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct DeviceSummary {
+        pub device_id: Option<DeviceId>, pub product: String, pub vendor: String,
+        pub status: String, pub battery_level: Option<i32>, pub battery_state: Option<BatteryState>,
+    }
+    #[derive(Debug, Clone, Copy)] pub struct HeadsetControl { mode: Mode, device: Option<DeviceId> }
+    #[derive(Debug, Deserialize)] struct HeadsetControlOutput { devices: Vec<Device> }
+    #[derive(Debug, Deserialize)] struct Device {
+        product: String, #[serde(default)] id_vendor: Option<Value>, #[serde(default)] id_product: Option<Value>,
+        #[serde(default, deserialize_with = "de_capabilities")] capabilities_str: Vec<String>, battery: Battery,
+        #[serde(default)] sidetone: Option<SidetoneReading>,
+        #[serde(default, deserialize_with = "de_bool_flag")] mic_muted: Option<bool>,
+        #[serde(default, deserialize_with = "de_bool_flag")] mic_attached: Option<bool>,
+        #[serde(default, deserialize_with = "de_level")] chatmix: Option<u8>,
+        #[serde(default, rename = "headset_volume", deserialize_with = "de_volume")] volume: Option<u8>,
+        #[serde(default)] equalizer_presets: Option<Value>,
+        #[serde(default, rename = "equalizer_presets_count", deserialize_with = "de_level")] equalizer_presets_count: Option<u8>,
+        #[serde(default)] equalizer: Option<Value>,
+    }
+    #[derive(Debug, Deserialize)] struct Battery {
+        status: String, level: i32,
+        #[serde(default, alias = "time_to_empty", deserialize_with = "de_minutes")] time_to_empty_min: Option<i64>,
+        #[serde(default, alias = "time_to_full", deserialize_with = "de_minutes")] time_to_full_min: Option<i64>,
+        #[serde(default, deserialize_with = "de_voltage")] voltage_mv: Option<u32>,
+    }
+    #[derive(Debug, Deserialize)] struct SidetoneReading { #[serde(default)] level: Option<i64> }
+    #[derive(Debug, Deserialize)] struct RawDeviceList { devices: Vec<Value> }
 }
 impl DeviceId {
     pub const fn new(vendor: u16, product: u16) -> Self {
         Self { vendor, product }
     }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceIdParseError {
-    value: String,
 }
 impl fmt::Display for DeviceIdParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,8 +133,7 @@ fn parse_hex_component(part: &str) -> Option<u16> {
         .strip_prefix("0x")
         .or_else(|| part.strip_prefix("0X"))
         .unwrap_or(part);
-    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     u16::from_str_radix(digits, 16).ok()
@@ -113,23 +152,7 @@ impl FromStr for DeviceId {
         Ok(Self { vendor, product })
     }
 }
-impl serde::Serialize for DeviceId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-impl<'de> serde::Deserialize<'de> for DeviceId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
-    }
-}
+string_serde! { DeviceId, |value: &DeviceId| value.to_string(), |text: &str| text.parse().map_err(serde::de::Error::custom) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryState {
     Charging,
@@ -158,32 +181,8 @@ impl BatteryState {
         }
     }
 }
-indexed_enum!(
-    AncMode,
-    error = "invalid ANC mode",
-    modulo = 3,
-    [
-        #[default] Off = 0 => "Off",
-        NoiseCancelling = 1 => "Noise cancelling",
-        Ambient = 2 => "Ambient",
-    ]
-);
-indexed_enum!(
-    NoiseFilter,
-    error = "invalid noise filter",
-    modulo = 3,
-    [
-        #[default] Off = 0 => "Off",
-        Low = 1 => "Low",
-        High = 2 => "High",
-    ]
-);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
+indexed_enum!(AncMode, error = "invalid ANC mode", modulo = 3, [#[default] Off = 0 => "Off", NoiseCancelling = 1 => "Noise cancelling", Ambient = 2 => "Ambient"]);
+indexed_enum!(NoiseFilter, error = "invalid noise filter", modulo = 3, [#[default] Off = 0 => "Off", Low = 1 => "Low", High = 2 => "High"]);
 impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
@@ -207,54 +206,17 @@ impl fmt::Display for Rgb {
         write!(f, "{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 }
-impl serde::Serialize for Rgb {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-impl<'de> serde::Deserialize<'de> for Rgb {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let text = String::deserialize(deserializer)?;
-        Self::parse(&text)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid RGB color '{text}'")))
-    }
-}
-indexed_enum!(
-    AncStartupMode,
-    error = "invalid ANC startup mode",
-    modulo = 4,
-    [
-        #[default] Off = 0 => "Off",
-        NoiseCancelling = 1 => "Noise cancelling",
-        Ambient = 2 => "Ambient",
-        ModeAtPowerOff = 3 => "Mode at power off",
-    ]
-);
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AncButtonModes {
-    pub off: bool,
-    pub anc: bool,
-    pub ambient: bool,
-}
+string_serde! { Rgb, |value: &Rgb| value.to_hex(), |text: &str| Rgb::parse(text).ok_or_else(|| serde::de::Error::custom(format!("invalid RGB color '{text}'"))) }
+indexed_enum!(AncStartupMode, error = "invalid ANC startup mode", modulo = 4, [#[default] Off = 0 => "Off", NoiseCancelling = 1 => "Noise cancelling", Ambient = 2 => "Ambient", ModeAtPowerOff = 3 => "Mode at power off"]);
 impl AncButtonModes {
     fn active_names(&self) -> Vec<&'static str> {
-        let mut names = Vec::with_capacity(3);
-        if self.off {
-            names.push("off");
-        }
-        if self.anc {
-            names.push("anc");
-        }
-        if self.ambient {
-            names.push("ambient");
-        }
+        let names = ["off", "anc", "ambient"];
+        let flags = [self.off, self.anc, self.ambient];
         names
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(n, on)| on.then_some(n))
+            .collect()
     }
     fn enable_by_name(&mut self, name: &str) {
         match name {
@@ -273,74 +235,30 @@ impl AncButtonModes {
     }
 }
 impl serde::Serialize for AncButtonModes {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.active_names())
     }
 }
 impl<'de> serde::Deserialize<'de> for AncButtonModes {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = Option::<Value>::deserialize(deserializer)?;
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut modes = Self::default();
-        match value {
-            Some(Value::Array(items)) => {
-                for item in items {
-                    if let Value::String(name) = item {
-                        modes.enable_by_name(&name);
-                    }
-                }
-            }
-            Some(Value::String(text)) => {
-                for name in text.split(',') {
-                    modes.enable_by_name(name.trim());
-                }
-            }
+        match Option::<Value>::deserialize(deserializer)? {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .for_each(|name| modes.enable_by_name(name)),
+            Some(Value::String(text)) => text
+                .split(',')
+                .for_each(|name| modes.enable_by_name(name.trim())),
             _ => {}
         }
         Ok(modes)
     }
 }
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadsetStatus {
-    pub device_name: String,
-    pub device_id: Option<DeviceId>,
-    pub battery_level: i32,
-    pub battery_state: BatteryState,
-    pub time_to_empty_min: Option<u32>,
-    pub time_to_full_min: Option<u32>,
-    pub battery_voltage_mv: Option<u32>,
-    pub has_sidetone: bool,
-    pub sidetone_level: Option<u8>,
-    pub capabilities: Vec<String>,
-    pub mic_muted: Option<bool>,
-    pub mic_attached: Option<bool>,
-    pub chatmix: Option<u8>,
-    pub volume: Option<u8>,
-    pub equalizer_presets: Vec<String>,
-    pub equalizer_presets_count: Option<u8>,
-    pub equalizer_info: Option<EqualizerInfo>,
-    pub equalizer_preset_curves: Vec<Vec<f64>>,
-}
 impl HeadsetStatus {
     pub fn has_capability(&self, capability: &str) -> bool {
-        self.capabilities
-            .iter()
-            .any(|reported| reported == capability)
+        self.capabilities.iter().any(|c| c == capability)
     }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceSummary {
-    pub device_id: Option<DeviceId>,
-    pub product: String,
-    pub vendor: String,
-    pub status: String,
-    pub battery_level: Option<i32>,
-    pub battery_state: Option<BatteryState>,
 }
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
@@ -365,11 +283,6 @@ pub trait Headset {
     fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError>;
     fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError>;
     fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError>;
-}
-#[derive(Debug, Clone, Copy)]
-pub struct HeadsetControl {
-    mode: Mode,
-    device: Option<DeviceId>,
 }
 macro_rules! command_bool {
     ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
@@ -564,41 +477,6 @@ impl Headset for HeadsetControl {
         fn set_volume_limiter(on: bool) -> volume_limiter_command;
     }
 }
-#[derive(Debug, Deserialize)]
-struct HeadsetControlOutput {
-    devices: Vec<Device>,
-}
-#[derive(Debug, Deserialize)]
-struct Device {
-    product: String,
-    #[serde(default)]
-    id_vendor: Option<Value>,
-    #[serde(default)]
-    id_product: Option<Value>,
-    #[serde(default, deserialize_with = "de_capabilities")]
-    capabilities_str: Vec<String>,
-    battery: Battery,
-    #[serde(default)]
-    sidetone: Option<SidetoneReading>,
-    #[serde(default, deserialize_with = "de_bool_flag")]
-    mic_muted: Option<bool>,
-    #[serde(default, deserialize_with = "de_bool_flag")]
-    mic_attached: Option<bool>,
-    #[serde(default, deserialize_with = "de_level")]
-    chatmix: Option<u8>,
-    #[serde(default, rename = "headset_volume", deserialize_with = "de_volume")]
-    volume: Option<u8>,
-    #[serde(default)]
-    equalizer_presets: Option<Value>,
-    #[serde(
-        default,
-        rename = "equalizer_presets_count",
-        deserialize_with = "de_level"
-    )]
-    equalizer_presets_count: Option<u8>,
-    #[serde(default)]
-    equalizer: Option<Value>,
-}
 macro_rules! value_deserializers {
     ($( $name:ident($out:ty) = $parse:expr; )*) => {
         $(
@@ -687,17 +565,6 @@ fn resolve_equalizer_info(
         Some(EqualizerInfo::fallback(bands))
     })
 }
-#[derive(Debug, Deserialize)]
-struct Battery {
-    status: String,
-    level: i32,
-    #[serde(default, alias = "time_to_empty", deserialize_with = "de_minutes")]
-    time_to_empty_min: Option<i64>,
-    #[serde(default, alias = "time_to_full", deserialize_with = "de_minutes")]
-    time_to_full_min: Option<i64>,
-    #[serde(default, deserialize_with = "de_voltage")]
-    voltage_mv: Option<u32>,
-}
 fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
     value.and_then(|minutes| u32::try_from(minutes).ok())
 }
@@ -714,11 +581,6 @@ fn parse_usb_id(value: Option<&Value>) -> Option<u16> {
 }
 fn device_id_from_parts(vendor: Option<&Value>, product: Option<&Value>) -> Option<DeviceId> {
     Some(DeviceId::new(parse_usb_id(vendor)?, parse_usb_id(product)?))
-}
-#[derive(Debug, Deserialize)]
-struct SidetoneReading {
-    #[serde(default)]
-    level: Option<i64>,
 }
 fn parse_error(err: serde_json::Error) -> HeadsetError {
     HeadsetError::Parse(err.to_string())
@@ -762,10 +624,6 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         equalizer_preset_curves,
     };
     Ok(status)
-}
-#[derive(Debug, Deserialize)]
-struct RawDeviceList {
-    devices: Vec<Value>,
 }
 fn value_string(value: Option<&Value>) -> String {
     value
