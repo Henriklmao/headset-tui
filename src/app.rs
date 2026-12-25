@@ -51,7 +51,7 @@ device_state! {
     #[serde(skip_serializing_if = "Option::is_none")] equalizer_preset: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")] lights_on: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_mic_volume")] mic_volume: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_noise_filter")] noise_filter: Option<NoiseFilter>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_tolerant")] noise_filter: Option<NoiseFilter>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] rotate_to_mute: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_mic_mute_led_brightness")] mic_mute_led_brightness: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_rgb")] light_color: Option<Rgb>,
@@ -68,261 +68,88 @@ device_state! {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_equalizer_mode")] equalizer_mode: Option<EqualizerMode>,
 }
 
-/// Deserialize a value tolerantly; invalid values or types become `None`.
 fn deserialize_tolerant<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     T: serde::de::DeserializeOwned,
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).ok())
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
-fn deserialize_mic_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value: Option<u64> = deserialize_tolerant(deserializer)?;
-    Ok(value.map(|value| value.min(u64::from(MIC_VOLUME_MAX)) as u8))
+fn clamped_u8(value: Option<toml::Value>, max: u8) -> Option<u8> {
+    match value {
+        Some(toml::Value::Integer(number)) if number >= 0 => Some(number.min(i64::from(max)) as u8),
+        _ => None,
+    }
 }
 
-fn deserialize_noise_filter<'de, D>(deserializer: D) -> Result<Option<NoiseFilter>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value: Option<NoiseFilter> = deserialize_tolerant(deserializer)?;
-    Ok(value)
+macro_rules! clamped_deserializers {
+    ($($name:ident = $max:expr;)*) => {
+        $(fn $name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+            Ok(clamped_u8(Option::<toml::Value>::deserialize(deserializer)?, $max))
+        })*
+    };
 }
 
-fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(match value {
-        RawValue::Bool(value) => Some(value),
+clamped_deserializers! {
+    deserialize_mic_volume = MIC_VOLUME_MAX;
+    deserialize_mic_mute_led_brightness = MIC_MUTE_LED_MAX;
+    deserialize_inactive_time = INACTIVE_TIME_MAX;
+    deserialize_bt_call_volume = BT_CALL_VOLUME_MAX;
+}
+
+fn deserialize_optional_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(match Option::<toml::Value>::deserialize(d)? {
+        Some(toml::Value::Boolean(value)) => Some(value),
         _ => None,
     })
 }
 
-fn deserialize_mic_mute_led_brightness<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value: Option<u64> = deserialize_tolerant(deserializer)?;
-    Ok(value.map(|value| value.min(u64::from(MIC_MUTE_LED_MAX)) as u8))
-}
-
-/// Tolerantly deserialize an optional RGB color field.
-///
-/// A malformed color string or a value of the wrong type becomes `None`
-/// instead of discarding the whole cache or device entry.
-fn deserialize_optional_rgb<'de, D>(deserializer: D) -> Result<Option<Rgb>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<toml::Value>::deserialize(deserializer)?;
-    Ok(match value {
+fn deserialize_optional_rgb<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Rgb>, D::Error> {
+    Ok(match Option::<toml::Value>::deserialize(d)? {
         Some(toml::Value::String(text)) => Rgb::parse(&text),
         _ => None,
     })
 }
 
-/// Loose representation of a cached TOML value used to keep one malformed
-/// field from discarding the rest of the cache.
-enum RawValue {
-    Bool(bool),
-    Signed(i64),
-    Unsigned(u64),
-    Float(f64),
-    Str(String),
-    Seq(Vec<RawValue>),
-    Other,
-}
-
-struct RawValueVisitor;
-
-impl<'de> serde::de::Visitor<'de> for RawValueVisitor {
-    type Value = RawValue;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("any cached value")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<RawValue, E> {
-        Ok(RawValue::Bool(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<RawValue, E> {
-        Ok(RawValue::Signed(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<RawValue, E> {
-        Ok(RawValue::Unsigned(value))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<RawValue, E> {
-        Ok(RawValue::Str(value.to_string()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<RawValue, E> {
-        Ok(RawValue::Str(value))
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> Result<RawValue, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut items = Vec::new();
-        while let Some(item) = sequence.next_element::<RawValue>()? {
-            items.push(item);
-        }
-        Ok(RawValue::Seq(items))
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<RawValue, A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(RawValue::Other)
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<RawValue, E> {
-        Ok(RawValue::Float(value))
-    }
-
-    fn visit_char<E>(self, value: char) -> Result<RawValue, E> {
-        Ok(RawValue::Str(value.to_string()))
-    }
-
-    fn visit_bytes<E>(self, _value: &[u8]) -> Result<RawValue, E> {
-        Ok(RawValue::Other)
-    }
-
-    fn visit_unit<E>(self) -> Result<RawValue, E> {
-        Ok(RawValue::Other)
-    }
-
-    fn visit_none<E>(self) -> Result<RawValue, E> {
-        Ok(RawValue::Other)
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<RawValue, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        RawValue::deserialize(deserializer)
-    }
-
-    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<RawValue, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        RawValue::deserialize(deserializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for RawValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(RawValueVisitor)
-    }
-}
-
-fn clamped_u8(value: RawValue, max: u8) -> Option<u8> {
-    match value {
-        RawValue::Unsigned(number) => Some(number.min(u64::from(max)) as u8),
-        RawValue::Signed(number) if number >= 0 => Some((number as u64).min(u64::from(max)) as u8),
-        _ => None,
-    }
-}
-
-fn deserialize_inactive_time<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+fn deserialize_optional_equalizer_mode<'de, D>(d: D) -> Result<Option<EqualizerMode>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(clamped_u8(value, INACTIVE_TIME_MAX))
-}
-
-fn deserialize_bt_call_volume<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(clamped_u8(value, BT_CALL_VOLUME_MAX))
-}
-
-fn deserialize_anc_startup_mode<'de, D>(deserializer: D) -> Result<Option<AncStartupMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(clamped_u8(value, u8::MAX).and_then(AncStartupMode::from_index))
-}
-
-fn raw_value_to_json(value: RawValue) -> serde_json::Value {
-    match value {
-        RawValue::Bool(value) => serde_json::Value::Bool(value),
-        RawValue::Signed(value) => serde_json::Value::from(value),
-        RawValue::Unsigned(value) => serde_json::Value::from(value),
-        RawValue::Float(value) => serde_json::Number::from_f64(value)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        RawValue::Str(value) => serde_json::Value::String(value),
-        RawValue::Seq(items) => {
-            serde_json::Value::Array(items.into_iter().map(raw_value_to_json).collect())
-        }
-        RawValue::Other => serde_json::Value::Null,
-    }
-}
-
-fn deserialize_optional_equalizer_mode<'de, D>(
-    deserializer: D,
-) -> Result<Option<EqualizerMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = RawValue::deserialize(deserializer)?;
-    Ok(match value {
-        RawValue::Str(text) => text.parse::<EqualizerMode>().ok(),
+    Ok(match Option::<toml::Value>::deserialize(d)? {
+        Some(toml::Value::String(text)) => text.parse::<EqualizerMode>().ok(),
         _ => None,
     })
+}
+
+fn deserialize_anc_startup_mode<'de, D>(d: D) -> Result<Option<AncStartupMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(clamped_u8(Option::<toml::Value>::deserialize(d)?, u8::MAX)
+        .and_then(AncStartupMode::from_index))
 }
 
 fn deserialize_optional_equalizer_curve<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<f64>>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    let value = RawValue::deserialize(deserializer)?;
-    let RawValue::Seq(items) = value else {
+    let Some(toml::Value::Array(items)) = Option::<toml::Value>::deserialize(deserializer)? else {
         return Ok(None);
     };
-
-    let mut curve = Vec::with_capacity(items.len());
-    for item in items {
-        let gain = match item {
-            RawValue::Signed(number) => number as f64,
-            RawValue::Unsigned(number) => number as f64,
-            RawValue::Float(number) => number,
-            RawValue::Str(text) => match text.trim().parse::<f64>() {
-                Ok(number) => number,
-                Err(_) => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        if !gain.is_finite() {
-            return Ok(None);
-        }
-        curve.push(gain);
+    let items = items.into_iter().map(|item| match item {
+        toml::Value::Integer(number) => Some(number as f64),
+        toml::Value::Float(number) => Some(number),
+        toml::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    });
+    let Some(curve) = items.collect::<Option<Vec<f64>>>() else {
+        return Ok(None);
+    };
+    if curve.iter().any(|gain| !gain.is_finite()) {
+        return Ok(None);
     }
     Ok(Some(curve))
 }
@@ -331,40 +158,42 @@ fn deserialize_optional_parametric_equalizer<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<ParametricBand>>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    let value = Option::<toml::Value>::deserialize(deserializer)?;
-    let Some(toml::Value::Array(entries)) = value else {
+    let Some(toml::Value::Array(entries)) = Option::<toml::Value>::deserialize(deserializer)?
+    else {
         return Ok(None);
     };
-
-    let mut bands = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let band: ParametricBand = match entry.try_into() {
-            Ok(band) => band,
-            Err(_) => return Ok(None),
-        };
-        if !band.gain.is_finite() || !band.q.is_finite() {
-            return Ok(None);
-        }
-        bands.push(band);
+    let Some(bands) = entries
+        .into_iter()
+        .map(|entry| entry.try_into().ok())
+        .collect::<Option<Vec<ParametricBand>>>()
+    else {
+        return Ok(None);
+    };
+    if bands
+        .iter()
+        .any(|band| !band.gain.is_finite() || !band.q.is_finite())
+    {
+        return Ok(None);
     }
     Ok(Some(bands))
 }
 
 fn deserialize_anc_button_modes<'de, D>(deserializer: D) -> Result<Option<AncButtonModes>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    let value = raw_value_to_json(RawValue::deserialize(deserializer)?);
-    match value {
-        serde_json::Value::Array(_) | serde_json::Value::String(_) => {
-            serde_json::from_value::<AncButtonModes>(value)
-                .map(Some)
-                .map_err(|err| serde::de::Error::custom(err.to_string()))
-        }
-        _ => Ok(None),
+    let Some(value) = Option::<toml::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if !matches!(&value, toml::Value::Array(_) | toml::Value::String(_)) {
+        return Ok(None);
     }
+    let modes: AncButtonModes = value
+        .try_into()
+        .map_err(|err: toml::de::Error| serde::de::Error::custom(err.to_string()))?;
+    Ok(Some(modes))
 }
 
 /// Canonical cache key for a device: `vid:pid` or `unknown` without USB IDs.
