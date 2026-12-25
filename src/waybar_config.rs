@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub const MODULE_NAME: &str = "custom/headsetcontrol";
 
 const BINARY_PATH: &str = "/usr/bin/headset-tui";
+macro_rules! match_map { ($v:expr; $($p:pat $(if $g:expr)? => $e:expr),+ $(,)?) => { match $v { $($p $(if $g)? => $e),+ } }; }
+macro_rules! decl { ($($item:item)*) => { $($item)* }; }
 
 /// Result of an installation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,23 +279,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    LeftBrace,
-    RightBrace,
-    LeftBracket,
-    RightBracket,
-    Colon,
-    Comma,
-    String,
-    Other,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Token {
-    kind: Kind,
-    start: usize,
-    end: usize,
+decl! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, String, Other }
+    #[derive(Debug, Clone, Copy)] struct Token { kind: Kind, start: usize, end: usize }
 }
 
 struct Analysis {
@@ -315,6 +303,12 @@ struct Member {
     value_index: usize,
 }
 
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidJsonc(message.into())
+}
+fn at_byte(message: &str, byte: usize) -> Error {
+    invalid(format!("{message} at byte {byte}"))
+}
 fn parse_document(input: &str) -> Result<Document, Error> {
     let tokens = tokenize(input)?;
     let matching = matching_brackets(&tokens)?;
@@ -329,144 +323,65 @@ fn parse_document(input: &str) -> Result<Document, Error> {
 fn tokenize(input: &str) -> Result<Vec<Token>, Error> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
-    let mut index = 0;
-
+    let mut index = 3 * usize::from(input.starts_with('\u{feff}'));
     while index < bytes.len() {
-        let byte = bytes[index];
-        match byte {
-            b' ' | b'\t' | b'\r' | b'\n' => index += 1,
-            0xEF if index == 0 && bytes.get(1) == Some(&0xBB) && bytes.get(2) == Some(&0xBF) => {
-                index += 3;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                let mut closed = false;
-                while index + 1 < bytes.len() {
-                    if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                        index += 2;
-                        closed = true;
-                        break;
-                    }
-                    index += 1;
-                }
-                if !closed {
-                    return Err(Error::InvalidJsonc(
-                        "unterminated block comment".to_string(),
-                    ));
-                }
-            }
-            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
-                let kind = match byte {
-                    b'{' => Kind::LeftBrace,
-                    b'}' => Kind::RightBrace,
-                    b'[' => Kind::LeftBracket,
-                    b']' => Kind::RightBracket,
-                    b':' => Kind::Colon,
-                    _ => Kind::Comma,
-                };
-                tokens.push(Token {
-                    kind,
-                    start: index,
-                    end: index + 1,
-                });
-                index += 1;
-            }
-            b'"' => {
-                let start = index;
-                index += 1;
-                let mut closed = false;
-                while index < bytes.len() {
-                    match bytes[index] {
-                        b'\\' => index += 2,
-                        b'"' => {
-                            index += 1;
-                            closed = true;
-                            break;
-                        }
-                        _ => index += 1,
-                    }
-                }
-                if !closed {
-                    return Err(Error::InvalidJsonc("unterminated string".to_string()));
-                }
-                tokens.push(Token {
-                    kind: Kind::String,
-                    start,
-                    end: index,
-                });
-            }
-            _ => {
-                let start = index;
-                while index < bytes.len() {
-                    let current = bytes[index];
-                    if current.is_ascii_whitespace()
-                        || matches!(current, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
-                        || (current == b'/'
-                            && matches!(bytes.get(index + 1), Some(b'/') | Some(b'*')))
-                    {
-                        break;
-                    }
-                    index += 1;
-                }
-                if index == start {
-                    index += 1;
-                } else {
-                    tokens.push(Token {
-                        kind: Kind::Other,
-                        start,
-                        end: index,
-                    });
-                }
-            }
-        }
+        let start = index;
+        let (kind, end) = match bytes[index] {
+            b' ' | b'\t' | b'\r' | b'\n' => (None, index + 1),
+            b'/' if bytes.get(index + 1) == Some(&b'/') => (None, line_end(input, index)),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => (None, block_end(bytes, index)?),
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => (Some(punct_kind(bytes[index])), index + 1),
+            b'"' => (Some(Kind::String), string_end(bytes, index + 1)?),
+            _ => other(bytes, index),
+        };
+        tokens.extend(kind.map(|kind| Token { kind, start, end }));
+        index = end;
     }
-
     Ok(tokens)
 }
-
+fn line_end(input: &str, index: usize) -> usize {
+    let tail = &input[index..];
+    tail.find('\n').map_or(input.len(), |offset| index + offset)
+}
+fn block_end(bytes: &[u8], index: usize) -> Result<usize, Error> {
+    let offset = bytes[index + 2..].windows(2).position(|w| w == b"*/");
+    Ok(index + offset.ok_or_else(|| invalid("unterminated block comment"))? + 4)
+}
+fn string_end(bytes: &[u8], mut index: usize) -> Result<usize, Error> {
+    while index < bytes.len() {
+        match_map! { bytes[index]; b'\\' => index += 2, b'"' => return Ok(index + 1), _ => index += 1 }
+    }
+    Err(invalid("unterminated string"))
+}
+fn other(bytes: &[u8], index: usize) -> (Option<Kind>, usize) {
+    let mut end = index;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
+        && !(bytes[end] == b'/' && matches!(bytes.get(end + 1), Some(b'/') | Some(b'*')))
+    {
+        end += 1;
+    }
+    ((end > index).then_some(Kind::Other), end.max(index + 1))
+}
+fn punct_kind(byte: u8) -> Kind {
+    match_map! { byte; b'{' => Kind::LeftBrace, b'}' => Kind::RightBrace, b'[' => Kind::LeftBracket, b']' => Kind::RightBracket, b':' => Kind::Colon, _ => Kind::Comma }
+}
 fn matching_brackets(tokens: &[Token]) -> Result<Vec<Option<usize>>, Error> {
     let mut matching = vec![None; tokens.len()];
     let mut stack: Vec<(usize, Kind)> = Vec::new();
-
     for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            Kind::LeftBrace => stack.push((index, Kind::RightBrace)),
-            Kind::LeftBracket => stack.push((index, Kind::RightBracket)),
-            Kind::RightBrace | Kind::RightBracket => {
-                let Some((open, expected)) = stack.pop() else {
-                    return Err(Error::InvalidJsonc(format!(
-                        "unmatched closing bracket at byte {}",
-                        token.start
-                    )));
-                };
-                if token.kind != expected {
-                    return Err(Error::InvalidJsonc(format!(
-                        "mismatched closing bracket at byte {}",
-                        token.start
-                    )));
-                }
-                matching[open] = Some(index);
-            }
-            _ => {}
-        }
+        match_map! { token.kind;
+        Kind::LeftBrace => stack.push((index, Kind::RightBrace)), Kind::LeftBracket => stack.push((index, Kind::RightBracket)),
+        Kind::RightBrace | Kind::RightBracket => {
+            let Some((open, expected)) = stack.pop() else { return Err(at_byte("unmatched closing bracket", token.start)); };
+            if token.kind != expected { return Err(at_byte("mismatched closing bracket", token.start)); }
+            matching[open] = Some(index);
+        }, _ => {} }
     }
-
-    if let Some((open, _)) = stack.pop() {
-        return Err(Error::InvalidJsonc(format!(
-            "unclosed bracket at byte {}",
-            tokens[open].start
-        )));
-    }
-
+    match_map! { stack.pop(); Some((open, _)) => return Err(at_byte("unclosed bracket", tokens[open].start)), None => {} }
     Ok(matching)
 }
-
 fn analyze(input: &str, tokens: &[Token], matching: &[Option<usize>]) -> Result<Analysis, Error> {
     let Some(first) = tokens.first() else {
         return Err(Error::InvalidJsonc("config is empty".to_string()));
