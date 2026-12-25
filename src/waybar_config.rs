@@ -18,6 +18,7 @@ pub const MODULE_NAME: &str = "custom/headsetcontrol";
 const BINARY_PATH: &str = "/usr/bin/headset-tui";
 macro_rules! match_map { ($v:expr; $($p:pat $(if $g:expr)? => $e:expr),+ $(,)?) => { match $v { $($p $(if $g)? => $e),+ } }; }
 macro_rules! decl { ($($item:item)*) => { $($item)* }; }
+macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 
 /// Result of an installation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,14 +171,14 @@ pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     // Follow symlinks so a dotfiles-managed config keeps its symlink.
     let canonical = fs::canonicalize(path)?;
     let input = fs::read_to_string(&canonical)?;
-    let document = parse_document(&input)?;
-    let root_has_members = document.analysis.root_close > document.analysis.root_open + 1;
+    let (tokens, matching, analysis) = parse_document(&input)?;
+    let root_has_members = analysis.root_close > analysis.root_open + 1;
 
     let mut edits: Vec<Edit> = Vec::new();
     let mut added_definition = false;
     let mut added_to_modules_right = false;
 
-    if !document.analysis.has_definition {
+    if !analysis.has_definition {
         added_definition = true;
         let block = module_definition(terminal);
         let text = if root_has_members {
@@ -186,24 +187,22 @@ pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
             format!("\n{block}\n")
         };
         edits.push(Edit {
-            position: document.tokens[document.analysis.root_open].end,
+            position: tokens[analysis.root_open].end,
             text,
         });
     }
 
-    if let Some(open_index) = document.analysis.modules_right
-        && !document.analysis.modules_right_contains_module
+    if let Some(open_index) = analysis.modules_right
+        && !analysis.contains_module
     {
         added_to_modules_right = true;
-        let open = document.tokens[open_index];
-        let close_index = document
-            .matching
+        let open = tokens[open_index];
+        let close_index = matching
             .get(open_index)
             .and_then(|value| *value)
             .ok_or_else(|| Error::InvalidJsonc("unclosed modules-right array".to_string()))?;
         let empty = open_index + 1 >= close_index;
-        let next_start = document
-            .tokens
+        let next_start = tokens
             .get(open_index + 1)
             .map_or(open.end, |token| token.start);
         let gap = input.get(open.end..next_start.max(open.end)).unwrap_or("");
@@ -243,7 +242,7 @@ pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     Ok(Outcome::Updated {
         added_definition,
         added_to_modules_right,
-        has_modules_right: document.analysis.modules_right.is_some(),
+        has_modules_right: analysis.modules_right.is_some(),
     })
 }
 
@@ -282,25 +281,12 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 decl! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, String, Other }
     #[derive(Debug, Clone, Copy)] struct Token { kind: Kind, start: usize, end: usize }
-}
-
-struct Analysis {
-    root_open: usize,
-    root_close: usize,
-    has_definition: bool,
-    modules_right: Option<usize>,
-    modules_right_contains_module: bool,
-}
-
-struct Document {
-    tokens: Vec<Token>,
-    matching: Vec<Option<usize>>,
-    analysis: Analysis,
-}
-
-struct Member {
-    key: String,
-    value_index: usize,
+    #[derive(Default)] struct Analysis { root_open: usize, root_close: usize, has_definition: bool, modules_right: Option<usize>, contains_module: bool }
+    impl Analysis { fn new(root_close: usize) -> Self { Self { root_close, ..Default::default() } } }
+    type Parsed = (Vec<Token>, Vec<Option<usize>>, Analysis);
+    struct Member { key: String, value_index: usize }
+    struct Parser<'a> { input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>] }
+    impl<'a> Parser<'a> { fn new(input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>]) -> Self { Self { input, tokens, matching } } }
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -309,17 +295,86 @@ fn invalid(message: impl Into<String>) -> Error {
 fn at_byte(message: &str, byte: usize) -> Error {
     invalid(format!("{message} at byte {byte}"))
 }
-fn parse_document(input: &str) -> Result<Document, Error> {
+fn close_for(matching: &[Option<usize>], index: usize, message: &str) -> Result<usize, Error> {
+    match_map! { matching.get(index); Some(&Some(close)) => Ok(close), _ => Err(invalid(message)) }
+}
+fn json_string(input: &str, token: Token, label: &str) -> Result<String, Error> {
+    serde_json::from_str(&input[token.start..token.end])
+        .map_err(|error| invalid(format!("invalid {label}: {error}")))
+}
+fn parse_document(input: &str) -> Result<Parsed, Error> {
     let tokens = tokenize(input)?;
     let matching = matching_brackets(&tokens)?;
-    let analysis = analyze(input, &tokens, &matching)?;
-    Ok(Document {
-        tokens,
-        matching,
-        analysis,
-    })
+    let parser = Parser::new(input, &tokens, &matching);
+    let analysis = parser.analyze()?;
+    Ok((tokens, matching, analysis))
 }
-
+impl Parser<'_> {
+    fn token_at(&self, index: usize, message: &str) -> Result<&Token, Error> {
+        self.tokens.get(index).ok_or_else(|| invalid(message))
+    }
+    fn after_comma(&self, index: usize, close: usize) -> Result<usize, Error> {
+        if index >= close || self.tokens[index].kind == Kind::Comma {
+            return Ok(index + usize::from(index < close));
+        }
+        let start = self.tokens[index].start;
+        Err(invalid(format!("expected ',' before byte {start}")))
+    }
+    fn value_end(&self, index: usize) -> Result<usize, Error> {
+        let token = self.token_at(index, "unexpected end of value")?;
+        match_map! { token.kind;
+        Kind::LeftBrace | Kind::LeftBracket => Ok(close_for(self.matching, index, "unclosed value")? + 1),
+        Kind::String | Kind::Other => Ok(index + 1),
+        _ => Err(at_byte("unexpected token", token.start)) }
+    }
+    fn analyze(&self) -> Result<Analysis, Error> {
+        let first = self.token_at(0, "config is empty")?;
+        skip_if!(first.kind != Kind::LeftBrace => return Err(invalid("top-level value is not an object")));
+        let root_close = close_for(self.matching, 0, "unclosed root object")?;
+        let mut analysis = Analysis::new(root_close);
+        for member in self.object_members(0, root_close)? {
+            analysis.has_definition |= member.key == MODULE_NAME;
+            if member.key == "modules-right" {
+                let value = self.token_at(member.value_index, "missing modules-right value")?;
+                skip_if!(value.kind != Kind::LeftBracket => return Err(invalid("modules-right is not an array")));
+                analysis.modules_right = Some(member.value_index);
+                analysis.contains_module = self.array_contains_module(member.value_index)?;
+            }
+        }
+        Ok(analysis)
+    }
+    fn object_members(&self, open: usize, close: usize) -> Result<Vec<Member>, Error> {
+        let mut members = Vec::new();
+        let mut index = open + 1;
+        while index < close {
+            let key_token = self.token_at(index, "unexpected end of object")?;
+            skip_if!(key_token.kind != Kind::String => return Err(at_byte("expected object key", key_token.start)));
+            let key = json_string(self.input, *key_token, "object key")?;
+            let colon_index = index + 1;
+            let colon = self.tokens.get(colon_index);
+            skip_if!(colon_index >= close || colon.map(|t| t.kind) != Some(Kind::Colon) => return Err(at_byte("expected ':' after key", key_token.start)));
+            let value_index = colon_index + 1;
+            skip_if!(value_index >= close => return Err(at_byte("missing value for key", key_token.start)));
+            members.push(Member { key, value_index });
+            index = self.after_comma(self.value_end(value_index)?, close)?;
+        }
+        Ok(members)
+    }
+    fn array_contains_module(&self, open: usize) -> Result<bool, Error> {
+        let close = close_for(self.matching, open, "unclosed modules-right array")?;
+        let mut index = open + 1;
+        while index < close {
+            let token = self.tokens[index];
+            if token.kind == Kind::Comma {
+                index += 1;
+                continue;
+            }
+            skip_if!(token.kind == Kind::String && json_string(self.input, token, "string")? == MODULE_NAME => return Ok(true));
+            index = self.after_comma(self.value_end(index)?, close)?;
+        }
+        Ok(false)
+    }
+}
 fn tokenize(input: &str) -> Result<Vec<Token>, Error> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
@@ -382,172 +437,6 @@ fn matching_brackets(tokens: &[Token]) -> Result<Vec<Option<usize>>, Error> {
     match_map! { stack.pop(); Some((open, _)) => return Err(at_byte("unclosed bracket", tokens[open].start)), None => {} }
     Ok(matching)
 }
-fn analyze(input: &str, tokens: &[Token], matching: &[Option<usize>]) -> Result<Analysis, Error> {
-    let Some(first) = tokens.first() else {
-        return Err(Error::InvalidJsonc("config is empty".to_string()));
-    };
-    if first.kind != Kind::LeftBrace {
-        return Err(Error::InvalidJsonc(
-            "top-level value is not an object".to_string(),
-        ));
-    }
-    let root_open = 0;
-    let root_close = matching
-        .first()
-        .and_then(|value| *value)
-        .ok_or_else(|| Error::InvalidJsonc("unclosed root object".to_string()))?;
-
-    let mut has_definition = false;
-    let mut modules_right = None;
-    let mut modules_right_contains_module = false;
-
-    for member in object_members(input, tokens, matching, root_open, root_close)? {
-        if member.key == MODULE_NAME {
-            has_definition = true;
-        }
-        if member.key == "modules-right" {
-            let value = tokens
-                .get(member.value_index)
-                .ok_or_else(|| Error::InvalidJsonc("missing modules-right value".to_string()))?;
-            if value.kind != Kind::LeftBracket {
-                return Err(Error::InvalidJsonc(
-                    "modules-right is not an array".to_string(),
-                ));
-            }
-            modules_right = Some(member.value_index);
-            modules_right_contains_module =
-                array_contains_module(input, tokens, matching, member.value_index)?;
-        }
-    }
-
-    Ok(Analysis {
-        root_open,
-        root_close,
-        has_definition,
-        modules_right,
-        modules_right_contains_module,
-    })
-}
-
-fn object_members(
-    input: &str,
-    tokens: &[Token],
-    matching: &[Option<usize>],
-    open: usize,
-    close: usize,
-) -> Result<Vec<Member>, Error> {
-    let mut members = Vec::new();
-    let mut index = open + 1;
-
-    while index < close {
-        let key_token = tokens
-            .get(index)
-            .ok_or_else(|| Error::InvalidJsonc("unexpected end of object".to_string()))?;
-        if key_token.kind != Kind::String {
-            return Err(Error::InvalidJsonc(format!(
-                "expected object key at byte {}",
-                key_token.start
-            )));
-        }
-        let key: String = serde_json::from_str(&input[key_token.start..key_token.end])
-            .map_err(|error| Error::InvalidJsonc(format!("invalid object key: {error}")))?;
-
-        let colon_index = index + 1;
-        if colon_index >= close
-            || tokens.get(colon_index).map(|token| token.kind) != Some(Kind::Colon)
-        {
-            return Err(Error::InvalidJsonc(format!(
-                "expected ':' after key at byte {}",
-                key_token.start
-            )));
-        }
-        let value_index = colon_index + 1;
-        if value_index >= close {
-            return Err(Error::InvalidJsonc(format!(
-                "missing value for key at byte {}",
-                key_token.start
-            )));
-        }
-
-        let after_value = value_end(tokens, matching, value_index)?;
-        members.push(Member { key, value_index });
-        index = after_value;
-
-        if index < close {
-            if tokens[index].kind == Kind::Comma {
-                index += 1;
-            } else {
-                return Err(Error::InvalidJsonc(format!(
-                    "expected ',' before byte {}",
-                    tokens[index].start
-                )));
-            }
-        }
-    }
-
-    Ok(members)
-}
-
-fn value_end(tokens: &[Token], matching: &[Option<usize>], index: usize) -> Result<usize, Error> {
-    let token = tokens
-        .get(index)
-        .ok_or_else(|| Error::InvalidJsonc("unexpected end of value".to_string()))?;
-    match token.kind {
-        Kind::LeftBrace | Kind::LeftBracket => {
-            let close = matching
-                .get(index)
-                .and_then(|value| *value)
-                .ok_or_else(|| Error::InvalidJsonc("unclosed value".to_string()))?;
-            Ok(close + 1)
-        }
-        Kind::RightBrace | Kind::RightBracket | Kind::Colon | Kind::Comma => Err(
-            Error::InvalidJsonc(format!("unexpected token at byte {}", token.start)),
-        ),
-        Kind::String | Kind::Other => Ok(index + 1),
-    }
-}
-
-fn array_contains_module(
-    input: &str,
-    tokens: &[Token],
-    matching: &[Option<usize>],
-    open: usize,
-) -> Result<bool, Error> {
-    let close = matching
-        .get(open)
-        .and_then(|value| *value)
-        .ok_or_else(|| Error::InvalidJsonc("unclosed modules-right array".to_string()))?;
-    let mut index = open + 1;
-
-    while index < close {
-        let token = tokens[index];
-        if token.kind == Kind::Comma {
-            index += 1;
-            continue;
-        }
-        if token.kind == Kind::String {
-            let value: String = serde_json::from_str(&input[token.start..token.end])
-                .map_err(|error| Error::InvalidJsonc(format!("invalid string: {error}")))?;
-            if value == MODULE_NAME {
-                return Ok(true);
-            }
-        }
-        index = value_end(tokens, matching, index)?;
-        if index < close {
-            if tokens[index].kind == Kind::Comma {
-                index += 1;
-            } else {
-                return Err(Error::InvalidJsonc(format!(
-                    "expected ',' before byte {}",
-                    tokens[index].start
-                )));
-            }
-        }
-    }
-
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
