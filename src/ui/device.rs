@@ -19,6 +19,12 @@ use super::Theme;
 use super::footer::FooterHint;
 use super::modal::{ModalFrame, ScrollWindow, fit_display_width, wrap_message};
 
+macro_rules! match_map {
+    ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => {
+        match $value { $($pat $(if $guard)? => $val),+ }
+    };
+}
+
 /// One rendered entry in the device list. Section headings are not selectable;
 /// row indices always refer to `DeviceEditor::rows()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,23 +34,11 @@ enum DeviceListEntry {
 }
 
 fn section_heading(row: DeviceRow) -> &'static str {
-    match row {
-        DeviceRow::Lights
-        | DeviceRow::LightColor
-        | DeviceRow::NotificationSound
-        | DeviceRow::VoicePrompts => "Lights & sound",
-        DeviceRow::Volume | DeviceRow::VolumeLimiter | DeviceRow::Anc | DeviceRow::Equalizer => {
-            "Audio"
-        }
-        DeviceRow::MicVolume
-        | DeviceRow::NoiseFilter
-        | DeviceRow::RotateToMute
-        | DeviceRow::MicMuteLedBrightness => "Microphone",
-        DeviceRow::InactiveTime
-        | DeviceRow::BtWhenPoweredOn
-        | DeviceRow::BtCallVolume
-        | DeviceRow::AncStartupMode
-        | DeviceRow::AncButtonModes => "Power & Bluetooth",
+    match_map! { row;
+        DeviceRow::Lights | DeviceRow::LightColor | DeviceRow::NotificationSound | DeviceRow::VoicePrompts => "Lights & sound",
+        DeviceRow::Volume | DeviceRow::VolumeLimiter | DeviceRow::Anc | DeviceRow::Equalizer => "Audio",
+        DeviceRow::MicVolume | DeviceRow::NoiseFilter | DeviceRow::RotateToMute | DeviceRow::MicMuteLedBrightness => "Microphone",
+        DeviceRow::InactiveTime | DeviceRow::BtWhenPoweredOn | DeviceRow::BtCallVolume | DeviceRow::AncStartupMode | DeviceRow::AncButtonModes => "Power & Bluetooth",
         DeviceRow::Mic | DeviceRow::MicAttached => "Status",
     }
 }
@@ -93,24 +87,48 @@ fn is_read_only(row: DeviceRow) -> bool {
 }
 
 fn row_action_hint(row: DeviceRow) -> &'static str {
-    match row {
+    match_map! { row;
         DeviceRow::Volume => "Enter: edit volume 0-128",
         DeviceRow::LightColor => "Enter/Space: choose light color",
-        DeviceRow::Lights
-        | DeviceRow::NotificationSound
-        | DeviceRow::VoicePrompts
-        | DeviceRow::VolumeLimiter
-        | DeviceRow::RotateToMute
-        | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
-        DeviceRow::Anc
-        | DeviceRow::NoiseFilter
-        | DeviceRow::MicMuteLedBrightness
-        | DeviceRow::AncStartupMode => "Enter/Space: cycle",
+        DeviceRow::Lights | DeviceRow::NotificationSound | DeviceRow::VoicePrompts | DeviceRow::VolumeLimiter | DeviceRow::RotateToMute | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
+        DeviceRow::Anc | DeviceRow::NoiseFilter | DeviceRow::MicMuteLedBrightness | DeviceRow::AncStartupMode => "Enter/Space: cycle",
         DeviceRow::AncButtonModes | DeviceRow::Equalizer => "Enter: open",
         DeviceRow::Mic | DeviceRow::MicAttached => "Read-only",
         DeviceRow::MicVolume => "Enter: edit mic volume 0-128",
         DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
         DeviceRow::BtCallVolume => "Enter: edit BT call volume 0-100",
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "On" } else { "Off" }
+}
+
+fn row_text(editor: &DeviceEditor, row: DeviceRow) -> String {
+    match_map! { row;
+        DeviceRow::Lights => format!("Lights: {}", on_off(editor.lights_on)),
+        DeviceRow::LightColor => format!("Light color: #{}", editor.current_light_color()),
+        DeviceRow::NotificationSound => format!("Notification sound: {}", on_off(editor.notification_sound)),
+        DeviceRow::VoicePrompts => format!("Voice prompts: {}", on_off(editor.voice_prompts)),
+        DeviceRow::Volume if editor.is_editing_volume() => format!("Volume: [{}_]/128", editor.volume_buffer()),
+        DeviceRow::Volume => format!("Volume: {}/128", editor.volume),
+        DeviceRow::VolumeLimiter => format!("Volume limiter: {}", on_off(editor.volume_limiter)),
+        DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
+        DeviceRow::Equalizer => format!("Equalizer: {}", editor.equalizer_label()),
+        DeviceRow::MicVolume if editor.is_editing_mic_volume() => format!("Mic volume: [{}_]/128", editor.mic_volume_buffer()),
+        DeviceRow::MicVolume => format!("Mic volume: {}/128", editor.mic_volume),
+        DeviceRow::NoiseFilter => format!("Mic noise filter: {}", editor.noise_filter.label()),
+        DeviceRow::RotateToMute => format!("Rotate to mute: {}", on_off(editor.rotate_to_mute)),
+        DeviceRow::MicMuteLedBrightness => format!("Mic mute LED: {}/3", editor.mic_mute_led_brightness),
+        DeviceRow::InactiveTime if editor.is_editing_row(DeviceRow::InactiveTime) => format!("Inactive time: [{}_]/{} min", editor.edit_buffer(), INACTIVE_TIME_MAX),
+        DeviceRow::InactiveTime => format!("Inactive time: {}", editor.inactive_time_label()),
+        DeviceRow::BtWhenPoweredOn => format!("BT when powered on: {}", on_off(editor.bt_when_powered_on)),
+        DeviceRow::BtCallVolume if editor.is_editing_row(DeviceRow::BtCallVolume) => format!("BT call volume: [{}_]/{}", editor.edit_buffer(), BT_CALL_VOLUME_MAX),
+        DeviceRow::BtCallVolume => format!("BT call volume: {}", editor.bt_call_volume_label()),
+        DeviceRow::AncStartupMode => format!("ANC startup mode: {}", editor.anc_startup_mode.label()),
+        DeviceRow::AncButtonModes => format!("ANC button modes: {}", editor.anc_button_modes_label()),
+        DeviceRow::Mic => format!("Mic: {}", match editor.mic_muted { Some(true) => "muted", Some(false) => "unmuted", None => "unknown" }),
+        DeviceRow::MicAttached => format!("Mic attached: {}", match editor.mic_attached { Some(true) => "yes", Some(false) => "no", None => "unknown" }),
     }
 }
 
@@ -536,32 +554,21 @@ fn device_list_lines(
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
     let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
-    let total = rows.len();
-    let selected = if total == 0 {
-        0
-    } else {
-        editor.selected().min(total - 1)
-    };
-    let selected_entry = if total == 0 {
-        0
-    } else {
-        entries
-            .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    DeviceListEntry::Row { index, .. } if *index == selected
-                )
-            })
-            .unwrap_or(0)
-    };
+    let selected = editor.selected().min(rows.len().saturating_sub(1));
+    let selected_entry = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry,
+                DeviceListEntry::Row { index, .. } if *index == selected
+            )
+        })
+        .unwrap_or(0);
     let scroll = ScrollWindow::new(entries.len(), selected_entry, list_height);
     let (hidden_above, hidden_below) = hidden_control_rows(entries, scroll.start, scroll.end);
-
     let mut lines = Vec::new();
     let indicator_style = theme.muted();
     let heading_style = theme.heading();
-
     if let Some(indicator) = scroll.up_indicator_for(hidden_above, indicator_style) {
         lines.push(indicator);
     }
@@ -581,120 +588,12 @@ fn device_list_lines(
                 }
                 DeviceListEntry::Row { index, row } => (*index, *row),
             };
-            let is_selected = index == selected;
-            let line_style = if is_selected {
+            let line_style = if index == selected {
                 theme.selected()
             } else if is_read_only(row) {
                 theme.read_only()
             } else {
                 Style::default()
-            };
-
-            let text = match row {
-                DeviceRow::Lights => {
-                    format!("Lights: {}", if editor.lights_on { "On" } else { "Off" })
-                }
-                DeviceRow::LightColor => {
-                    format!("Light color: #{}", editor.current_light_color())
-                }
-                DeviceRow::NotificationSound => format!(
-                    "Notification sound: {}",
-                    if editor.notification_sound {
-                        "On"
-                    } else {
-                        "Off"
-                    }
-                ),
-                DeviceRow::VoicePrompts => format!(
-                    "Voice prompts: {}",
-                    if editor.voice_prompts { "On" } else { "Off" }
-                ),
-                DeviceRow::Volume => {
-                    if editor.is_editing_volume() {
-                        format!("Volume: [{}_]/128", editor.volume_buffer())
-                    } else {
-                        format!("Volume: {}/128", editor.volume)
-                    }
-                }
-                DeviceRow::VolumeLimiter => format!(
-                    "Volume limiter: {}",
-                    if editor.volume_limiter { "On" } else { "Off" }
-                ),
-                DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
-                DeviceRow::Equalizer => {
-                    format!("Equalizer: {}", editor.equalizer_label())
-                }
-                DeviceRow::MicVolume => {
-                    if editor.is_editing_mic_volume() {
-                        format!("Mic volume: [{}_]/128", editor.mic_volume_buffer())
-                    } else {
-                        format!("Mic volume: {}/128", editor.mic_volume)
-                    }
-                }
-                DeviceRow::NoiseFilter => {
-                    format!("Mic noise filter: {}", editor.noise_filter.label())
-                }
-                DeviceRow::RotateToMute => {
-                    format!(
-                        "Rotate to mute: {}",
-                        if editor.rotate_to_mute { "On" } else { "Off" }
-                    )
-                }
-                DeviceRow::MicMuteLedBrightness => {
-                    format!("Mic mute LED: {}/3", editor.mic_mute_led_brightness)
-                }
-                DeviceRow::InactiveTime => {
-                    if editor.is_editing_row(DeviceRow::InactiveTime) {
-                        format!(
-                            "Inactive time: [{}_]/{} min",
-                            editor.edit_buffer(),
-                            INACTIVE_TIME_MAX
-                        )
-                    } else {
-                        format!("Inactive time: {}", editor.inactive_time_label())
-                    }
-                }
-                DeviceRow::BtWhenPoweredOn => format!(
-                    "BT when powered on: {}",
-                    if editor.bt_when_powered_on {
-                        "On"
-                    } else {
-                        "Off"
-                    }
-                ),
-                DeviceRow::BtCallVolume => {
-                    if editor.is_editing_row(DeviceRow::BtCallVolume) {
-                        format!(
-                            "BT call volume: [{}_]/{}",
-                            editor.edit_buffer(),
-                            BT_CALL_VOLUME_MAX
-                        )
-                    } else {
-                        format!("BT call volume: {}", editor.bt_call_volume_label())
-                    }
-                }
-                DeviceRow::AncStartupMode => {
-                    format!("ANC startup mode: {}", editor.anc_startup_mode.label())
-                }
-                DeviceRow::AncButtonModes => {
-                    format!("ANC button modes: {}", editor.anc_button_modes_label())
-                }
-                DeviceRow::Mic => format!(
-                    "Mic: {}",
-                    match editor.mic_muted {
-                        Some(true) => "muted",
-                        Some(false) => "unmuted",
-                        None => "unknown",
-                    }
-                ),
-                DeviceRow::MicAttached => format!(
-                    "Mic attached: {}",
-                    match editor.mic_attached {
-                        Some(true) => "yes",
-                        Some(false) => "no",
-                        None => "unknown",
-                    }
-                ),
             };
             let suffix = if opens_subview(row) {
                 " ›"
@@ -703,7 +602,7 @@ fn device_list_lines(
             } else {
                 ""
             };
-            let text = fit_row_text(text, suffix, inner_width);
+            let text = fit_row_text(row_text(editor, row), suffix, inner_width);
             let padded = format!("{text:<width$}", width = inner_width);
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
@@ -712,7 +611,6 @@ fn device_list_lines(
     if let Some(indicator) = scroll.down_indicator_for(hidden_below, indicator_style) {
         lines.push(indicator);
     }
-
     lines.extend(message_lines.iter().cloned());
     lines
 }
