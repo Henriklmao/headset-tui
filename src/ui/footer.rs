@@ -1,5 +1,4 @@
-use super::Theme;
-use super::modal::wrap_message;
+use super::{Theme, modal::wrap_message};
 use crate::app::UiState;
 use crate::config::{KeyConfig, format_presets};
 use crate::headset::SIDETONE_MAX;
@@ -10,152 +9,73 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-macro_rules! span {
-    ($text:expr, $kind:ident) => {
-        FooterSpan {
-            text: $text.into(),
-            kind: FooterSpanKind::$kind,
-        }
-    };
-}
+#[rustfmt::skip]
+macro_rules! span { ($text:expr, $kind:ident) => { FooterSpan { text: $text.into(), kind: FooterSpanKind::$kind } }; }
+#[rustfmt::skip]
+macro_rules! action { ($binding:expr, $label:literal, $group:ident) => { FooterAction { keys: key_label($binding), label: $label, group: FooterGroup::$group } }; }
+#[rustfmt::skip]
+macro_rules! arrow_action { ($arrow:literal, $special:ident, $keys:expr, $label:literal, $group:ident) => { FooterAction { keys: arrow_keys($arrow, KeyBinding::Special(SpecialKey::$special), $keys), label: $label, group: FooterGroup::$group } }; }
+#[rustfmt::skip]
+macro_rules! style { ($kind:expr, $theme:expr) => { match $kind { FooterSpanKind::Key => $theme.key(), FooterSpanKind::Label => $theme.muted(), FooterSpanKind::Separator => $theme.separator() } }; }
 macro_rules! spans { ($($text:expr => $kind:ident);+ $(;)?) => { vec![$(span!($text, $kind)),+] }; }
-macro_rules! action {
-    ($binding:expr, $label:literal, $group:ident) => {
-        FooterAction {
-            keys: key_label($binding),
-            label: $label,
-            group: FooterGroup::$group,
-        }
-    };
-}
-macro_rules! arrow_action {
-    ($arrow:literal, $special:ident, $keys:expr, $label:literal, $group:ident) => {
-        FooterAction {
-            keys: arrow_keys($arrow, KeyBinding::Special(SpecialKey::$special), $keys),
-            label: $label,
-            group: FooterGroup::$group,
-        }
-    };
-}
 macro_rules! when { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 macro_rules! footer_line { ($($span:expr);+ $(;)?) => { FooterLine { spans: vec![$($span),+] } }; }
 macro_rules! footer_lines { ($($line:expr);+ $(;)?) => { vec![$($line),+] }; }
+macro_rules! key_actions { ($keys:expr; $($field:ident $label:literal $group:ident);* $(;)?) => { vec![$(action!($keys.$field, $label, $group)),*] }; }
+macro_rules! arrow_actions { ($keys:expr; $($arrow:literal $special:ident $field:ident $label:literal $group:ident);* $(;)?) => { vec![$(arrow_action!($arrow, $special, $keys.$field, $label, $group)),*] }; }
+macro_rules! group_actions { ($iter:expr; $($group:ident)|+) => { $iter.filter(|action| matches!(action.group, $(FooterGroup::$group)|+)).collect::<Vec<&FooterAction>>() }; }
+macro_rules! struct_fields { ($(#[$m:meta])* $vis:vis struct $name:ident; $($fvis:vis $f:ident: $t:ty);+ $(;)?) => { $(#[$m])* $vis struct $name { $($fvis $f: $t),+ } }; }
+macro_rules! enum_variants { ($(#[$m:meta])* $vis:vis enum $name:ident; $($v:ident),+ $(,)?) => { $(#[$m])* $vis enum $name { $($v),+ } }; }
+macro_rules! hint_ctors { ($($name:ident = $essential:literal),+ $(,)?) => { $(pub(super) fn $name(text: impl Into<String>) -> Self { Self { text: text.into(), essential: $essential } })+ }; }
 pub(super) const MAX_FOOTER_LINES: usize = 4;
 const WIDE_MIN_WIDTH: usize = 108;
 const HEADING_WIDTH: usize = 11;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FooterGroup {
-    Core,
-    Primary,
-    Secondary,
-    Extra,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FooterAction {
-    pub(super) keys: String,
-    pub(super) label: &'static str,
-    pub(super) group: FooterGroup,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FooterSpanKind {
-    Key,
-    Label,
-    Separator,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FooterSpan {
-    pub(super) text: String,
-    pub(super) kind: FooterSpanKind,
-}
-impl FooterSpan {
-    fn width(&self) -> usize {
-        self.text.chars().count()
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct FooterLine {
-    pub(super) spans: Vec<FooterSpan>,
-}
+enum_variants!(#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(super) enum FooterGroup; Core, Primary, Secondary, Extra);
+struct_fields!(#[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct FooterAction; pub(super) keys: String; pub(super) label: &'static str; pub(super) group: FooterGroup);
+enum_variants!(#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(super) enum FooterSpanKind; Key, Label, Separator);
+struct_fields!(#[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct FooterSpan; pub(super) text: String; pub(super) kind: FooterSpanKind);
+struct_fields!(#[derive(Debug, Clone, PartialEq, Eq, Default)] pub(super) struct FooterLine; pub(super) spans: Vec<FooterSpan>);
 impl FooterLine {
     fn from_spans(spans: Vec<FooterSpan>) -> Self {
         Self { spans }
     }
     pub(super) fn width(&self) -> usize {
-        self.spans.iter().map(FooterSpan::width).sum()
+        self.spans
+            .iter()
+            .map(|span| span.text.chars().count())
+            .sum()
     }
     #[cfg(test)]
     pub(super) fn text(&self) -> String {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
     fn to_line(&self, theme: &Theme) -> Line<'static> {
-        Line::from(
-            self.spans
-                .iter()
-                .map(|span| {
-                    let style = match span.kind {
-                        FooterSpanKind::Key => theme.key(),
-                        FooterSpanKind::Label => theme.muted(),
-                        FooterSpanKind::Separator => theme.separator(),
-                    };
-                    Span::styled(span.text.clone(), style)
-                })
-                .collect::<Vec<_>>(),
-        )
+        let spans = self
+            .spans
+            .iter()
+            .map(|s| Span::styled(s.text.clone(), style!(s.kind, theme)));
+        Line::from(spans.collect::<Vec<_>>())
     }
 }
-#[derive(Debug, Clone)]
-struct FooterActions {
-    sidetone: Vec<FooterAction>,
-    app: Vec<FooterAction>,
-    preset_values: String,
-}
+struct_fields!(struct FooterActions; sidetone: Vec<FooterAction>; app: Vec<FooterAction>; preset_values: String);
 impl FooterActions {
     fn collect(state: &UiState, keys: &KeyConfig) -> Self {
         let presets = state.presets.map(|value| value.min(SIDETONE_MAX));
         Self {
-            sidetone: vec![
-                arrow_action!("↓", Down, keys.dec10, "-10", Secondary),
-                arrow_action!("←", Left, keys.dec1, "-1", Primary),
-                arrow_action!("→", Right, keys.inc1, "+1", Primary),
-                arrow_action!("↑", Up, keys.inc10, "+10", Secondary),
-                action!(keys.full, "full", Secondary),
-                action!(keys.none, "none", Secondary),
-            ],
-            app: vec![
-                action!(keys.verbose, "verbose", Extra),
-                action!(keys.config, "config", Primary),
-                action!(keys.device, "device", Primary),
-                action!(keys.device_select, "headset", Extra),
-                action!(keys.help, "help", Core),
-                action!(keys.quit, "quit", Core),
-            ],
+            sidetone: {
+                let mut actions = arrow_actions! { keys; "↓" Down dec10 "-10" Secondary; "←" Left dec1 "-1" Primary; "→" Right inc1 "+1" Primary; "↑" Up inc10 "+10" Secondary };
+                actions.extend([
+                    action!(keys.full, "full", Secondary),
+                    action!(keys.none, "none", Secondary),
+                ]);
+                actions
+            },
+            app: key_actions! { keys; verbose "verbose" Extra; config "config" Primary; device "device" Primary; device_select "headset" Extra; help "help" Core; quit "quit" Core },
             preset_values: format_presets(&presets),
         }
     }
-    fn core_app(&self) -> Vec<&FooterAction> {
-        self.app
-            .iter()
-            .filter(|action| matches!(action.group, FooterGroup::Core | FooterGroup::Primary))
-            .collect()
-    }
-    fn help_quit(&self) -> Vec<&FooterAction> {
-        self.app
-            .iter()
-            .filter(|action| action.group == FooterGroup::Core)
-            .collect()
-    }
-    fn primary_actions(&self) -> Vec<&FooterAction> {
-        self.sidetone
-            .iter()
-            .chain(self.app.iter())
-            .filter(|action| action.group == FooterGroup::Primary)
-            .collect()
-    }
-    fn secondary_actions(&self) -> Vec<&FooterAction> {
-        self.sidetone
-            .iter()
-            .filter(|action| action.group == FooterGroup::Secondary)
-            .collect()
+    fn all(&self) -> impl Iterator<Item = &FooterAction> {
+        self.sidetone.iter().chain(self.app.iter())
     }
 }
 fn key_label(binding: KeyBinding) -> String {
@@ -198,11 +118,11 @@ fn wide_lines(actions: &FooterActions) -> Vec<FooterLine> {
     footer_lines!(sidetone_line(actions, " · "); presets_line(actions); line_from_actions(&app, " · "))
 }
 fn medium_lines(actions: &FooterActions) -> Vec<FooterLine> {
-    footer_lines!(sidetone_line(actions, " · "); line_from_actions(&actions.core_app(), " · "))
+    footer_lines!(sidetone_line(actions, " · "); line_from_actions(&group_actions!(actions.app.iter(); Core | Primary), " · "))
 }
 fn narrow_lines(actions: &FooterActions) -> Vec<FooterLine> {
     let sidetone: Vec<&FooterAction> = actions.sidetone.iter().take(4).collect();
-    footer_lines!(line_from_actions(&sidetone, "  "); line_from_actions(&actions.help_quit(), "  "))
+    footer_lines!(line_from_actions(&sidetone, "  "); line_from_actions(&group_actions!(actions.app.iter(); Core), "  "))
 }
 fn pack_actions(actions: &[&FooterAction], separator: &str, width: usize) -> Vec<FooterLine> {
     let mut lines: Vec<FooterLine> = Vec::new();
@@ -226,7 +146,7 @@ fn truncate_line(mut line: FooterLine, width: usize) -> FooterLine {
     let mut remaining = width;
     line.spans.retain_mut(|span| {
         when!(remaining == 0 => return false);
-        let span_width = span.width();
+        let span_width = span.text.chars().count();
         when!(span_width > remaining => span.text = span.text.chars().take(remaining).collect());
         remaining = remaining.saturating_sub(span_width);
         true
@@ -237,23 +157,19 @@ fn fits(lines: &[FooterLine], width: usize) -> bool {
     lines.iter().all(|line| line.width() <= width)
 }
 fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine> {
-    let mut selected: Vec<&FooterAction> = actions.help_quit();
+    let mut selected = group_actions!(actions.app.iter(); Core);
     let current = line_from_actions(&selected, "  ");
     when!(current.width() > width => return vec![truncate_line(current, width)]);
-    for action in actions
-        .primary_actions()
-        .into_iter()
-        .chain(actions.secondary_actions())
-    {
+    let mut candidates = group_actions!(actions.all(); Primary);
+    candidates.extend(group_actions!(actions.sidetone.iter(); Secondary));
+    for action in candidates {
         let mut candidate = selected.clone();
         candidate.push(action);
         when!(line_from_actions(&candidate, "  ").width() > width => break);
         selected.push(action);
     }
-    let ordered: Vec<&FooterAction> = actions
-        .sidetone
-        .iter()
-        .chain(actions.app.iter())
+    let ordered: Vec<_> = actions
+        .all()
         .filter(|action| selected.contains(action))
         .collect();
     let line = line_from_actions(&ordered, "  ");
@@ -271,7 +187,7 @@ pub(super) fn build_footer_lines(
     let wide = wide_lines(&actions);
     let medium = medium_lines(&actions);
     let narrow = narrow_lines(&actions);
-    let very_narrow = pack_actions(&actions.help_quit(), "  ", width);
+    let very_narrow = pack_actions(&group_actions!(actions.app.iter(); Core), "  ", width);
     let medium_fits = fits(&medium, width);
     let mut lines = if width >= WIDE_MIN_WIDTH && fits(&wide, width) {
         wide
@@ -288,24 +204,9 @@ pub(super) fn build_footer_lines(
     when!(max_lines == 1 => lines = compact_height_lines(&actions, width));
     lines.into_iter().take(max_lines).collect()
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FooterHint {
-    pub(super) text: String,
-    pub(super) essential: bool,
-}
+struct_fields!(#[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct FooterHint; pub(super) text: String; pub(super) essential: bool);
 impl FooterHint {
-    pub(super) fn essential(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            essential: true,
-        }
-    }
-    pub(super) fn optional(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            essential: false,
-        }
-    }
+    hint_ctors!(essential = true, optional = false);
 }
 fn pack_footer_hints(
     hints: &[&FooterHint],
@@ -340,7 +241,7 @@ fn pack_footer_hints(
     Some(
         lines
             .into_iter()
-            .map(|text| FooterLine::from_spans(spans!(text => Label)))
+            .map(|text| footer_line!(span!(text, Label)))
             .collect(),
     )
 }
