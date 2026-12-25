@@ -1802,110 +1802,61 @@ impl DeviceEditor {
 
     fn handle_list_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         let total = self.rows().len();
-
         match key.code {
-            KeyCode::Up => {
-                self.previous(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Down => {
-                self.next(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Left | KeyCode::Right => DeviceOutcome::Continue,
-            KeyCode::BackTab => {
-                self.previous(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Tab => {
-                self.next(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                self.page_up(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                self.page_down(total);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                DeviceOutcome::Continue
-            }
-            KeyCode::End => {
-                self.selected = total.saturating_sub(1);
-                DeviceOutcome::Continue
-            }
-            KeyCode::Esc => DeviceOutcome::Close,
-            KeyCode::Enter => self.activate(),
-            KeyCode::Char(' ') => self.activate_space(),
-            _ => DeviceOutcome::Continue,
+            KeyCode::Up | KeyCode::BackTab => self.previous(total),
+            KeyCode::Down | KeyCode::Tab => self.next(total),
+            KeyCode::PageUp => self.page_up(total),
+            KeyCode::PageDown => self.page_down(total),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = total.saturating_sub(1),
+            KeyCode::Esc => return DeviceOutcome::Close,
+            KeyCode::Enter => return self.activate(),
+            KeyCode::Char(' ') => return self.activate_space(),
+            _ => {}
+        }
+        DeviceOutcome::Continue
+    }
+
+    fn with_button_modes(&mut self, update: impl FnOnce(&mut ButtonModesEditor)) {
+        if let DeviceView::AncButtonModes(editor) = &mut self.view {
+            update(editor);
+        }
+    }
+
+    fn with_equalizer_hub(&mut self, update: impl FnOnce(&mut EqualizerHub)) {
+        if let DeviceView::EqualizerHub(hub) = &mut self.view {
+            update(hub);
         }
     }
 
     fn handle_button_modes_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         let total = ButtonModesEditor::LABELS.len();
-
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
-                if let DeviceView::AncButtonModes(editor) = &mut self.view {
-                    editor.previous(total);
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                if let DeviceView::AncButtonModes(editor) = &mut self.view {
-                    editor.next(total);
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Home => {
-                if let DeviceView::AncButtonModes(editor) = &mut self.view {
-                    editor.selected = 0;
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::End => {
-                if let DeviceView::AncButtonModes(editor) = &mut self.view {
-                    editor.selected = total.saturating_sub(1);
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let DeviceView::AncButtonModes(editor) = &mut self.view {
-                    editor.toggle_selected();
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
             KeyCode::F(2) => {
                 let modes = match &self.view {
                     DeviceView::AncButtonModes(editor) => editor.modes,
                     _ => return DeviceOutcome::Continue,
                 };
-
                 if modes.count() == 0 {
                     self.message = Some("Select at least one mode".to_string());
-                    DeviceOutcome::Continue
-                } else {
-                    self.view = DeviceView::List;
-                    self.message = None;
-                    DeviceOutcome::SetAncButtonModes(modes)
+                    return DeviceOutcome::Continue;
                 }
-            }
-            KeyCode::Esc => {
-                self.view = DeviceView::List;
                 self.message = None;
-                DeviceOutcome::Continue
+                self.view = DeviceView::List;
+                return DeviceOutcome::SetAncButtonModes(modes);
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Backspace => DeviceOutcome::Continue,
-            _ => DeviceOutcome::Continue,
+            KeyCode::Esc => self.view = DeviceView::List,
+            KeyCode::Up | KeyCode::BackTab => self.with_button_modes(|e| e.previous(total)),
+            KeyCode::Down | KeyCode::Tab => self.with_button_modes(|e| e.next(total)),
+            KeyCode::Home => self.with_button_modes(|e| e.selected = 0),
+            KeyCode::End => self.with_button_modes(|e| e.selected = total.saturating_sub(1)),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.with_button_modes(|e| e.toggle_selected());
+            }
+            _ => return DeviceOutcome::Continue,
         }
+        self.message = None;
+        DeviceOutcome::Continue
     }
 
     fn activate(&mut self) -> DeviceOutcome {
@@ -1923,35 +1874,23 @@ impl DeviceEditor {
                 self.message = None;
                 DeviceOutcome::SetVoicePrompts(!self.voice_prompts)
             }
-            Some(DeviceRow::Volume) => {
-                self.begin_numeric_edit(DeviceRow::Volume);
-                DeviceOutcome::Continue
-            }
+            Some(DeviceRow::Volume) => self.begin_numeric_edit(DeviceRow::Volume),
             Some(DeviceRow::VolumeLimiter) => DeviceOutcome::SetVolumeLimiter(!self.volume_limiter),
             Some(DeviceRow::Anc) => self.next_anc(),
             Some(DeviceRow::Equalizer) => {
                 self.open_equalizer_hub();
                 DeviceOutcome::Continue
             }
-            Some(DeviceRow::MicVolume) => {
-                self.begin_numeric_edit(DeviceRow::MicVolume);
-                DeviceOutcome::Continue
-            }
+            Some(DeviceRow::MicVolume) => self.begin_numeric_edit(DeviceRow::MicVolume),
             Some(DeviceRow::NoiseFilter) => self.next_noise_filter(),
             Some(DeviceRow::RotateToMute) => {
                 self.message = None;
                 DeviceOutcome::SetRotateToMute(!self.rotate_to_mute)
             }
             Some(DeviceRow::MicMuteLedBrightness) => self.next_mic_mute_led_brightness(),
-            Some(DeviceRow::InactiveTime) => {
-                self.begin_numeric_edit(DeviceRow::InactiveTime);
-                DeviceOutcome::Continue
-            }
+            Some(DeviceRow::InactiveTime) => self.begin_numeric_edit(DeviceRow::InactiveTime),
             Some(DeviceRow::BtWhenPoweredOn) => self.toggle_bt_when_powered_on(),
-            Some(DeviceRow::BtCallVolume) => {
-                self.begin_numeric_edit(DeviceRow::BtCallVolume);
-                DeviceOutcome::Continue
-            }
+            Some(DeviceRow::BtCallVolume) => self.begin_numeric_edit(DeviceRow::BtCallVolume),
             Some(DeviceRow::AncStartupMode) => self.next_anc_startup_mode(),
             Some(DeviceRow::AncButtonModes) => {
                 self.open_anc_button_modes();
@@ -1962,31 +1901,18 @@ impl DeviceEditor {
     }
 
     fn activate_space(&mut self) -> DeviceOutcome {
-        match self.selected_row() {
-            Some(
-                DeviceRow::Lights
-                | DeviceRow::LightColor
-                | DeviceRow::NotificationSound
-                | DeviceRow::VoicePrompts
-                | DeviceRow::VolumeLimiter
-                | DeviceRow::Anc
-                | DeviceRow::Equalizer
-                | DeviceRow::NoiseFilter
-                | DeviceRow::RotateToMute
-                | DeviceRow::MicMuteLedBrightness
-                | DeviceRow::BtWhenPoweredOn
-                | DeviceRow::AncStartupMode
-                | DeviceRow::AncButtonModes,
-            ) => self.activate(),
+        if matches!(
+            self.selected_row(),
             Some(
                 DeviceRow::Volume
-                | DeviceRow::MicVolume
-                | DeviceRow::InactiveTime
-                | DeviceRow::BtCallVolume
-                | DeviceRow::Mic
-                | DeviceRow::MicAttached,
+                    | DeviceRow::MicVolume
+                    | DeviceRow::InactiveTime
+                    | DeviceRow::BtCallVolume
             )
-            | None => DeviceOutcome::Continue,
+        ) {
+            DeviceOutcome::Continue
+        } else {
+            self.activate()
         }
     }
 
@@ -1995,58 +1921,19 @@ impl DeviceEditor {
             DeviceView::EqualizerHub(hub) => hub.modes().len(),
             _ => return DeviceOutcome::Continue,
         };
-
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.previous();
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.next();
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.page_up();
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.page_down();
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Home => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.selected = 0;
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::End => {
-                if let DeviceView::EqualizerHub(hub) = &mut self.view {
-                    hub.selected = total.saturating_sub(1);
-                }
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Esc => {
-                self.view = DeviceView::List;
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate_equalizer_hub(),
-            _ => DeviceOutcome::Continue,
+            KeyCode::Esc => self.view = DeviceView::List,
+            KeyCode::Enter | KeyCode::Char(' ') => return self.activate_equalizer_hub(),
+            KeyCode::Up | KeyCode::BackTab => self.with_equalizer_hub(|h| h.previous()),
+            KeyCode::Down | KeyCode::Tab => self.with_equalizer_hub(|h| h.next()),
+            KeyCode::PageUp => self.with_equalizer_hub(|h| h.page_up()),
+            KeyCode::PageDown => self.with_equalizer_hub(|h| h.page_down()),
+            KeyCode::Home => self.with_equalizer_hub(|h| h.selected = 0),
+            KeyCode::End => self.with_equalizer_hub(|h| h.selected = total.saturating_sub(1)),
+            _ => return DeviceOutcome::Continue,
         }
+        self.message = None;
+        DeviceOutcome::Continue
     }
 
     fn activate_equalizer_hub(&mut self) -> DeviceOutcome {
@@ -2150,14 +2037,8 @@ impl DeviceEditor {
         self.message = None;
     }
 
-    fn handle_color_picker_key(&mut self, key: KeyEvent) -> DeviceOutcome {
-        if has_shortcut_modifier(key.modifiers) {
-            return DeviceOutcome::Continue;
-        }
-        let Some(picker) = self.color_picker.as_mut() else {
-            return DeviceOutcome::Continue;
-        };
-        match picker.handle_key_code(key.code) {
+    fn finish_picker_action(&mut self, action: ColorPickerAction) -> DeviceOutcome {
+        match action {
             ColorPickerAction::Continue => DeviceOutcome::Continue,
             ColorPickerAction::Close => {
                 self.color_picker = None;
@@ -2170,6 +2051,17 @@ impl DeviceEditor {
                 DeviceOutcome::SetLightColor(color)
             }
         }
+    }
+
+    fn handle_color_picker_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+        if has_shortcut_modifier(key.modifiers) {
+            return DeviceOutcome::Continue;
+        }
+        let Some(picker) = self.color_picker.as_mut() else {
+            return DeviceOutcome::Continue;
+        };
+        let action = picker.handle_key_code(key.code);
+        self.finish_picker_action(action)
     }
 
     /// Route a terminal mouse event to the open light color picker.
@@ -2201,19 +2093,8 @@ impl DeviceEditor {
                 let Some(picker) = self.color_picker.as_mut() else {
                     return DeviceOutcome::Continue;
                 };
-                match picker.click_cell(row, col) {
-                    ColorPickerAction::Continue => DeviceOutcome::Continue,
-                    ColorPickerAction::Close => {
-                        self.color_picker = None;
-                        self.message = None;
-                        DeviceOutcome::Continue
-                    }
-                    ColorPickerAction::Apply(color) => {
-                        self.color_picker = None;
-                        self.message = None;
-                        DeviceOutcome::SetLightColor(color)
-                    }
-                }
+                let action = picker.click_cell(row, col);
+                self.finish_picker_action(action)
             }
             _ => DeviceOutcome::Continue,
         }
@@ -2547,9 +2428,9 @@ impl DeviceEditor {
         outcome
     }
 
-    fn begin_numeric_edit(&mut self, row: DeviceRow) {
+    fn begin_numeric_edit(&mut self, row: DeviceRow) -> DeviceOutcome {
         let Some(value) = self.numeric_value(row) else {
-            return;
+            return DeviceOutcome::Continue;
         };
         self.numeric_edit = Some(NumericEdit {
             row,
@@ -2558,6 +2439,7 @@ impl DeviceEditor {
             fresh: true,
         });
         self.message = None;
+        DeviceOutcome::Continue
     }
 
     fn handle_numeric_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
