@@ -1,172 +1,119 @@
-use crate::app::{BT_CALL_VOLUME_MAX, INACTIVE_TIME_MAX, UiState};
-use crate::color_picker::{
-    ColorPicker, ColorPickerLayout, PICKER_COLS, PICKER_ROWS, contrast_color, palette_color,
+use super::{
+    Theme,
+    footer::FooterHint,
+    modal::{ModalFrame, ScrollWindow, fit_display_width, wrap_message},
 };
+use crate::app::{BT_CALL_VOLUME_MAX, INACTIVE_TIME_MAX, UiState};
+use crate::color_picker::{ColorPicker, ColorPickerLayout, contrast_color, palette_color};
+use crate::color_picker::{PICKER_COLS, PICKER_ROWS};
 use crate::device_editor::{
     ButtonModesEditor, DeviceEditor, DeviceRow, DeviceView, ProfileOverlay,
 };
 use crate::eq_profiles::{EqProfile, validate_custom_profile, validate_parametric_profile};
 use crate::headset::Rgb;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use std::borrow::Cow;
-
-use ratatui::{
-    Frame,
-    layout::Rect,
-    style::{Color, Style},
-    text::{Line, Span},
-    widgets::Paragraph,
-};
-
-use super::Theme;
-use super::footer::FooterHint;
-use super::modal::{ModalFrame, ScrollWindow, fit_display_width, wrap_message};
 
 macro_rules! match_map {
     ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => {
         match $value { $($pat $(if $guard)? => $val),+ }
     };
 }
-
 macro_rules! hints {
     ($($kind:ident $text:expr),* $(,)?) => { vec![$(FooterHint::$kind($text)),*] };
+}
+
+fn extend_styled(lines: &mut Vec<Line<'static>>, texts: Vec<String>, style: Style) {
+    for text in texts {
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+}
+fn wrapped_lines(text: Option<&str>, width: usize) -> Vec<String> {
+    match_map! { text; Some(text) => wrap_message(text, width), None => Vec::new() }
 }
 
 fn styled_span(text: impl Into<Cow<'static, str>>, style: Style) -> Span<'static> {
     Span::styled(text, style)
 }
-
 fn styled_line(text: impl Into<Cow<'static, str>>, style: Style) -> Line<'static> {
     Line::from(styled_span(text, style))
 }
-
-fn extend_styled(lines: &mut Vec<Line<'static>>, texts: Vec<String>, style: Style) {
-    lines.extend(texts.into_iter().map(|line| styled_line(line, style)));
-}
-
-fn selected_style(selected: bool, theme: &Theme) -> Style {
-    match_map! { selected; true => theme.selected(), false => Style::default() }
-}
-
 fn wrapped_rows(text: Option<&str>, width: usize) -> usize {
     text.map_or(0, |text| wrap_message(text, width).len())
 }
-
-/// One rendered entry in the device list. Section headings are not selectable;
-/// row indices always refer to `DeviceEditor::rows()`.
+fn opens_subview(row: DeviceRow) -> bool {
+    matches!(row, DeviceRow::AncButtonModes | DeviceRow::Equalizer)
+}
+fn is_read_only(row: DeviceRow) -> bool {
+    matches!(row, DeviceRow::Mic | DeviceRow::MicAttached)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceListEntry {
     Heading(&'static str),
     Row { index: usize, row: DeviceRow },
 }
+use DeviceListEntry::{Heading, Row};
 
 fn section_heading(row: DeviceRow) -> &'static str {
     match_map! { row;
-        DeviceRow::Lights | DeviceRow::LightColor | DeviceRow::NotificationSound | DeviceRow::VoicePrompts => "Lights & sound",
-        DeviceRow::Volume | DeviceRow::VolumeLimiter | DeviceRow::Anc | DeviceRow::Equalizer => "Audio",
-        DeviceRow::MicVolume | DeviceRow::NoiseFilter | DeviceRow::RotateToMute | DeviceRow::MicMuteLedBrightness => "Microphone",
-        DeviceRow::InactiveTime | DeviceRow::BtWhenPoweredOn | DeviceRow::BtCallVolume | DeviceRow::AncStartupMode | DeviceRow::AncButtonModes => "Power & Bluetooth",
-        DeviceRow::Mic | DeviceRow::MicAttached => "Status",
-    }
+    DeviceRow::Lights | DeviceRow::LightColor | DeviceRow::NotificationSound | DeviceRow::VoicePrompts => "Lights & sound", DeviceRow::Volume | DeviceRow::VolumeLimiter | DeviceRow::Anc | DeviceRow::Equalizer => "Audio",
+    DeviceRow::MicVolume | DeviceRow::NoiseFilter | DeviceRow::RotateToMute | DeviceRow::MicMuteLedBrightness => "Microphone", DeviceRow::InactiveTime | DeviceRow::BtWhenPoweredOn | DeviceRow::BtCallVolume | DeviceRow::AncStartupMode | DeviceRow::AncButtonModes => "Power & Bluetooth",
+    DeviceRow::Mic | DeviceRow::MicAttached => "Status", }
 }
-
 fn device_list_entries(rows: &[DeviceRow]) -> Vec<DeviceListEntry> {
     let mut entries = Vec::with_capacity(rows.len() + 5);
     let mut current_section = None;
     for (index, row) in rows.iter().copied().enumerate() {
         let heading = section_heading(row);
-        if current_section != Some(heading) {
-            entries.push(DeviceListEntry::Heading(heading));
-            current_section = Some(heading);
-        }
-        entries.push(DeviceListEntry::Row { index, row });
+        entries.extend((current_section != Some(heading)).then_some(Heading(heading)));
+        current_section = Some(heading);
+        entries.push(Row { index, row });
     }
     entries
 }
-
 fn hidden_control_rows(entries: &[DeviceListEntry], start: usize, end: usize) -> (usize, usize) {
-    let start = start.min(entries.len());
-    let end = end.min(entries.len());
-    let count_rows = |slice: &[DeviceListEntry]| {
-        slice
-            .iter()
-            .filter(|entry| matches!(entry, DeviceListEntry::Row { .. }))
-            .count()
-    };
-    (count_rows(&entries[..start]), count_rows(&entries[end..]))
+    let (start, end) = (start.min(entries.len()), end.min(entries.len()));
+    let count = |s: &[DeviceListEntry]| s.iter().filter(|e| matches!(e, Row { .. })).count();
+    (count(&entries[..start]), count(&entries[end..]))
 }
-
 fn fit_row_text(text: String, suffix: &str, width: usize) -> String {
-    if suffix.is_empty() {
-        return text;
-    }
     let available = width.saturating_sub(suffix.chars().count());
-    let base: String = text.chars().take(available).collect();
-    format!("{base}{suffix}")
+    match_map! { suffix.is_empty();
+    true => text, false => format!("{}{suffix}", text.chars().take(available).collect::<String>()), }
 }
-
-fn opens_subview(row: DeviceRow) -> bool {
-    matches!(row, DeviceRow::AncButtonModes | DeviceRow::Equalizer)
-}
-
-fn is_read_only(row: DeviceRow) -> bool {
-    matches!(row, DeviceRow::Mic | DeviceRow::MicAttached)
-}
-
 fn row_action_hint(row: DeviceRow) -> &'static str {
     match_map! { row;
-        DeviceRow::Volume => "Enter: edit volume 0-128",
-        DeviceRow::LightColor => "Enter/Space: choose light color",
-        DeviceRow::Lights | DeviceRow::NotificationSound | DeviceRow::VoicePrompts | DeviceRow::VolumeLimiter | DeviceRow::RotateToMute | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
-        DeviceRow::Anc | DeviceRow::NoiseFilter | DeviceRow::MicMuteLedBrightness | DeviceRow::AncStartupMode => "Enter/Space: cycle",
-        DeviceRow::AncButtonModes | DeviceRow::Equalizer => "Enter: open",
-        DeviceRow::Mic | DeviceRow::MicAttached => "Read-only",
-        DeviceRow::MicVolume => "Enter: edit mic volume 0-128",
-        DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
-        DeviceRow::BtCallVolume => "Enter: edit BT call volume 0-100",
-    }
+    DeviceRow::Volume => "Enter: edit volume 0-128", DeviceRow::LightColor => "Enter/Space: choose light color",
+    DeviceRow::Lights | DeviceRow::NotificationSound | DeviceRow::VoicePrompts | DeviceRow::VolumeLimiter | DeviceRow::RotateToMute | DeviceRow::BtWhenPoweredOn => "Enter/Space: toggle",
+    DeviceRow::Anc | DeviceRow::NoiseFilter | DeviceRow::MicMuteLedBrightness | DeviceRow::AncStartupMode => "Enter/Space: cycle",
+    DeviceRow::AncButtonModes | DeviceRow::Equalizer => "Enter: open", DeviceRow::Mic | DeviceRow::MicAttached => "Read-only",
+    DeviceRow::MicVolume => "Enter: edit mic volume 0-128", DeviceRow::InactiveTime => "Enter: edit inactive time 0-90",
+    DeviceRow::BtCallVolume => "Enter: edit BT call volume 0-100", }
 }
-
-fn on_off(on: bool) -> &'static str {
-    if on { "On" } else { "Off" }
-}
-
 fn row_text(editor: &DeviceEditor, row: DeviceRow) -> String {
+    let on_off = |on| if on { "On" } else { "Off" };
     match_map! { row;
-        DeviceRow::Lights => format!("Lights: {}", on_off(editor.lights_on)),
-        DeviceRow::LightColor => format!("Light color: #{}", editor.current_light_color()),
-        DeviceRow::NotificationSound => format!("Notification sound: {}", on_off(editor.notification_sound)),
-        DeviceRow::VoicePrompts => format!("Voice prompts: {}", on_off(editor.voice_prompts)),
-        DeviceRow::Volume if editor.is_editing_volume() => format!("Volume: [{}_]/128", editor.volume_buffer()),
-        DeviceRow::Volume => format!("Volume: {}/128", editor.volume),
-        DeviceRow::VolumeLimiter => format!("Volume limiter: {}", on_off(editor.volume_limiter)),
-        DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
-        DeviceRow::Equalizer => format!("Equalizer: {}", editor.equalizer_label()),
-        DeviceRow::MicVolume if editor.is_editing_mic_volume() => format!("Mic volume: [{}_]/128", editor.mic_volume_buffer()),
-        DeviceRow::MicVolume => format!("Mic volume: {}/128", editor.mic_volume),
-        DeviceRow::NoiseFilter => format!("Mic noise filter: {}", editor.noise_filter.label()),
-        DeviceRow::RotateToMute => format!("Rotate to mute: {}", on_off(editor.rotate_to_mute)),
-        DeviceRow::MicMuteLedBrightness => format!("Mic mute LED: {}/3", editor.mic_mute_led_brightness),
-        DeviceRow::InactiveTime if editor.is_editing_row(DeviceRow::InactiveTime) => format!("Inactive time: [{}_]/{} min", editor.edit_buffer(), INACTIVE_TIME_MAX),
-        DeviceRow::InactiveTime => format!("Inactive time: {}", editor.inactive_time_label()),
-        DeviceRow::BtWhenPoweredOn => format!("BT when powered on: {}", on_off(editor.bt_when_powered_on)),
-        DeviceRow::BtCallVolume if editor.is_editing_row(DeviceRow::BtCallVolume) => format!("BT call volume: [{}_]/{}", editor.edit_buffer(), BT_CALL_VOLUME_MAX),
-        DeviceRow::BtCallVolume => format!("BT call volume: {}", editor.bt_call_volume_label()),
-        DeviceRow::AncStartupMode => format!("ANC startup mode: {}", editor.anc_startup_mode.label()),
-        DeviceRow::AncButtonModes => format!("ANC button modes: {}", editor.anc_button_modes_label()),
-        DeviceRow::Mic => format!("Mic: {}", match editor.mic_muted { Some(true) => "muted", Some(false) => "unmuted", None => "unknown" }),
-        DeviceRow::MicAttached => format!("Mic attached: {}", match editor.mic_attached { Some(true) => "yes", Some(false) => "no", None => "unknown" }),
-    }
+    DeviceRow::Lights => format!("Lights: {}", on_off(editor.lights_on)), DeviceRow::LightColor => format!("Light color: #{}", editor.current_light_color()),
+    DeviceRow::NotificationSound => format!("Notification sound: {}", on_off(editor.notification_sound)), DeviceRow::VoicePrompts => format!("Voice prompts: {}", on_off(editor.voice_prompts)),
+    DeviceRow::Volume if editor.is_editing_volume() => format!("Volume: [{}_]/128", editor.volume_buffer()), DeviceRow::Volume => format!("Volume: {}/128", editor.volume),
+    DeviceRow::VolumeLimiter => format!("Volume limiter: {}", on_off(editor.volume_limiter)), DeviceRow::Anc => format!("ANC: {}", editor.anc_mode.label()),
+    DeviceRow::Equalizer => format!("Equalizer: {}", editor.equalizer_label()), DeviceRow::MicVolume if editor.is_editing_mic_volume() => format!("Mic volume: [{}_]/128", editor.mic_volume_buffer()),
+    DeviceRow::MicVolume => format!("Mic volume: {}/128", editor.mic_volume), DeviceRow::NoiseFilter => format!("Mic noise filter: {}", editor.noise_filter.label()),
+    DeviceRow::RotateToMute => format!("Rotate to mute: {}", on_off(editor.rotate_to_mute)), DeviceRow::MicMuteLedBrightness => format!("Mic mute LED: {}/3", editor.mic_mute_led_brightness),
+    DeviceRow::InactiveTime if editor.is_editing_row(DeviceRow::InactiveTime) => format!("Inactive time: [{}_]/{} min", editor.edit_buffer(), INACTIVE_TIME_MAX), DeviceRow::InactiveTime => format!("Inactive time: {}", editor.inactive_time_label()),
+    DeviceRow::BtWhenPoweredOn => format!("BT when powered on: {}", on_off(editor.bt_when_powered_on)), DeviceRow::BtCallVolume if editor.is_editing_row(DeviceRow::BtCallVolume) => format!("BT call volume: [{}_]/{}", editor.edit_buffer(), BT_CALL_VOLUME_MAX),
+    DeviceRow::BtCallVolume => format!("BT call volume: {}", editor.bt_call_volume_label()), DeviceRow::AncStartupMode => format!("ANC startup mode: {}", editor.anc_startup_mode.label()),
+    DeviceRow::AncButtonModes => format!("ANC button modes: {}", editor.anc_button_modes_label()), DeviceRow::Mic => format!("Mic: {}", match editor.mic_muted { Some(true) => "muted", Some(false) => "unmuted", None => "unknown" }),
+    DeviceRow::MicAttached => format!("Mic attached: {}", match editor.mic_attached { Some(true) => "yes", Some(false) => "no", None => "unknown" }), }
 }
-
 pub(super) fn message_style(message: &str, theme: &Theme) -> Style {
-    if message.starts_with("Saved profile \"")
-        || message.starts_with("Loaded profile \"")
-        || message.starts_with("Deleted profile \"")
-    {
-        theme.success()
-    } else {
-        theme.error()
-    }
+    match_map! { message;
+    m if m.starts_with("Saved profile \"") || m.starts_with("Loaded profile \"") || m.starts_with("Deleted profile \"") => theme.success(),
+    _ => theme.error(), }
 }
 
 pub(super) fn draw_device_modal(
@@ -180,67 +127,50 @@ pub(super) fn draw_device_modal(
     let list_entries = device_list_entries(&rows);
     let message = editor.message.as_ref().or(state.last_error.as_ref());
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(78).saturating_sub(2));
-    let message_rows = wrapped_rows(message.map(String::as_str), estimated_inner_width);
+    let message_rows = wrapped_lines(message.map(String::as_str), estimated_inner_width).len();
     let desired_height = match_map! { editor.view();
-        DeviceView::List => (list_entries.len().max(1) as u16).saturating_add(message_rows as u16).saturating_add(5),
-        DeviceView::AncButtonModes(_) => ((1 + ButtonModesEditor::LABELS.len() + message_rows) as u16).saturating_add(5),
-        DeviceView::EqualizerHub(hub) => {
-            let note_rows = if super::equalizer::equalizer_hub_shows_note(message.is_some()) { wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len() } else { 0 };
-            let profile_rows = usize::from(editor.profile_count() > 0);
-            let content_rows = 1 + hub.modes().len().max(1) + profile_rows + message_rows + note_rows;
-            u16::try_from(content_rows.saturating_add(5)).unwrap_or(u16::MAX)
-        },
-        DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17,
-    };
-    let desired_height = desired_height.min(area.height);
+    DeviceView::List => (list_entries.len().max(1) as u16).saturating_add(message_rows as u16).saturating_add(5),
+    DeviceView::AncButtonModes(_) => ((1 + ButtonModesEditor::LABELS.len() + message_rows) as u16).saturating_add(5),
+    DeviceView::EqualizerHub(hub) => {
+        let note_rows = if super::equalizer::equalizer_hub_shows_note(message.is_some()) { wrap_message(super::equalizer::EQUALIZER_HUB_NOTE, estimated_inner_width).len() } else { 0 };
+        u16::try_from((1 + hub.modes().len().max(1) + usize::from(editor.profile_count() > 0) + message_rows + note_rows).saturating_add(5)).unwrap_or(u16::MAX) },
+    DeviceView::EqualizerCurve(_) | DeviceView::Parametric(_) => 17, };
     let device_name = match_map! { editor.device_name.is_empty();
-        true => "Unknown Device", false => editor.device_name.as_str(),
-    };
+    true => "Unknown Device", false => editor.device_name.as_str() };
     let title = format!(" Device controls — {device_name} ");
-    let modal = ModalFrame::new(area, 78, desired_height, title, theme);
-    let inner = modal.render(f);
+    let inner = ModalFrame::new(area, 78, desired_height, title, theme).render(f);
     let inner_width = usize::from(inner.width);
-    let message_lines: Vec<Line<'static>> = message
-        .map(|message| {
-            let style = message_style(message, theme);
-            wrap_message(message, inner_width)
-                .into_iter()
-                .map(|line| styled_line(line, style))
-                .collect()
-        })
-        .unwrap_or_default();
+    let message_lines: Vec<Line<'static>> = match_map! { message;
+    Some(message) => { let style = message_style(message, theme); wrap_message(message, inner_width).into_iter().map(|line| Line::from(Span::styled(line, style))).collect() },
+    None => Vec::new(), };
     if let DeviceView::AncButtonModes(subview) = editor.view() {
-        let mut lines = vec![styled_line("ANC button modes", theme.heading())];
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "ANC button modes",
+            theme.heading(),
+        )));
         for (index, label) in ButtonModesEditor::LABELS.iter().enumerate() {
-            let line_style = selected_style(index == subview.selected(), theme);
+            let line_style = match_map! { index == subview.selected(); true => theme.selected(), false => Style::default() };
             let checkbox = if subview.is_checked(index) { "x" } else { " " };
             let text = format!("[{checkbox}] {label}");
             let padded = format!("{text:<width$}", width = inner_width);
-            lines.push(styled_line(padded, line_style));
+            lines.push(Line::from(Span::styled(padded, line_style)));
         }
         lines.extend(message_lines.iter().cloned());
         f.render_widget(Paragraph::new(lines), inner);
         return;
     }
     let lines = match_map! { editor.view();
-        DeviceView::List => device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme),
-        DeviceView::EqualizerHub(hub) => super::equalizer::equalizer_hub_lines(inner, editor, hub, &message_lines, theme),
-        DeviceView::EqualizerCurve(custom) => super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme),
-        DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(inner, editor, param, &message_lines, theme),
-        DeviceView::AncButtonModes(_) => unreachable!("handled above"),
-    };
+    DeviceView::List => device_list_lines(inner, editor, &rows, &list_entries, &message_lines, theme),
+    DeviceView::EqualizerHub(hub) => super::equalizer::equalizer_hub_lines(inner, editor, hub, &message_lines, theme),
+    DeviceView::EqualizerCurve(custom) => super::equalizer::custom_equalizer_lines(inner, editor, custom, &message_lines, theme),
+    DeviceView::Parametric(param) => super::equalizer::parametric_equalizer_lines(inner, editor, param, &message_lines, theme),
+    DeviceView::AncButtonModes(_) => unreachable!("handled above"), };
     f.render_widget(Paragraph::new(lines), inner);
     match_map! { editor.view();
-        DeviceView::EqualizerCurve(custom) => if let Some(overlay) = custom.profile_overlay() {
-            let info = &custom.info;
-            draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_custom_profile(name, profile, info).is_ok(), theme);
-        },
-        DeviceView::Parametric(param) => if let Some(overlay) = param.profile_overlay() {
-            let info = param.info.as_ref();
-            draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_parametric_profile(name, profile, info).is_ok(), theme);
-        },
-        _ => {}
-    }
+    DeviceView::EqualizerCurve(custom) => if let Some(overlay) = custom.profile_overlay() { let info = &custom.info; draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_custom_profile(name, profile, info).is_ok(), theme); },
+    DeviceView::Parametric(param) => if let Some(overlay) = param.profile_overlay() { let info = param.info.as_ref(); draw_profile_overlay(f, area, editor, overlay, |name, profile| validate_parametric_profile(name, profile, info).is_ok(), theme); },
+    _ => {} }
     if let Some(picker) = editor.color_picker() {
         draw_light_color_picker(f, area, picker, theme);
     }
@@ -520,12 +450,9 @@ pub(super) fn footer_hints(editor: &DeviceEditor) -> Vec<FooterHint> {
             }
             if let Some(row) = editor.numeric_edit_row() {
                 let (label, range) = match_map! { row;
-                    DeviceRow::Volume => ("Volume edit", "digits 0-128"),
-                    DeviceRow::MicVolume => ("Mic volume edit", "digits 0-128"),
-                    DeviceRow::InactiveTime => ("Inactive time edit", "digits 0-90"),
-                    DeviceRow::BtCallVolume => ("BT call volume edit", "digits 0-100"),
-                    _ => return Vec::new(),
-                };
+                    DeviceRow::Volume => ("Volume edit", "digits 0-128"), DeviceRow::MicVolume => ("Mic volume edit", "digits 0-128"),
+                    DeviceRow::InactiveTime => ("Inactive time edit", "digits 0-90"), DeviceRow::BtCallVolume => ("BT call volume edit", "digits 0-100"),
+                    _ => return Vec::new(), };
                 return hints![essential label, optional range, essential "Enter confirm", essential "Esc cancel edit"];
             }
             let context = match_map! { editor.selected_row(); Some(row) => row_action_hint(row), None => "No controls available" };
@@ -533,15 +460,13 @@ pub(super) fn footer_hints(editor: &DeviceEditor) -> Vec<FooterHint> {
         },
     }
 }
-
 fn light_color_picker_footer_hints(picker: &ColorPicker) -> Vec<FooterHint> {
     match_map! { picker.is_hex_mode();
-        true => {
-            let enter = match_map! { picker.error().is_some(); true => "Enter retry", false => "Enter apply" };
-            hints![optional "Hex #RRGGBB", essential enter, essential "Tab grid", essential "Esc cancel"]
-        },
-        false => hints![optional "←→↑↓ select", essential "Enter/Space apply", essential "Tab hex", essential "Esc cancel", optional "mouse click"],
-    }
+    true => {
+        let enter = match_map! { picker.error().is_some(); true => "Enter retry", false => "Enter apply" };
+        hints![optional "Hex #RRGGBB", essential enter, essential "Tab grid", essential "Esc cancel"]
+    },
+    false => hints![optional "←→↑↓ select", essential "Enter/Space apply", essential "Tab hex", essential "Esc cancel", optional "mouse click"], }
 }
 
 #[cfg(test)]
