@@ -112,18 +112,16 @@ impl ConfigEditor {
 
     /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
-        if self.editing_sidetone {
-            return self.handle_sidetone_edit(key);
+        match (
+            self.editing_sidetone,
+            self.editing_presets,
+            self.capturing_key.is_some(),
+        ) {
+            (true, _, _) => return self.handle_sidetone_edit(key),
+            (_, true, _) => return self.handle_presets_edit(key),
+            (_, _, true) => return self.handle_capture(key),
+            _ => {}
         }
-
-        if self.editing_presets {
-            return self.handle_presets_edit(key);
-        }
-
-        if self.capturing_key.is_some() {
-            return self.handle_capture(key);
-        }
-
         match key.code {
             KeyCode::Up | KeyCode::BackTab => self.step(-1),
             KeyCode::Down | KeyCode::Tab => self.step(1),
@@ -150,31 +148,21 @@ impl ConfigEditor {
 
     fn activate(&mut self) -> EditorOutcome {
         match self.selected_row() {
-            Row::DefaultSidetone => {
-                self.begin_sidetone_edit();
-                EditorOutcome::Continue
-            }
-            Row::Presets => {
-                self.begin_presets_edit();
-                EditorOutcome::Continue
-            }
-            Row::Key(field) => {
-                self.begin_capture(field);
-                EditorOutcome::Continue
-            }
-            Row::Save => self.save(),
-            Row::Cancel => EditorOutcome::Cancel,
+            Row::DefaultSidetone => self.begin_sidetone_edit(),
+            Row::Presets => self.begin_presets_edit(),
+            Row::Key(field) => self.begin_capture(field),
+            Row::Save => return self.save(),
+            Row::Cancel => return EditorOutcome::Cancel,
         }
+        EditorOutcome::Continue
     }
 
     fn save(&mut self) -> EditorOutcome {
-        match self.config.keys.conflict() {
-            Some(conflict) => {
-                self.message = Some(conflict.to_string());
-                EditorOutcome::Continue
-            }
-            None => EditorOutcome::Save(self.config.clone()),
+        if let Some(conflict) = self.config.keys.conflict() {
+            self.message = Some(conflict.to_string());
+            return EditorOutcome::Continue;
         }
+        EditorOutcome::Save(self.config.clone())
     }
 
     fn type_character(&mut self, character: char) {
