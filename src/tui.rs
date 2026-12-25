@@ -27,12 +27,12 @@ pub fn run(mode: Mode, device: Option<DeviceId>) -> Result<(), Box<dyn std::erro
     let lights_state_path = config::lights_state_path(mode);
     let device_state_path = config::device_state_path(mode);
     let profiles_path = config::profiles_path(mode);
-    let explicit = config::resolve_device(device, &config);
+    let explicit = config::resolve_device_for_mode(mode, device, &config);
     let (mut hs, initial_status) = HeadsetControl::resolve(mode, explicit)?;
     let status = initial_status.map_or_else(|| hs.status(), Ok);
     let reported = status.as_ref().ok().and_then(|s| s.sidetone_level);
     let saved = app::saved_level(&level_path);
-    let initial = app::initial_level(reported, saved, config.default_sidetone);
+    let initial = app::initial_level_for_mode(mode, reported, saved, config.default_sidetone);
     let mut state = UiState::new(initial, mode);
     app::apply_saved_config(&mut state, &config);
     app::apply_status(&mut state, status);
@@ -276,7 +276,8 @@ impl EventLoop {
                         let saved = app::saved_level(paths.level);
                         let status = headset.status();
                         let rep = status.as_ref().ok().and_then(|s| s.sidetone_level);
-                        state.sidetone = app::initial_level(rep, saved, cfg.default_sidetone);
+                        state.sidetone =
+                            app::initial_level_for_mode(state.mode, rep, saved, cfg.default_sidetone);
                         state.last_error = status.as_ref().err().map(|err| err.to_string());
                         app::apply_status(state, status);
                         apply_startup_sidetone(&*headset, state, &cfg, paths, rep, saved);
@@ -1840,6 +1841,32 @@ mod tests {
         ));
         assert_eq!(state.battery, None);
         assert_eq!(events.last_refresh, refresh_before);
+    }
+
+    #[test]
+    fn test_mode_refresh_keeps_the_locally_set_sidetone() {
+        let mut keys = KeyConfig::default();
+        let mut state = UiState::new(100, Mode::Test);
+        state.has_sidetone = true;
+        let mut headset = MockHeadset::readable_sidetone(85);
+        let mut device_states = app::DeviceStates::default();
+        let dir = TempDir::new().unwrap();
+        let test_paths = TestPaths::new(dir.path());
+        let paths = test_paths.cache();
+        let mut events = EventLoop::new(&state);
+        events.last_refresh = Instant::now() - Duration::from_secs(5);
+
+        assert!(!events.handle_key(
+            None,
+            &mut keys,
+            &mut state,
+            &mut headset,
+            &paths,
+            &mut device_states,
+        ));
+
+        assert_eq!(state.sidetone, 100);
+        assert_eq!(state.battery, Some(42));
     }
 
     #[test]

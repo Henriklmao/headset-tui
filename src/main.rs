@@ -110,9 +110,9 @@ fn change_sidetone(mode: Mode, device: Option<DeviceId>, change: SidetoneChange)
     let config = config::load(mode);
     let level_path = config::level_path(mode);
     let state_path = config::state_path(mode);
-    let explicit = config::resolve_device(device, &config);
+    let explicit = config::resolve_device_for_mode(mode, device, &config);
     let (headset, _) = HeadsetControl::resolve(mode, explicit)?;
-    app::change_sidetone(&headset, change, &config, &level_path, &state_path)?;
+    app::change_sidetone_for_mode(mode, &headset, change, &config, &level_path, &state_path)?;
     Ok(())
 }
 fn warn_profiles(warnings: &[String]) {

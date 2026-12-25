@@ -332,9 +332,12 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             );
             state.battery = Some(status.battery_level);
             state.reported_volume = status.volume;
-            state.sidetone_reported = status.sidetone_level.is_some();
-            // Only devices that can report the level update the gauge.
-            if let Some(level) = status.sidetone_level {
+            state.sidetone_reported = !state.mode.is_test() && status.sidetone_level.is_some();
+            // Only real devices that can report the level update the gauge; the
+            // test device always reports its initial level and ignores writes.
+            if let Some(level) = status.sidetone_level
+                && !state.mode.is_test()
+            {
                 state.sidetone = level.min(SIDETONE_MAX);
             }
         }
@@ -406,6 +409,18 @@ pub fn format_minutes(minutes: u32) -> String {
 pub fn initial_level(reported: Option<u8>, saved: Option<u8>, default: u8) -> u8 {
     reported.or(saved).unwrap_or(default).min(SIDETONE_MAX)
 }
+pub fn initial_level_for_mode(
+    mode: Mode,
+    reported: Option<u8>,
+    saved: Option<u8>,
+    default: u8,
+) -> u8 {
+    if mode.is_test() {
+        saved.or(reported).unwrap_or(default).min(SIDETONE_MAX)
+    } else {
+        initial_level(reported, saved, default)
+    }
+}
 pub fn saved_level(path: &Path) -> Option<u8> {
     let text = std::fs::read_to_string(path).ok()?;
     Some(
@@ -434,7 +449,25 @@ pub enum SidetoneChangeOutcome {
     Unchanged(u8),
     Unsupported,
 }
+#[cfg(test)]
 pub fn change_sidetone(
+    headset: &dyn Headset,
+    change: SidetoneChange,
+    config: &Config,
+    level_path: &Path,
+    state_path: &Path,
+) -> io::Result<SidetoneChangeOutcome> {
+    change_sidetone_for_mode(
+        Mode::Normal,
+        headset,
+        change,
+        config,
+        level_path,
+        state_path,
+    )
+}
+pub fn change_sidetone_for_mode(
+    mode: Mode,
     headset: &dyn Headset,
     change: SidetoneChange,
     config: &Config,
@@ -448,7 +481,7 @@ pub fn change_sidetone(
         return Ok(SidetoneChangeOutcome::Unsupported);
     }
     let saved = saved_level(level_path);
-    let current = initial_level(status.sidetone_level, saved, config.default_sidetone);
+    let current = initial_level_for_mode(mode, status.sidetone_level, saved, config.default_sidetone);
     let next = apply_change(current, change);
     if next == current {
         return Ok(SidetoneChangeOutcome::Unchanged(current));
@@ -974,6 +1007,16 @@ mod tests {
         apply_status(&mut state, Ok(status(true)));
 
         assert_eq!(state.sidetone, 10);
+        assert!(!state.sidetone_reported);
+    }
+
+    #[test]
+    fn apply_status_keeps_the_local_level_in_test_mode() {
+        let mut state = UiState::new(100, Mode::Test);
+
+        apply_status(&mut state, Ok(status_with_sidetone(85)));
+
+        assert_eq!(state.sidetone, 100);
         assert!(!state.sidetone_reported);
     }
 
@@ -3367,6 +3410,19 @@ mod tests {
         assert_eq!(initial_level(None, None, 200), SIDETONE_MAX);
     }
 
+    #[test]
+    fn initial_level_for_mode_prefers_the_saved_level_in_test_mode() {
+        assert_eq!(
+            initial_level_for_mode(Mode::Test, Some(85), Some(100), 0),
+            100
+        );
+        assert_eq!(initial_level_for_mode(Mode::Test, Some(85), None, 0), 85);
+        assert_eq!(
+            initial_level_for_mode(Mode::Normal, Some(85), Some(100), 0),
+            85
+        );
+    }
+
     // -- saved_level -------------------------------------------------------
 
     #[test]
@@ -3701,6 +3757,29 @@ mod tests {
     }
 
     // -- change_sidetone ---------------------------------------------------
+
+    #[test]
+    fn change_sidetone_in_test_mode_uses_the_saved_level() {
+        let dir = temp_dir();
+        let level_path = dir.path().join("level");
+        let state_path = dir.path().join("state");
+        save_level(&level_path, 100).unwrap();
+        let headset = MockHeadset::readable_sidetone(85);
+
+        let outcome = change_sidetone_for_mode(
+            Mode::Test,
+            &headset,
+            SidetoneChange::Increase(1),
+            &config_with_default(0),
+            &level_path,
+            &state_path,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SidetoneChangeOutcome::Changed(101));
+        assert_eq!(headset.calls(), vec![101]);
+        assert_eq!(saved_level(&level_path), Some(101));
+    }
 
     #[test]
     fn change_sidetone_increase_clamps_and_persists() {
