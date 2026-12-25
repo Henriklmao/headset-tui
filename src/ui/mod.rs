@@ -6,7 +6,7 @@ use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
     widgets::{Block, Borders, Gauge, Paragraph},
 };
@@ -31,6 +31,15 @@ macro_rules! match_map {
 }
 macro_rules! styled_line {
     ($style:expr; $($arg:tt)*) => { Line::from(Span::styled(format!($($arg)*), $style)) };
+}
+macro_rules! panel {
+    ($title:expr, $theme:expr) => {
+        Block::default()
+            .borders(Borders::ALL)
+            .title($title)
+            .border_style($theme.accent())
+            .title_style($theme.heading())
+    };
 }
 
 /// Smallest terminal supported by the full layout.
@@ -179,45 +188,15 @@ fn overlay_footer_budget(area_height: u16, picker_open: bool) -> usize {
     budget
 }
 
-fn dynamic_footer_hints(
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    help_scroll: Option<usize>,
-    device: Option<&DeviceEditor>,
-    picker: Option<&DevicePicker>,
-    area: Rect,
-) -> Vec<footer::FooterHint> {
-    if picker.is_some() {
-        return picker::footer_hints();
-    }
-    if let Some(device) = device {
-        return device::footer_hints(device);
-    }
-    if let Some(editor) = editor {
-        return config::footer_hints(editor);
-    }
-    if help_scroll.is_some() {
-        let total = help_overlay_line_count(keys, &state.presets, area.width);
-        return help::footer_hints(total > usize::from(area.height.saturating_sub(4)));
-    }
-    Vec::new()
-}
-
 fn device_equalizer_error(editor: &DeviceEditor, state_error: bool) -> bool {
-    if editor.message.is_none() && !state_error {
-        return false;
-    }
-    matches!(editor.view(), DeviceView::EqualizerCurve(c) if c.profile_overlay().is_none())
-        || matches!(editor.view(), DeviceView::Parametric(p) if p.profile_overlay().is_none())
+    (state_error || editor.message.is_some())
+        && (matches!(editor.view(), DeviceView::EqualizerCurve(c) if c.profile_overlay().is_none())
+            || matches!(editor.view(), DeviceView::Parametric(p) if p.profile_overlay().is_none()))
 }
 
 fn device_footer_budget(editor: &DeviceEditor, state_error: bool, area_height: u16) -> usize {
-    if device_equalizer_error(editor, state_error) && area_height <= 13 {
-        1
-    } else {
-        overlay_footer_budget(area_height, editor.is_color_picker_open())
-    }
+    match_map! { device_equalizer_error(editor, state_error) && area_height <= 13;
+    true => 1, false => overlay_footer_budget(area_height, editor.is_color_picker_open()), }
 }
 
 pub(crate) fn device_overlay_area(
@@ -243,8 +222,7 @@ pub(crate) fn help_overlay_visible_lines(
     height: u16,
 ) -> usize {
     let total = help_overlay_line_count(keys, &state.presets, width);
-    let scrollable_hint = total > usize::from(height.saturating_sub(4));
-    let hints = help::footer_hints(scrollable_hint);
+    let hints = help::footer_hints(total > usize::from(height.saturating_sub(4)));
     let footer_width = usize::from(width.saturating_sub(2));
     let budget = overlay_footer_budget(height, false);
     let rows = footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
@@ -259,20 +237,19 @@ fn verbose_status_lines(
 ) -> Vec<Line<'static>> {
     let style = theme.muted();
     let mode = match_map! { state.mode.is_test(); true => "Test", false => "Normal" };
-    let sidetone = match_map! { state.has_sidetone; true => "supported", false => "unavailable" };
-    let source = match_map! { state.sidetone_reported; true => "read from device", false => "remembered by this app" };
-    let key_state =
-        match_map! { *keys == KeyConfig::default(); true => "default", false => "customized" };
-    let mut lines = Vec::new();
-    lines.push(styled_line!(style; "  State: {}   Mode: {mode}", state.battery_state.label()));
+    let side = match_map! { state.has_sidetone; true => "supported", false => "unavailable" };
+    let src = match_map! { state.sidetone_reported; true => "read from device", _ => "remembered by this app" };
+    let key = match_map! { *keys == KeyConfig::default(); true => "default", _ => "customized" };
+    let mut out = Vec::new();
+    out.push(styled_line!(style; "  State: {}   Mode: {mode}", state.battery_state.label()));
     if let Some(voltage) = state.battery_voltage_mv {
-        lines.push(styled_line!(style; "  Voltage: {voltage} mV"));
+        out.push(styled_line!(style; "  Voltage: {voltage} mV"));
     }
-    lines.push(
-        styled_line!(style; "  Sidetone: {sidetone}   Level: {}/{}", state.sidetone, SIDETONE_MAX),
+    out.push(
+        styled_line!(style; "  Sidetone: {side}   Level: {}/{}", state.sidetone, SIDETONE_MAX),
     );
-    lines.push(styled_line!(style; "  Level source: {source}"));
-    lines.push(styled_line!(style; "  Keys: {key_state}"));
+    out.push(styled_line!(style; "  Level source: {src}"));
+    out.push(styled_line!(style; "  Keys: {key}"));
     let mut timing_parts = Vec::new();
     if let Some(minutes) = state.time_to_empty_min {
         timing_parts.push(format!("Remaining: {} left", format_minutes(minutes)));
@@ -281,18 +258,15 @@ fn verbose_status_lines(
         timing_parts.push(format!("Full in: {}", format_minutes(minutes)));
     }
     if !timing_parts.is_empty() {
-        lines.push(styled_line!(style; "  {}", timing_parts.join("   ")));
+        out.push(styled_line!(style; "  {}", timing_parts.join("   ")));
     }
-    if let Some(chatmix) = state.chatmix {
-        lines
-            .push(styled_line!(style; "  Chatmix: {}/{}", chatmix.min(SIDETONE_MAX), SIDETONE_MAX));
+    if let Some(mix) = state.chatmix {
+        out.push(styled_line!(style; "  Chatmix: {}/{}", mix.min(SIDETONE_MAX), SIDETONE_MAX));
     }
-    lines.extend(
-        wrap_capabilities(&state.capabilities, width)
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, style))),
-    );
-    lines
+    for line in wrap_capabilities(&state.capabilities, width) {
+        out.push(Line::from(Span::styled(line, style)));
+    }
+    out
 }
 
 fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays: Overlays<'_>) {
@@ -309,14 +283,10 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         return;
     }
     let status_inner_width = area.width.saturating_sub(4) as usize;
-
-    // Title
     let title_text = match_map! { state.mode.is_test(); true => "Headset TUI — simulated device", false => "Headset TUI" };
     let title = Paragraph::new(title_text)
         .alignment(Alignment::Center)
         .style(theme.heading());
-
-    // Battery status
     let level = state.battery.unwrap_or_default();
     let battery_style = match_map! { state.battery_state;
     BatteryState::Charging => theme.accent(),
@@ -325,34 +295,30 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         .time_to_empty_min
         .map(|minutes| format!(" ({} left)", format_minutes(minutes)))
         .unwrap_or_default();
-    let mut battery_text = vec![match state.battery {
-        Some(level) if level >= 0 => {
-            styled_line!(battery_style; "󰋎 Battery: {level}% - {}{remaining}", state.device_name)
-        }
-        _ => styled_line!(theme.error(); "󰋎 Battery: Error"),
-    }];
+    let battery_line = match_map! { state.battery;
+    Some(level) if level >= 0 => styled_line!(battery_style; "󰋎 Battery: {level}% - {}{remaining}", state.device_name),
+    _ => styled_line!(theme.error(); "󰋎 Battery: Error"), };
+    let mut battery_text = vec![battery_line];
     if state.verbose_mode {
         battery_text.extend(verbose_status_lines(state, keys, status_inner_width, theme));
     }
     if let Some(error) = &state.last_error {
-        push_wrapped(
-            &mut battery_text,
-            &format!("󰅚 {error}"),
-            status_inner_width,
-            theme.error(),
-        );
+        let text = format!("󰅚 {error}");
+        push_wrapped(&mut battery_text, &text, status_inner_width, theme.error());
     }
-
     let inner_height = area.height.saturating_sub(2);
     let footer_width = area.width.saturating_sub(2) as usize;
-    let overlay_active =
-        editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
-    let footer_lines = if overlay_active {
-        let budget = match device {
-            Some(device) => device_footer_budget(device, state.last_error.is_some(), area.height),
-            None => overlay_footer_budget(area.height, false),
-        };
-        let hints = dynamic_footer_hints(state, keys, editor, help_scroll, device, picker, area);
+    let overlay = editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
+    let footer_lines = if overlay {
+        let budget = match_map! { device;
+        Some(device) => device_footer_budget(device, state.last_error.is_some(), area.height),
+        None => overlay_footer_budget(area.height, false), };
+        let hints = match_map! { (picker, device, editor, help_scroll);
+        (Some(_), _, _, _) => picker::footer_hints(),
+        (_, Some(device), _, _) => device::footer_hints(device),
+        (_, _, Some(editor), _) => config::footer_hints(editor),
+        (_, _, _, Some(_)) => help::footer_hints(help_overlay_line_count(keys, &state.presets, area.width) > usize::from(area.height.saturating_sub(4))),
+        _ => Vec::new(), };
         footer::build_dynamic_footer_lines(&hints, footer_width, budget)
     } else {
         let budget = inner_height
@@ -361,99 +327,54 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         footer::build_footer_lines(state, keys, footer_width, budget)
     };
     let footer_height = footer_lines.len() as u16;
-
-    let status_available = inner_height.saturating_sub(
-        TITLE_HEIGHT
-            .saturating_add(MAIN_MIN_HEIGHT)
-            .saturating_add(footer_height),
-    );
-    let minimum_status_height = if state.verbose_mode {
-        STATUS_MIN_HEIGHT
-    } else {
-        5
-    };
-    let desired_status_height = (battery_text.len() as u16)
+    let available = inner_height.saturating_sub(TITLE_HEIGHT + MAIN_MIN_HEIGHT + footer_height);
+    let min_status = match_map! { state.verbose_mode; true => STATUS_MIN_HEIGHT, false => 5 };
+    let desired = (battery_text.len() as u16)
         .saturating_add(2)
-        .max(minimum_status_height);
-    let status_height = desired_status_height.min(status_available);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints(
-            [
-                Constraint::Length(TITLE_HEIGHT),
-                Constraint::Length(status_height),
-                Constraint::Min(MAIN_MIN_HEIGHT),
-                Constraint::Length(footer_height),
-            ]
-            .as_ref(),
-        )
-        .split(area);
-
+        .max(min_status);
+    let status_height = desired.min(available);
+    let chunks = Layout::vertical([
+        Constraint::Length(TITLE_HEIGHT),
+        Constraint::Length(status_height),
+        Constraint::Min(MAIN_MIN_HEIGHT),
+        Constraint::Length(footer_height),
+    ])
+    .margin(1)
+    .split(area);
     f.render_widget(title, chunks[0]);
-
-    let status_title = if state.verbose_mode {
-        "Status — verbose"
-    } else {
-        "Status"
-    };
-    let battery = Paragraph::new(battery_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(status_title)
-            .border_style(theme.accent())
-            .title_style(theme.heading()),
-    );
+    let status_title =
+        match_map! { state.verbose_mode; true => "Status — verbose", false => "Status" };
+    let battery = Paragraph::new(battery_text).block(panel!(status_title, theme));
     f.render_widget(battery, chunks[1]);
-
-    // Sidetone slider
     if state.has_sidetone {
         let gauge = Gauge::default()
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Sidetone Level")
-                    .border_style(theme.accent())
-                    .title_style(theme.heading()),
-            )
+            .block(panel!("Sidetone Level", theme))
             .gauge_style(theme.accent())
             .percent((f64::from(state.sidetone) / f64::from(SIDETONE_MAX) * 100.0) as u16)
             .label(format!("{}/{}", state.sidetone, SIDETONE_MAX));
         f.render_widget(gauge, chunks[2]);
     } else {
-        let text = Paragraph::new("Sidetone: not available").block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Sidetone")
-                .border_style(theme.accent())
-                .title_style(theme.heading()),
-        );
+        let text = Paragraph::new("Sidetone: not available").block(panel!("Sidetone", theme));
         f.render_widget(text, chunks[2]);
     }
-
-    let overlay_area = Rect::new(
+    let overlay = Rect::new(
         area.x,
         area.y,
         area.width,
         chunks[3].y.saturating_sub(area.y),
     );
-
     if let Some(scroll) = help_scroll {
-        help::draw_help_overlay(f, overlay_area, keys, &state.presets, scroll, theme);
+        help::draw_help_overlay(f, overlay, keys, &state.presets, scroll, theme);
     }
-
     if let Some(editor) = editor {
-        config::draw_config_modal(f, overlay_area, state, editor, theme);
+        config::draw_config_modal(f, overlay, state, editor, theme);
     }
-
     if let Some(device) = device {
-        device::draw_device_modal(f, overlay_area, state, device, theme);
+        device::draw_device_modal(f, overlay, state, device, theme);
     }
-
     if let Some(picker) = picker {
-        picker::draw_device_picker(f, overlay_area, state, picker, theme);
+        picker::draw_device_picker(f, overlay, state, picker, theme);
     }
-
     footer::draw_footer(f, chunks[3], &footer_lines, theme);
 }
 
