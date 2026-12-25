@@ -12,42 +12,21 @@ pub struct EqualizerInfo {
     pub max: f64,
 }
 
+macro_rules! equalizer_info {
+    ($($fields:tt)*) => { EqualizerInfo { $($fields)* } };
+}
+
 impl EqualizerInfo {
-    /// Build metadata after rejecting nonsensical values.
     pub fn new(bands: u8, baseline: f64, step: f64, min: f64, max: f64) -> Option<Self> {
-        if bands == 0
-            || !baseline.is_finite()
-            || !step.is_finite()
-            || !min.is_finite()
-            || !max.is_finite()
-            || step <= 0.0
-            || min >= max
-        {
-            return None;
-        }
-        Some(Self {
-            bands,
-            baseline,
-            step,
-            min,
-            max,
-        })
+        let finite = [baseline, step, min, max].iter().all(|v| v.is_finite());
+        let valid = bands > 0 && finite && step > 0.0 && min < max;
+        valid.then_some(equalizer_info!(bands, baseline, step, min, max))
     }
 
-    /// Conservative metadata for devices whose status omits the equalizer
-    /// object.
     pub fn fallback(bands: u8) -> Self {
-        Self {
-            bands: bands.max(1),
-            baseline: 0.0,
-            step: 1.0,
-            min: -12.0,
-            max: 12.0,
-        }
+        equalizer_info!(bands: bands.max(1), baseline: 0.0, step: 1.0, min: -12.0, max: 12.0)
     }
 
-    /// Clamp a gain reading to the supported range; non-finite values fall
-    /// back to the (clamped) baseline.
     pub fn clamp_gain(&self, gain: f64) -> f64 {
         if !gain.is_finite() {
             return self.baseline.clamp(self.min, self.max);
@@ -55,19 +34,12 @@ impl EqualizerInfo {
         gain.clamp(self.min, self.max)
     }
 
-    /// Clamp a gain and snap it to the nearest step relative to the baseline.
     pub fn snap_gain(&self, gain: f64) -> f64 {
         let clamped = self.clamp_gain(gain);
-        let steps = ((clamped - self.baseline) / self.step).round();
-        let snapped = self.baseline + steps * self.step;
+        let snapped = self.baseline + ((clamped - self.baseline) / self.step).round() * self.step;
         let snapped = snapped.clamp(self.min, self.max);
-        // Strip binary floating point noise such as 0.30000000000000004
-        // while keeping plenty of precision for dB values.
-        let normalized = if snapped.is_finite() {
-            (snapped * 1e9).round() / 1e9
-        } else {
-            snapped
-        };
+        let q = (snapped * 1e9).round() / 1e9;
+        let normalized = if snapped.is_finite() { q } else { snapped };
         let normalized = normalized.clamp(self.min, self.max);
         if normalized == 0.0 { 0.0 } else { normalized }
     }
@@ -355,27 +327,19 @@ pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64])
 }
 
 fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    let finite = |value: f64| value.is_finite().then_some(value);
     match value? {
-        serde_json::Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
-        serde_json::Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite()),
+        serde_json::Value::Number(number) => number.as_f64().and_then(finite),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok().and_then(finite),
         _ => None,
     }
 }
 
 fn json_bands(value: Option<&serde_json::Value>) -> Option<u8> {
     let value = json_f64(value)?;
-    if value.fract() != 0.0 || value < 1.0 || value > f64::from(u8::MAX) {
-        return None;
-    }
-    Some(value as u8)
+    (value.fract() == 0.0 && (1.0..=f64::from(u8::MAX)).contains(&value)).then_some(value as u8)
 }
 
-/// Parse the `equalizer` metadata object. Missing or malformed fields
-/// invalidate the metadata instead of rejecting the status document.
 pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<EqualizerInfo> {
     let object = value?.as_object()?;
     let bands = json_bands(object.get("bands"))?;
@@ -386,58 +350,37 @@ pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<Equaliz
     EqualizerInfo::new(bands, baseline, step, min, max)
 }
 
-/// Parse `equalizer_presets` values in JSON object order. A malformed preset
-/// entry yields an empty curve so preset names and curves stay index-aligned.
+fn parse_preset_curve(curve: &serde_json::Value) -> Vec<f64> {
+    let serde_json::Value::Array(values) = curve else {
+        return Vec::new();
+    };
+    let parsed: Option<Vec<f64>> = values.iter().map(|value| json_f64(Some(value))).collect();
+    parsed.unwrap_or_default()
+}
+
 pub fn parse_equalizer_preset_curves(value: Option<&serde_json::Value>) -> Vec<Vec<f64>> {
     let Some(serde_json::Value::Object(presets)) = value else {
         return Vec::new();
     };
-
-    presets
-        .values()
-        .map(|curve| match curve {
-            serde_json::Value::Array(values) => {
-                let parsed: Option<Vec<f64>> =
-                    values.iter().map(|value| json_f64(Some(value))).collect();
-                parsed.unwrap_or_default()
-            }
-            _ => Vec::new(),
-        })
-        .collect()
+    presets.values().map(parse_preset_curve).collect()
 }
 
 fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_string()
-    } else {
-        value.to_string()
-    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_string()
 }
 
-/// Format comma-separated equalizer gains for `headsetcontrol -e`.
 pub fn equalizer_arg(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|value| format_number(*value))
-        .collect::<Vec<_>>()
-        .join(",")
+    let parts: Vec<_> = values.iter().map(|value| format_number(*value)).collect();
+    parts.join(",")
 }
 
-/// Format parametric bands for `headsetcontrol --parametric-equalizer`.
 pub fn parametric_arg(bands: &[ParametricBand]) -> String {
-    bands
-        .iter()
-        .map(|band| {
-            format!(
-                "{},{},{},{}",
-                band.freq,
-                format_number(band.gain),
-                format_number(band.q),
-                band.kind.as_arg()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+    let format_band = |band: &ParametricBand| {
+        let (freq, gain, q) = (band.freq, format_number(band.gain), format_number(band.q));
+        format!("{freq},{gain},{q},{}", band.kind.as_arg())
+    };
+    bands.iter().map(format_band).collect::<Vec<_>>().join(";")
 }
 
 /// Validate and normalize a custom equalizer curve against device metadata.
