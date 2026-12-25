@@ -430,12 +430,9 @@ pub fn saved_level(path: &Path) -> Option<u8> {
             .min(u16::from(SIDETONE_MAX)) as u8,
     )
 }
-fn create_parent(path: &Path) -> io::Result<()> {
-    path.parent().map_or(Ok(()), std::fs::create_dir_all)
-}
 pub fn save_level(path: &Path, level: u8) -> io::Result<()> {
-    create_parent(path)?;
-    std::fs::write(path, level.min(SIDETONE_MAX).to_string())
+    let content = level.min(SIDETONE_MAX).to_string();
+    crate::atomic_file::write_atomic(path, content.as_bytes())
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidetoneChange {
@@ -535,8 +532,7 @@ pub fn toggle_sidetone(
     Ok(now_on)
 }
 pub fn save_toggle_state(path: &Path, on: bool) -> io::Result<()> {
-    create_parent(path)?;
-    std::fs::write(path, if on { "on" } else { "off" })
+    crate::atomic_file::write_atomic(path, if on { b"on" } else { b"off" })
 }
 pub fn lights_state(path: &Path) -> bool {
     toggle_state(path)
@@ -637,9 +633,8 @@ pub fn load_device_states_migrating(
     (states, true)
 }
 pub fn save_device_states(path: &Path, states: &DeviceStates) -> io::Result<()> {
-    create_parent(path)?;
     let content = toml::to_string(states).map_err(io::Error::other)?;
-    std::fs::write(path, content)
+    crate::atomic_file::write_atomic(path, content.as_bytes())
 }
 fn commit_device_states(
     path: &Path,
@@ -3528,6 +3523,24 @@ mod tests {
         save_level(&path, 0).unwrap();
 
         assert_eq!(read(&path), "0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_level_replaces_a_symlink_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir();
+        let victim = dir.path().join("victim");
+        let path = dir.path().join("level");
+        std::fs::write(&victim, "victim").unwrap();
+        symlink(&victim, &path).unwrap();
+
+        save_level(&path, 42).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(read(&path), "42");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     }
 
     // -- toggle_state ------------------------------------------------------

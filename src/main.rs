@@ -1,5 +1,5 @@
 macro_rules! modules { ($($module:ident),* $(,)?) => { $(mod $module;)* }; }
-modules! { app, cli, color_picker, config, config_editor, device_editor, device_picker, eq_profiles, equalizer, headset, input, keybinding, tui, ui, waybar, waybar_config }
+modules! { app, atomic_file, cli, color_picker, config, config_editor, device_editor, device_picker, eq_profiles, equalizer, headset, input, keybinding, tui, ui, waybar, waybar_config }
 use app::SidetoneChange;
 use cli::{Cli, Command, Mode};
 use config::interactive_config;

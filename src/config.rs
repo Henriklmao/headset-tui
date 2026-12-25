@@ -244,11 +244,8 @@ pub fn read(path: &Path) -> Option<Config> {
     toml::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let content = toml::to_string_pretty(config).map_err(io::Error::other)?;
-    fs::write(path, content)
+    crate::atomic_file::write_atomic(path, content.as_bytes())
 }
 pub fn persist_device_selection(path: &Path, device: DeviceId) -> (Config, Option<String>) {
     let mut config = if !path.exists() {
@@ -1383,6 +1380,24 @@ quit = \"r\"
         save_to_path(&path, &config).unwrap();
 
         assert_eq!(read(&path), Some(config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_a_symlink_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        let path = dir.path().join("config.toml");
+        fs::write(&victim, "victim").unwrap();
+        symlink(&victim, &path).unwrap();
+
+        save_to_path(&path, &Config::default()).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(read(&path), Some(Config::default()));
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     }
 
     // --------------------------------------------------------- load_or_create
