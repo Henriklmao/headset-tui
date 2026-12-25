@@ -1,5 +1,3 @@
-//! HeadsetControl protocol: device status, errors and backends.
-
 use crate::cli::Mode;
 use crate::equalizer::{
     EqualizerInfo, ParametricBand, equalizer_arg, parametric_arg, parse_equalizer_info,
@@ -10,13 +8,8 @@ use serde_json::Value;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-
-/// Flag passed to `headsetcontrol` to make it use its built-in mock device.
 pub const TEST_DEVICE_FLAG: &str = "--test-device";
-
-/// Highest sidetone level HeadsetControl accepts.
 pub const SIDETONE_MAX: u8 = 128;
-
 macro_rules! indexed_enum {
     (
         $name:ident, error = $error:literal, modulo = $modulo:literal,
@@ -26,32 +19,26 @@ macro_rules! indexed_enum {
         pub enum $name {
             $( $(#[$variant_meta])* $variant, )+
         }
-
         impl $name {
             pub const fn index(self) -> u8 {
                 match self { $( Self::$variant => $index, )+ }
             }
-
             pub const fn from_index(index: u8) -> Option<Self> {
                 match index { $( $index => Some(Self::$variant), )+ _ => None }
             }
-
             pub const fn next(self) -> Self {
                 match Self::from_index((self.index() + 1) % $modulo) {
                     Some(next) => next,
                     None => unreachable!(),
                 }
             }
-
             pub const fn as_arg(self) -> &'static str {
                 match self { $( Self::$variant => stringify!($index), )+ }
             }
-
             pub const fn label(self) -> &'static str {
                 match self { $( Self::$variant => $label, )+ }
             }
         }
-
         impl serde::Serialize for $name {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
             where
@@ -60,7 +47,6 @@ macro_rules! indexed_enum {
                 serializer.serialize_u8(self.index())
             }
         }
-
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
@@ -73,30 +59,20 @@ macro_rules! indexed_enum {
         }
     };
 }
-
-/// USB vendor/product pair identifying a headset.
-///
-/// Textual form is the `vid:pid` hex pair HeadsetControl expects, e.g.
-/// `1038:12ad` or `0x1038:0x12ad`. The canonical [`Display`](fmt::Display)
-/// output is always `{:04x}:{:04x}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceId {
     pub vendor: u16,
     pub product: u16,
 }
-
 impl DeviceId {
     pub const fn new(vendor: u16, product: u16) -> Self {
         Self { vendor, product }
     }
 }
-
-/// Why a textual device ID could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceIdParseError {
     value: String,
 }
-
 impl fmt::Display for DeviceIdParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -106,48 +82,37 @@ impl fmt::Display for DeviceIdParseError {
         )
     }
 }
-
 impl std::error::Error for DeviceIdParseError {}
-
 impl fmt::Display for DeviceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04x}:{:04x}", self.vendor, self.product)
     }
 }
-
 fn parse_hex_component(part: &str) -> Option<u16> {
     let digits = part
         .strip_prefix("0x")
         .or_else(|| part.strip_prefix("0X"))
         .unwrap_or(part);
-
     if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return None;
     }
-
     u16::from_str_radix(digits, 16).ok()
 }
-
 impl FromStr for DeviceId {
     type Err = DeviceIdParseError;
-
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let error = || DeviceIdParseError {
             value: input.to_string(),
         };
-
         let Some((vendor, product)) = input.split_once(':') else {
             return Err(error());
         };
-
         let vendor = parse_hex_component(vendor).ok_or_else(error)?;
         let product = parse_hex_component(product).ok_or_else(error)?;
-
         Ok(Self { vendor, product })
     }
 }
-
 impl serde::Serialize for DeviceId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -156,7 +121,6 @@ impl serde::Serialize for DeviceId {
         serializer.serialize_str(&self.to_string())
     }
 }
-
 impl<'de> serde::Deserialize<'de> for DeviceId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -166,8 +130,6 @@ impl<'de> serde::Deserialize<'de> for DeviceId {
         text.parse().map_err(serde::de::Error::custom)
     }
 }
-
-/// Battery state as reported (or derived) by HeadsetControl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryState {
     Charging,
@@ -176,9 +138,7 @@ pub enum BatteryState {
     Low,
     Unavailable,
 }
-
 impl BatteryState {
-    /// Map a HeadsetControl battery status and level onto a [`BatteryState`].
     pub fn from_headsetcontrol(status: &str, level: i32) -> Self {
         match status {
             "BATTERY_UNAVAILABLE" => BatteryState::Unavailable,
@@ -188,8 +148,6 @@ impl BatteryState {
             _ => BatteryState::Low,
         }
     }
-
-    /// Short human readable label for the verbose status panel.
     pub fn label(self) -> &'static str {
         match self {
             BatteryState::Charging => "Charging",
@@ -200,7 +158,6 @@ impl BatteryState {
         }
     }
 }
-
 indexed_enum!(
     AncMode,
     error = "invalid ANC mode",
@@ -211,7 +168,6 @@ indexed_enum!(
         Ambient = 2 => "Ambient",
     ]
 );
-
 indexed_enum!(
     NoiseFilter,
     error = "invalid noise filter",
@@ -222,51 +178,35 @@ indexed_enum!(
         High = 2 => "High",
     ]
 );
-
-/// An 8-bit RGB color as passed to `headsetcontrol --light-color`.
-///
-/// [`Display`](fmt::Display) and [`to_hex`](Self::to_hex) produce the CLI
-/// form `rrggbb` without a leading `#`; the UI may display it with `#`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
     pub b: u8,
 }
-
 impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
-
-    /// Parse `RRGGBB` or `#RRGGBB`, case-insensitively.
-    ///
-    /// Anything other than exactly six hex digits, optionally preceded by a
-    /// single `#`, is rejected.
     pub fn parse(input: &str) -> Option<Self> {
         let digits = input.strip_prefix('#').unwrap_or(input);
         if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-
         let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
         let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
         let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
         Some(Self { r, g, b })
     }
-
-    /// Lowercase `rrggbb` without `#`, suitable for the CLI argument.
     pub fn to_hex(self) -> String {
         format!("{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 }
-
 impl fmt::Display for Rgb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 }
-
 impl serde::Serialize for Rgb {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -275,7 +215,6 @@ impl serde::Serialize for Rgb {
         serializer.serialize_str(&self.to_hex())
     }
 }
-
 impl<'de> serde::Deserialize<'de> for Rgb {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -286,7 +225,6 @@ impl<'de> serde::Deserialize<'de> for Rgb {
             .ok_or_else(|| serde::de::Error::custom(format!("invalid RGB color '{text}'")))
     }
 }
-
 indexed_enum!(
     AncStartupMode,
     error = "invalid ANC startup mode",
@@ -298,21 +236,12 @@ indexed_enum!(
         ModeAtPowerOff = 3 => "Mode at power off",
     ]
 );
-
-/// Which ANC modes the headset's ANC button cycles through.
-///
-/// The cache stores the active mode names as a JSON string array in the fixed
-/// order `off`, `anc`, `ambient`, e.g. `["off", "ambient"]`. Deserialization
-/// is tolerant: unknown names and non-string entries are ignored, a single
-/// comma-separated string is accepted as well, and missing or malformed values
-/// yield the default (no mode selected).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AncButtonModes {
     pub off: bool,
     pub anc: bool,
     pub ambient: bool,
 }
-
 impl AncButtonModes {
     fn active_names(&self) -> Vec<&'static str> {
         let mut names = Vec::with_capacity(3);
@@ -327,7 +256,6 @@ impl AncButtonModes {
         }
         names
     }
-
     fn enable_by_name(&mut self, name: &str) {
         match name {
             "off" => self.off = true,
@@ -336,20 +264,14 @@ impl AncButtonModes {
             _ => {}
         }
     }
-
-    /// Comma-separated argument for `headsetcontrol --anc-button-modes`, or
-    /// `None` when no mode is enabled.
     pub fn to_arg(self) -> Option<String> {
         let names = self.active_names();
         (!names.is_empty()).then(|| names.join(","))
     }
-
-    /// Number of enabled modes.
     pub const fn count(self) -> u8 {
         self.off as u8 + self.anc as u8 + self.ambient as u8
     }
 }
-
 impl serde::Serialize for AncButtonModes {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -358,7 +280,6 @@ impl serde::Serialize for AncButtonModes {
         serializer.collect_seq(self.active_names())
     }
 }
-
 impl<'de> serde::Deserialize<'de> for AncButtonModes {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -366,7 +287,6 @@ impl<'de> serde::Deserialize<'de> for AncButtonModes {
     {
         let value = Option::<Value>::deserialize(deserializer)?;
         let mut modes = Self::default();
-
         match value {
             Some(Value::Array(items)) => {
                 for item in items {
@@ -382,65 +302,37 @@ impl<'de> serde::Deserialize<'de> for AncButtonModes {
             }
             _ => {}
         }
-
         Ok(modes)
     }
 }
-
-/// Everything the application needs to know about the connected headset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadsetStatus {
     pub device_name: String,
-    /// USB vendor/product ID reported by HeadsetControl, when present.
     pub device_id: Option<DeviceId>,
     pub battery_level: i32,
     pub battery_state: BatteryState,
-    /// Estimated minutes until the battery is empty, when reported.
     pub time_to_empty_min: Option<u32>,
-    /// Estimated minutes until the battery is full, when reported.
     pub time_to_full_min: Option<u32>,
-    /// Battery voltage in millivolts, when reported.
     pub battery_voltage_mv: Option<u32>,
     pub has_sidetone: bool,
-    /// Sidetone level read back from the device, when the device can report it.
-    ///
-    /// Many headsets (including several Corsair models) can only *write* the
-    /// sidetone level, so HeadsetControl omits this. `None` means "unknown, use
-    /// the last level this app set".
     pub sidetone_level: Option<u8>,
-    /// Raw `capabilities_str` values reported by HeadsetControl.
     pub capabilities: Vec<String>,
-    /// Whether the microphone is currently muted, when reported.
     pub mic_muted: Option<bool>,
-    /// Whether the boom microphone is attached, when reported.
     pub mic_attached: Option<bool>,
-    /// Chat-mix balance (0-128), when reported.
     pub chatmix: Option<u8>,
-    /// Headset volume level (0-128), when reported.
     pub volume: Option<u8>,
-    /// Equalizer preset names in device order (the `-p` index order).
     pub equalizer_presets: Vec<String>,
-    /// Number of built-in equalizer presets, when reported separately from names.
     pub equalizer_presets_count: Option<u8>,
-    /// Equalizer metadata reported by HeadsetControl (bands, step, range).
     pub equalizer_info: Option<EqualizerInfo>,
-    /// Preset curves in the same order as `equalizer_presets`.
     pub equalizer_preset_curves: Vec<Vec<f64>>,
 }
-
 impl HeadsetStatus {
-    /// Whether HeadsetControl reported the exact capability string.
-    ///
-    /// Examples: `"lights"`, `"microphone mute status"`, `"chatmix"`,
-    /// `"headset volume"`, `"anc"`, `"equalizer preset"`, `"sidetone"`.
     pub fn has_capability(&self, capability: &str) -> bool {
         self.capabilities
             .iter()
             .any(|reported| reported == capability)
     }
 }
-
-/// Short description of one device reported by `headsetcontrol -o json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSummary {
     pub device_id: Option<DeviceId>,
@@ -450,11 +342,8 @@ pub struct DeviceSummary {
     pub battery_level: Option<i32>,
     pub battery_state: Option<BatteryState>,
 }
-
-/// Device access used by the application.
 pub trait Headset {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError>;
-    /// Summary of every device reported by HeadsetControl.
     fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError>;
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError>;
     fn set_lights(&self, on: bool) -> Result<(), HeadsetError>;
@@ -472,22 +361,16 @@ pub trait Headset {
     fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError>;
     fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError>;
     fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError>;
-    /// When no mode is enabled, the empty argument is still passed to
-    /// HeadsetControl (`--anc-button-modes ""`) so it rejects the command;
-    /// the application blocks empty selections before calling.
     fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError>;
     fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError>;
     fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError>;
     fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError>;
 }
-
-/// Backend that shells out to the `headsetcontrol` binary.
 #[derive(Debug, Clone, Copy)]
 pub struct HeadsetControl {
     mode: Mode,
     device: Option<DeviceId>,
 }
-
 macro_rules! command_bool {
     ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
         $(
@@ -497,7 +380,6 @@ macro_rules! command_bool {
         )*
     };
 }
-
 macro_rules! command_u8 {
     ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
         $(
@@ -507,7 +389,6 @@ macro_rules! command_u8 {
         )*
     };
 }
-
 macro_rules! command_enum {
     ($( $name:ident($arg:ident: $ty:ty) => $flag:literal ),* $(,)?) => {
         $(
@@ -517,7 +398,6 @@ macro_rules! command_enum {
         )*
     };
 }
-
 macro_rules! forward_writes {
     ($( fn $name:ident($arg:ident: $ty:ty) -> $helper:ident; )*) => {
         $(
@@ -527,21 +407,13 @@ macro_rules! forward_writes {
         )*
     };
 }
-
 impl HeadsetControl {
     pub fn new(mode: Mode) -> Self {
         Self::with_device(mode, None)
     }
-
     pub fn with_device(mode: Mode, device: Option<DeviceId>) -> Self {
         Self { mode, device }
     }
-
-    /// Select the backend and initial status for a command.
-    ///
-    /// An explicit device (from `--device` or `config.toml`) is used as is.
-    /// In test mode without one, the first device from a status query is used
-    /// so all later calls pass `-d` for the mock device.
     pub fn resolve(
         mode: Mode,
         explicit: Option<DeviceId>,
@@ -549,38 +421,24 @@ impl HeadsetControl {
         if explicit.is_none() && !mode.is_test() {
             return Ok((Self::new(mode), None));
         }
-
         let mut probed = None;
         let device = choose_device(mode, explicit, || {
             let status = Self::with_device(mode, None).status()?;
             probed = Some(status.clone());
             Ok(status)
         })?;
-
         Ok((Self::with_device(mode, device), probed))
     }
-
-    /// The command used for every HeadsetControl call.
-    ///
-    /// In test mode `--test-device` is prepended so HeadsetControl talks to its
-    /// simulated device instead of real hardware. A selected device is passed
-    /// as `-d <vid:pid>` before any command flags.
     pub fn command(&self) -> Command {
         let mut command = Command::new("headsetcontrol");
-
         if self.mode.is_test() {
             command.arg(TEST_DEVICE_FLAG);
         }
-
         if let Some(device) = self.device {
             command.arg("-d").arg(device.to_string());
         }
-
         command
     }
-
-    /// A device write command with quiet stdout/stderr; `args` are appended
-    /// after the test/device selection flags.
     fn write_command(&self, args: &[&str]) -> Command {
         let mut command = self.command();
         command
@@ -589,7 +447,6 @@ impl HeadsetControl {
             .stderr(Stdio::null());
         command
     }
-
     command_bool!(
         lights_command(on) => "-l",
         rotate_to_mute_command(on) => "-r",
@@ -598,7 +455,6 @@ impl HeadsetControl {
         bt_when_powered_on_command(on) => "--bt-when-powered-on",
         volume_limiter_command(on) => "--volume-limiter",
     );
-
     command_u8!(
         volume_command(level) => "--volume",
         equalizer_preset_command(preset) => "-p",
@@ -607,35 +463,28 @@ impl HeadsetControl {
         inactive_time_command(minutes) => "-i",
         bt_call_volume_command(level) => "--bt-call-volume",
     );
-
     command_enum!(
         anc_command(mode: AncMode) => "--anc",
         noise_filter_command(filter: NoiseFilter) => "--noise-filter",
         anc_startup_mode_command(mode: AncStartupMode) => "--anc-startup-mode",
     );
-
     fn light_color_command(&self, color: Rgb) -> Command {
         self.write_command(&["--light-color", &color.to_hex()])
     }
-
     fn anc_button_modes_command(&self, modes: AncButtonModes) -> Command {
         let arg = modes.to_arg().unwrap_or_default();
         self.write_command(&["--anc-button-modes", &arg])
     }
-
     fn equalizer_command(&self, bands: &[f64]) -> Command {
         self.write_command(&["-e", &equalizer_arg(bands)])
     }
-
     fn parametric_equalizer_command(&self, bands: &[ParametricBand]) -> Command {
         self.write_command(&["--parametric-equalizer", &parametric_arg(bands)])
     }
-
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
         let status = command
             .status()
             .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
-
         if status.success() {
             Ok(())
         } else {
@@ -643,12 +492,6 @@ impl HeadsetControl {
         }
     }
 }
-
-/// Choose the device for a command, probing status in test mode if needed.
-///
-/// Without an explicit selection, test mode takes the device ID from the first
-/// device of the status response so writes can pass `-d` even when HeadsetControl
-/// also lists real hardware. Errors from the probe are returned unchanged.
 pub fn choose_device<F>(
     mode: Mode,
     explicit: Option<DeviceId>,
@@ -660,14 +503,11 @@ where
     if let Some(device) = explicit {
         return Ok(Some(device));
     }
-
     if mode.is_test() {
         return Ok(probe()?.device_id);
     }
-
     Ok(None)
 }
-
 impl Headset for HeadsetControl {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError> {
         let output = self
@@ -676,41 +516,32 @@ impl Headset for HeadsetControl {
             .arg("json")
             .output()
             .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
-
-        // headsetcontrol exits non-zero on real errors (e.g. an older build
-        // without `--test-device`); don't report those as a parse failure.
+        // Non-zero exit is a command failure, not a parse failure.
         if !output.status.success() {
             return Err(HeadsetError::CommandFailed(
                 output.status.code().unwrap_or(-1),
             ));
         }
-
         parse_status(&output.stdout)
     }
-
     fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
-        // Device listing must include every supported headset, so it never
-        // passes `-d` for the currently selected device.
+        // Listing devices never passes -d for the selected device.
         let output = Self::with_device(self.mode, None)
             .command()
             .arg("-o")
             .arg("json")
             .output()
             .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
-
         if !output.status.success() {
             return Err(HeadsetError::CommandFailed(
                 output.status.code().unwrap_or(-1),
             ));
         }
-
         parse_devices(&output.stdout)
     }
-
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
     }
-
     forward_writes! {
         fn set_lights(on: bool) -> lights_command;
         fn set_volume(level: u8) -> volume_command;
@@ -733,13 +564,10 @@ impl Headset for HeadsetControl {
         fn set_volume_limiter(on: bool) -> volume_limiter_command;
     }
 }
-
-/// Raw `headsetcontrol -o json` document (only the fields we consume).
 #[derive(Debug, Deserialize)]
 struct HeadsetControlOutput {
     devices: Vec<Device>,
 }
-
 #[derive(Debug, Deserialize)]
 struct Device {
     product: String,
@@ -750,7 +578,6 @@ struct Device {
     #[serde(default, deserialize_with = "de_capabilities")]
     capabilities_str: Vec<String>,
     battery: Battery,
-    /// Present only on devices that can report the current sidetone level.
     #[serde(default)]
     sidetone: Option<SidetoneReading>,
     #[serde(default, deserialize_with = "de_bool_flag")]
@@ -772,7 +599,6 @@ struct Device {
     #[serde(default)]
     equalizer: Option<Value>,
 }
-
 macro_rules! value_deserializers {
     ($( $name:ident($out:ty) = $parse:expr; )*) => {
         $(
@@ -786,7 +612,6 @@ macro_rules! value_deserializers {
         )*
     };
 }
-
 value_deserializers! {
     de_capabilities(Vec<String>) = parse_capabilities;
     de_bool_flag(Option<bool>) = parse_bool_flag;
@@ -795,7 +620,6 @@ value_deserializers! {
     de_minutes(Option<i64>) = |value: Option<&Value>| value.and_then(json_i64);
     de_voltage(Option<u32>) = parse_voltage;
 }
-
 fn parse_capabilities(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Array(items)) => items
@@ -806,7 +630,6 @@ fn parse_capabilities(value: Option<&Value>) -> Vec<String> {
         _ => Vec::new(),
     }
 }
-
 fn json_i64(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => number.as_i64().or_else(|| {
@@ -819,7 +642,6 @@ fn json_i64(value: &Value) -> Option<i64> {
         _ => None,
     }
 }
-
 fn parse_bool_flag(value: Option<&Value>) -> Option<bool> {
     match value? {
         Value::Bool(flag) => Some(*flag),
@@ -835,28 +657,16 @@ fn parse_bool_flag(value: Option<&Value>) -> Option<bool> {
         },
     }
 }
-
-/// Parse a numeric reading and clamp it to 0-128. Missing, malformed and
-/// negative values are unavailable (`None`).
 fn parse_level(value: Option<&Value>) -> Option<u8> {
     let value = json_i64(value?)?;
     (value >= 0).then(|| value.min(128) as u8)
 }
-
-/// Equalizer preset names in JSON object order, which matches `-p` indices
-/// because `serde_json` is built with `preserve_order`.
 fn parse_equalizer_preset_names(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Object(map)) => map.keys().cloned().collect(),
         _ => Vec::new(),
     }
 }
-
-/// Resolve equalizer metadata for a device.
-///
-/// Metadata is only used when the device advertises the `equalizer`
-/// capability. Missing or invalid metadata falls back to conservative defaults
-/// (bands from the first non-empty preset curve, otherwise 10).
 fn resolve_equalizer_info(
     metadata: Option<&Value>,
     capabilities: &[String],
@@ -877,41 +687,24 @@ fn resolve_equalizer_info(
         Some(EqualizerInfo::fallback(bands))
     })
 }
-
 #[derive(Debug, Deserialize)]
 struct Battery {
     status: String,
     level: i32,
-    /// HeadsetControl reports these as `time_to_empty_min`/`time_to_full_min`;
-    /// the shorter names are accepted as aliases for older or custom outputs.
     #[serde(default, alias = "time_to_empty", deserialize_with = "de_minutes")]
     time_to_empty_min: Option<i64>,
     #[serde(default, alias = "time_to_full", deserialize_with = "de_minutes")]
     time_to_full_min: Option<i64>,
-    /// Battery voltage in millivolts, when reported. Missing or malformed
-    /// values are unavailable instead of rejecting the status document.
     #[serde(default, deserialize_with = "de_voltage")]
     voltage_mv: Option<u32>,
 }
-
 fn non_negative_minutes(value: Option<i64>) -> Option<u32> {
     value.and_then(|minutes| u32::try_from(minutes).ok())
 }
-
-/// Parse a battery voltage reading in millivolts.
-///
-/// Accepts numbers and numeric strings. Missing, malformed, zero and negative
-/// values are unavailable (`None`).
 fn parse_voltage(value: Option<&Value>) -> Option<u32> {
     let voltage = json_i64(value?)?;
     u32::try_from(voltage).ok().filter(|voltage| *voltage > 0)
 }
-
-/// Parse a JSON `id_vendor`/`id_product` value as a 16-bit USB ID.
-///
-/// HeadsetControl emits strings such as `"0xf00b"`; plain hex strings and
-/// numbers are accepted too. Missing or malformed values yield `None` so a
-/// single unusual field does not invalidate the whole status document.
 fn parse_usb_id(value: Option<&Value>) -> Option<u16> {
     match value? {
         Value::Number(number) => number.as_u64().and_then(|value| u16::try_from(value).ok()),
@@ -919,23 +712,17 @@ fn parse_usb_id(value: Option<&Value>) -> Option<u16> {
         _ => None,
     }
 }
-
-/// Build a [`DeviceId`] from parsed USB vendor and product values.
 fn device_id_from_parts(vendor: Option<&Value>, product: Option<&Value>) -> Option<DeviceId> {
     Some(DeviceId::new(parse_usb_id(vendor)?, parse_usb_id(product)?))
 }
-
 #[derive(Debug, Deserialize)]
 struct SidetoneReading {
     #[serde(default)]
     level: Option<i64>,
 }
-
 fn parse_error(err: serde_json::Error) -> HeadsetError {
     HeadsetError::Parse(err.to_string())
 }
-
-/// Parse `headsetcontrol -o json` output into a [`HeadsetStatus`].
 pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
@@ -976,19 +763,16 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     };
     Ok(status)
 }
-
 #[derive(Debug, Deserialize)]
 struct RawDeviceList {
     devices: Vec<Value>,
 }
-
 fn value_string(value: Option<&Value>) -> String {
     value
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
 }
-
 fn parse_summary_battery(value: Option<&Value>) -> (Option<i32>, Option<BatteryState>) {
     let Some(object) = value.and_then(Value::as_object) else {
         return (None, None);
@@ -1003,12 +787,6 @@ fn parse_summary_battery(value: Option<&Value>) -> (Option<i32>, Option<BatteryS
         .map(|(status, level)| BatteryState::from_headsetcontrol(status, level));
     (level, state)
 }
-
-/// Parse `headsetcontrol -o json` output into one summary per device.
-///
-/// An empty device list is valid and yields an empty vector. Missing or
-/// malformed optional fields (USB IDs, battery, status, product, vendor) are
-/// tolerated per device so one broken entry does not hide the others.
 pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
     let output: RawDeviceList = serde_json::from_slice(json).map_err(parse_error)?;
     let summaries = output
@@ -1030,20 +808,13 @@ pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
         .collect();
     Ok(summaries)
 }
-
-/// Errors from any [`Headset`] backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadsetError {
-    /// HeadsetControl could not be started.
     Unavailable(String),
-    /// HeadsetControl ran but reported no supported device.
     NoDevice,
-    /// HeadsetControl's JSON output could not be understood.
     Parse(String),
-    /// HeadsetControl exited with a non-zero status.
     CommandFailed(i32),
 }
-
 impl fmt::Display for HeadsetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1060,9 +831,7 @@ impl fmt::Display for HeadsetError {
         }
     }
 }
-
 impl std::error::Error for HeadsetError {}
-
 /// In-memory backend for unit tests.
 #[cfg(test)]
 pub mod mock {
