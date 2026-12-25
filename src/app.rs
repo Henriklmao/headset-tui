@@ -220,10 +220,6 @@ impl DeviceStates {
     pub fn entry(&mut self, device: Option<DeviceId>) -> &mut DeviceState {
         self.devices.entry(device_key(device)).or_default()
     }
-
-    fn remove(&mut self, device: Option<DeviceId>) {
-        self.devices.remove(&device_key(device));
-    }
 }
 
 /// Quiet period after the last sidetone change before it is written.
@@ -351,34 +347,22 @@ pub struct UiState {
     pub last_error: Option<String>,
 }
 
+macro_rules! ui_state {
+    ($($field:ident: $value:expr),* $(,)?) => {
+        Self { $($field: $value),* }
+    };
+}
+
 impl UiState {
     pub fn new(sidetone: u8, mode: Mode) -> Self {
-        Self {
-            sidetone: sidetone.min(SIDETONE_MAX),
-            battery: None,
-            battery_state: BatteryState::Unavailable,
-            time_to_empty_min: None,
-            time_to_full_min: None,
-            battery_voltage_mv: None,
-            device_name: String::new(),
-            device_id: None,
-            has_sidetone: true,
-            sidetone_reported: false,
-            verbose_mode: false,
-            mode,
-            presets: default_presets(),
-            capabilities: Vec::new(),
-            mic_muted: None,
-            mic_attached: None,
-            chatmix: None,
-            reported_volume: None,
-            equalizer_presets: Vec::new(),
-            equalizer_presets_count: None,
-            equalizer_info: None,
-            equalizer_preset_curves: Vec::new(),
-            device_state: DeviceState::default(),
-            lights_on: false,
-            last_error: None,
+        ui_state! {
+            sidetone: sidetone.min(SIDETONE_MAX), battery: None, battery_state: BatteryState::Unavailable,
+            time_to_empty_min: None, time_to_full_min: None, battery_voltage_mv: None, device_name: String::new(),
+            device_id: None, has_sidetone: true, sidetone_reported: false, verbose_mode: false, mode: mode,
+            presets: default_presets(), capabilities: Vec::new(), mic_muted: None, mic_attached: None, chatmix: None,
+            reported_volume: None, equalizer_presets: Vec::new(), equalizer_presets_count: None,
+            equalizer_info: None, equalizer_preset_curves: Vec::new(), device_state: DeviceState::default(),
+            lights_on: false, last_error: None,
         }
     }
 
@@ -436,28 +420,31 @@ pub enum Outcome {
     OpenHelp,
 }
 
+macro_rules! copy_fields {
+    ($dst:ident, $src:ident; $($field:ident),* $(,)?) => {
+        $( $dst.$field = $src.$field; )*
+    };
+}
+
+macro_rules! set_fields {
+    ($dst:ident; $($field:ident = $value:expr),* $(,)?) => {
+        $( $dst.$field = $value; )*
+    };
+}
+
 /// Copy a status (or its absence) into the UI state.
 pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetError>) {
     match result {
         Ok(status) => {
-            state.device_name = status.device_name;
-            state.device_id = status.device_id;
+            copy_fields!(
+                state, status;
+                device_name, device_id, battery_state, time_to_empty_min, time_to_full_min,
+                battery_voltage_mv, has_sidetone, capabilities, mic_muted, mic_attached, chatmix,
+                equalizer_presets, equalizer_presets_count, equalizer_info, equalizer_preset_curves
+            );
             state.battery = Some(status.battery_level);
-            state.battery_state = status.battery_state;
-            state.time_to_empty_min = status.time_to_empty_min;
-            state.time_to_full_min = status.time_to_full_min;
-            state.battery_voltage_mv = status.battery_voltage_mv;
-            state.has_sidetone = status.has_sidetone;
-            state.sidetone_reported = status.sidetone_level.is_some();
-            state.capabilities = status.capabilities;
-            state.mic_muted = status.mic_muted;
-            state.mic_attached = status.mic_attached;
-            state.chatmix = status.chatmix;
             state.reported_volume = status.volume;
-            state.equalizer_presets = status.equalizer_presets;
-            state.equalizer_presets_count = status.equalizer_presets_count;
-            state.equalizer_info = status.equalizer_info;
-            state.equalizer_preset_curves = status.equalizer_preset_curves;
+            state.sidetone_reported = status.sidetone_level.is_some();
 
             // Only devices that can report the level update the gauge; on all
             // others the level last set through this app stays visible.
@@ -466,23 +453,16 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             }
         }
         Err(_) => {
-            state.device_id = None;
-            state.battery = None;
-            state.battery_state = BatteryState::Unavailable;
-            state.time_to_empty_min = None;
-            state.time_to_full_min = None;
-            state.battery_voltage_mv = None;
-            state.device_name = "Unknown Device".to_string();
-            state.has_sidetone = false;
-            state.sidetone_reported = false;
+            set_fields!(
+                state;
+                device_id = None, battery = None, battery_state = BatteryState::Unavailable,
+                time_to_empty_min = None, time_to_full_min = None, battery_voltage_mv = None,
+                device_name = "Unknown Device".to_string(), has_sidetone = false,
+                sidetone_reported = false, mic_muted = None, mic_attached = None, chatmix = None,
+                reported_volume = None, equalizer_presets_count = None, equalizer_info = None
+            );
             state.capabilities.clear();
-            state.mic_muted = None;
-            state.mic_attached = None;
-            state.chatmix = None;
-            state.reported_volume = None;
             state.equalizer_presets.clear();
-            state.equalizer_presets_count = None;
-            state.equalizer_info = None;
             state.equalizer_preset_curves.clear();
         }
     }
@@ -795,22 +775,19 @@ pub fn write_lights(
     )
 }
 
+macro_rules! clamp_fields {
+    ($state:ident; $($field:ident = $max:expr),* $(,)?) => {
+        $( $state.$field = $state.$field.map(|value| value.min($max)); )*
+    };
+}
+
 fn sanitize_device_state(state: &mut DeviceState) {
-    if let Some(volume) = state.volume {
-        state.volume = Some(volume.min(SIDETONE_MAX));
-    }
-    if let Some(mic_volume) = state.mic_volume {
-        state.mic_volume = Some(mic_volume.min(MIC_VOLUME_MAX));
-    }
-    if let Some(brightness) = state.mic_mute_led_brightness {
-        state.mic_mute_led_brightness = Some(brightness.min(MIC_MUTE_LED_MAX));
-    }
-    if let Some(inactive_time) = state.inactive_time {
-        state.inactive_time = Some(inactive_time.min(INACTIVE_TIME_MAX));
-    }
-    if let Some(bt_call_volume) = state.bt_call_volume {
-        state.bt_call_volume = Some(bt_call_volume.min(BT_CALL_VOLUME_MAX));
-    }
+    clamp_fields!(
+        state;
+        volume = SIDETONE_MAX, mic_volume = MIC_VOLUME_MAX,
+        mic_mute_led_brightness = MIC_MUTE_LED_MAX, inactive_time = INACTIVE_TIME_MAX,
+        bt_call_volume = BT_CALL_VOLUME_MAX
+    );
     if state.equalizer_mode.is_none() {
         state.equalizer_mode = Some(if state.equalizer_curve.is_some() {
             EqualizerMode::Custom
@@ -859,9 +836,7 @@ pub fn load_device_states_migrating(
         let Ok(mut states) = toml::from_str::<DeviceStates>(&text) else {
             return empty();
         };
-        for state in states.devices.values_mut() {
-            sanitize_device_state(state);
-        }
+        states.devices.values_mut().for_each(sanitize_device_state);
         return (states, false);
     }
 
@@ -897,18 +872,14 @@ fn commit_device_states(
     device: Option<DeviceId>,
     previous: Option<DeviceState>,
 ) -> Result<(), String> {
-    match save_device_states(path, states) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            match previous {
-                Some(previous) => {
-                    states.devices.insert(device_key(device), previous);
-                }
-                None => states.remove(device),
-            }
-            Err(format!("could not save device state: {err}"))
-        }
+    if let Err(err) = save_device_states(path, states) {
+        match previous {
+            Some(previous) => states.devices.insert(device_key(device), previous),
+            None => states.devices.remove(&device_key(device)),
+        };
+        return Err(format!("could not save device state: {err}"));
     }
+    Ok(())
 }
 
 write_setters! {
