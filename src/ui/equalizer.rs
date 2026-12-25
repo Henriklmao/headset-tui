@@ -12,6 +12,10 @@ use ratatui::{
 use super::Theme;
 use super::footer::FooterHint;
 use super::modal::wrap_message;
+macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHint::$kind($text)),*] }; }
+macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
+macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
+macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 
 fn format_eq_number(value: f64) -> String {
     if value == 0.0 {
@@ -20,16 +24,6 @@ fn format_eq_number(value: f64) -> String {
         value.to_string()
     }
 }
-
-const CUSTOM_FOOTER_DETAILS: [&str; 7] = [
-    "←/→ band",
-    "↑/↓ gain",
-    "PgUp/PgDn ±5",
-    "Home/End",
-    "Enter edit gain",
-    "r/R reset",
-    "F5/F6 profiles",
-];
 
 const EQ_FREQUENCY_MIN: f64 = 20.0;
 const EQ_FREQUENCY_MAX: f64 = 20_000.0;
@@ -45,20 +39,6 @@ const RESPONSE_CHART_MAX_ROWS: usize = 8;
 /// Braille dot bit masks indexed by horizontal subcell (left/right) and
 /// vertical subcell (top to bottom) within one 2x4 cell.
 const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-
-const PARAMETRIC_FOOTER_DETAILS: [&str; 11] = [
-    "←/→ band",
-    "Tab/ShiftTab field",
-    "↑/↓ adjust",
-    "PgUp/PgDn coarse",
-    "Home/End",
-    "Enter edit/type",
-    "Space type",
-    "a add",
-    "d del",
-    "s sort",
-    "F5/F6 profiles",
-];
 
 fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     wrap_message(&prompt.text(), width)
@@ -593,97 +573,40 @@ fn compact_param_band_row(
     Line::from(spans)
 }
 
-/// Note shown in the equalizer hub because the device cannot report its mode.
 pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
+const CUSTOM_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "↑/↓ gain"; "PgUp/PgDn ±5"; "Home/End"; "Enter edit gain"; "r/R reset"; "F5/F6 profiles"];
+const PARAMETRIC_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "Tab/ShiftTab field"; "↑/↓ adjust"; "PgUp/PgDn coarse"; "Home/End"; "Enter edit/type"; "Space type"; "a add"; "d del"; "s sort"; "F5/F6 profiles"];
 
-/// Whether the hub note is shown; a message/error replaces the note.
 pub(super) fn equalizer_hub_shows_note(has_message: bool) -> bool {
     !has_message
 }
-
-/// Dynamic footer hints for the equalizer hub.
 pub(super) fn hub_footer_hints() -> Vec<FooterHint> {
-    vec![
-        FooterHint::optional("↑/↓ select"),
-        FooterHint::essential("Enter/Space choose"),
-        FooterHint::essential("Esc back"),
-    ]
+    hints![optional "↑/↓ select"; essential "Enter/Space choose"; essential "Esc back"]
 }
-
-fn editor_profile_footer_hints(
-    prompt: Option<&ProfilePrompt>,
-    overlay: Option<&ProfileOverlay>,
-) -> Option<Vec<FooterHint>> {
-    if let Some(prompt) = prompt {
-        return Some(
-            prompt
-                .footer_hint()
-                .split(" • ")
-                .map(FooterHint::essential)
-                .collect(),
-        );
-    }
-    if let Some(overlay) = overlay {
-        if overlay.delete_confirm().is_some() {
-            return Some(vec![
-                FooterHint::essential("Enter/y delete"),
-                FooterHint::essential("Esc/n cancel"),
-            ]);
-        }
-        return Some(vec![
-            FooterHint::optional("↑/↓ select"),
-            FooterHint::essential("Enter load"),
-            FooterHint::essential("d delete"),
-            FooterHint::essential("Esc close"),
-        ]);
-    }
-    None
-}
-
 fn editor_footer_hints(
     editing: bool,
     details: &[&str],
     prompt: Option<&ProfilePrompt>,
     overlay: Option<&ProfileOverlay>,
 ) -> Vec<FooterHint> {
-    if let Some(hints) = editor_profile_footer_hints(prompt, overlay) {
-        return hints;
+    if let Some(prompt) = prompt {
+        let parts = prompt.footer_hint().split(" • ");
+        return parts.map(FooterHint::essential).collect();
     }
-    if editing {
-        return vec![
-            FooterHint::essential("Enter confirm"),
-            FooterHint::essential("Esc cancel input"),
-            FooterHint::optional("Numeric edit"),
-            FooterHint::optional("digits . -"),
-        ];
+    if let Some(overlay) = overlay {
+        skip_if!(overlay.delete_confirm().is_some() => return hints![essential "Enter/y delete"; essential "Esc/n cancel"]);
+        return hints![optional "↑/↓ select"; essential "Enter load"; essential "d delete"; essential "Esc close"];
     }
-    let mut hints = vec![
-        FooterHint::essential("u undo"),
-        FooterHint::essential("F2 apply"),
-        FooterHint::essential("Esc back"),
-    ];
+    skip_if!(editing => return hints![essential "Enter confirm"; essential "Esc cancel input"; optional "Numeric edit"; optional "digits . -"]);
+    let mut hints = hints![essential "u undo"; essential "F2 apply"; essential "Esc back"];
     hints.extend(details.iter().map(|detail| FooterHint::optional(*detail)));
     hints
 }
-
-/// Dynamic footer hints for the custom equalizer editor.
 pub(super) fn custom_footer_hints(custom: &CustomEqEditor) -> Vec<FooterHint> {
-    editor_footer_hints(
-        custom.is_editing(),
-        &CUSTOM_FOOTER_DETAILS,
-        custom.profile_prompt(),
-        custom.profile_overlay(),
-    )
+    call!(editor_footer_hints; custom.is_editing(); CUSTOM_FOOTER_DETAILS; custom.profile_prompt(); custom.profile_overlay())
 }
-
-/// Dynamic footer hints for the parametric equalizer editor.
 pub(super) fn parametric_footer_hints(param: &ParametricEditor) -> Vec<FooterHint> {
-    editor_footer_hints(
-        param.is_editing(),
-        &PARAMETRIC_FOOTER_DETAILS,
-        param.profile_prompt(),
-        param.profile_overlay(),
-    )
+    call!(editor_footer_hints; param.is_editing(); PARAMETRIC_FOOTER_DETAILS; param.profile_prompt(); param.profile_overlay())
 }
 
 pub(super) fn equalizer_hub_lines(
