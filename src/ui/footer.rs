@@ -1,3 +1,4 @@
+use super::Theme;
 use super::modal::wrap_message;
 use crate::app::UiState;
 use crate::config::{KeyConfig, format_presets};
@@ -9,8 +10,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-
-use super::Theme;
 macro_rules! span {
     ($text:expr, $kind:ident) => {
         FooterSpan {
@@ -41,22 +40,9 @@ macro_rules! arrow_action {
 macro_rules! when { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 macro_rules! footer_line { ($($span:expr);+ $(;)?) => { FooterLine { spans: vec![$($span),+] } }; }
 macro_rules! footer_lines { ($($line:expr);+ $(;)?) => { vec![$($line),+] }; }
-
-/// Maximum number of footer rows the main layout reserves.
 pub(super) const MAX_FOOTER_LINES: usize = 4;
-
-/// Footer layout switches to the full three-row layout around this width.
-///
-/// The footer area loses one column on each side to the screen margin, so
-/// 108 columns here correspond to a terminal about 110 columns wide.
 const WIDE_MIN_WIDTH: usize = 108;
-
 const HEADING_WIDTH: usize = 11;
-
-/// Priority/group of a footer action.
-///
-/// Trimming drops groups from the highest variant value down: extra groups
-/// first, core help/quit last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FooterGroup {
     Core,
@@ -64,58 +50,43 @@ pub(super) enum FooterGroup {
     Secondary,
     Extra,
 }
-
-/// A single action with its compact key pair and readable label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FooterAction {
-    /// Compact key pair such as `←/A`, or `F` when there is no fixed arrow.
     pub(super) keys: String,
-    /// Readable action label such as `-1`, `full` or `help`.
     pub(super) label: &'static str,
-    /// Trimming priority for height-constrained layouts.
     pub(super) group: FooterGroup,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FooterSpanKind {
     Key,
     Label,
     Separator,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FooterSpan {
     pub(super) text: String,
     pub(super) kind: FooterSpanKind,
 }
-
 impl FooterSpan {
     fn width(&self) -> usize {
         self.text.chars().count()
     }
 }
-
-/// Styled footer content. Kept separate from ratatui types so the semantic
-/// theme can map key/label/separator roles without rewriting the builder.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct FooterLine {
     pub(super) spans: Vec<FooterSpan>,
 }
-
 impl FooterLine {
     fn from_spans(spans: Vec<FooterSpan>) -> Self {
         Self { spans }
     }
-
     pub(super) fn width(&self) -> usize {
         self.spans.iter().map(FooterSpan::width).sum()
     }
-
     #[cfg(test)]
     pub(super) fn text(&self) -> String {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
-
     fn to_line(&self, theme: &Theme) -> Line<'static> {
         Line::from(
             self.spans
@@ -132,14 +103,12 @@ impl FooterLine {
         )
     }
 }
-
 #[derive(Debug, Clone)]
 struct FooterActions {
     sidetone: Vec<FooterAction>,
     app: Vec<FooterAction>,
     preset_values: String,
 }
-
 impl FooterActions {
     fn collect(state: &UiState, keys: &KeyConfig) -> Self {
         let presets = state.presets.map(|value| value.min(SIDETONE_MAX));
@@ -163,21 +132,18 @@ impl FooterActions {
             preset_values: format_presets(&presets),
         }
     }
-
     fn core_app(&self) -> Vec<&FooterAction> {
         self.app
             .iter()
             .filter(|action| matches!(action.group, FooterGroup::Core | FooterGroup::Primary))
             .collect()
     }
-
     fn help_quit(&self) -> Vec<&FooterAction> {
         self.app
             .iter()
             .filter(|action| action.group == FooterGroup::Core)
             .collect()
     }
-
     fn primary_actions(&self) -> Vec<&FooterAction> {
         self.sidetone
             .iter()
@@ -185,7 +151,6 @@ impl FooterActions {
             .filter(|action| action.group == FooterGroup::Primary)
             .collect()
     }
-
     fn secondary_actions(&self) -> Vec<&FooterAction> {
         self.sidetone
             .iter()
@@ -193,22 +158,18 @@ impl FooterActions {
             .collect()
     }
 }
-
 fn key_label(binding: KeyBinding) -> String {
     binding.to_string().to_uppercase()
 }
-
 fn arrow_keys(arrow: &str, fixed: KeyBinding, configured: KeyBinding) -> String {
     let configured = configured.normalised();
     let label = key_label(configured);
     when!(configured == fixed.normalised() || label == arrow => return arrow.to_string());
     format!("{arrow}/{label}")
 }
-
 fn action_spans(action: &FooterAction) -> Vec<FooterSpan> {
     spans!(action.keys.clone() => Key; format!(" {}", action.label) => Label)
 }
-
 fn joined_spans(actions: &[&FooterAction], separator: &str) -> Vec<FooterSpan> {
     let mut spans = Vec::new();
     for (index, action) in actions.iter().enumerate() {
@@ -217,40 +178,32 @@ fn joined_spans(actions: &[&FooterAction], separator: &str) -> Vec<FooterSpan> {
     }
     spans
 }
-
 fn line_from_actions(actions: &[&FooterAction], separator: &str) -> FooterLine {
     FooterLine::from_spans(joined_spans(actions, separator))
 }
-
 fn heading_span(text: &str) -> FooterSpan {
     span!(format!("{:<width$}", text, width = HEADING_WIDTH), Label)
 }
-
 fn sidetone_line(actions: &FooterActions, separator: &str) -> FooterLine {
     let actions: Vec<&FooterAction> = actions.sidetone.iter().collect();
     let mut spans = vec![heading_span("Sidetone")];
     spans.extend(joined_spans(&actions, separator));
     FooterLine::from_spans(spans)
 }
-
 fn presets_line(actions: &FooterActions) -> FooterLine {
     footer_line!(heading_span("Presets"); span!("1-5:", Key); span!(format!(" {}", actions.preset_values), Label))
 }
-
 fn wide_lines(actions: &FooterActions) -> Vec<FooterLine> {
     let app: Vec<&FooterAction> = actions.app.iter().collect();
     footer_lines!(sidetone_line(actions, " · "); presets_line(actions); line_from_actions(&app, " · "))
 }
-
 fn medium_lines(actions: &FooterActions) -> Vec<FooterLine> {
     footer_lines!(sidetone_line(actions, " · "); line_from_actions(&actions.core_app(), " · "))
 }
-
 fn narrow_lines(actions: &FooterActions) -> Vec<FooterLine> {
     let sidetone: Vec<&FooterAction> = actions.sidetone.iter().take(4).collect();
     footer_lines!(line_from_actions(&sidetone, "  "); line_from_actions(&actions.help_quit(), "  "))
 }
-
 fn pack_actions(actions: &[&FooterAction], separator: &str, width: usize) -> Vec<FooterLine> {
     let mut lines: Vec<FooterLine> = Vec::new();
     let separator_width = separator.chars().count();
@@ -269,7 +222,6 @@ fn pack_actions(actions: &[&FooterAction], separator: &str, width: usize) -> Vec
     }
     lines
 }
-
 fn truncate_line(mut line: FooterLine, width: usize) -> FooterLine {
     let mut remaining = width;
     line.spans.retain_mut(|span| {
@@ -281,11 +233,9 @@ fn truncate_line(mut line: FooterLine, width: usize) -> FooterLine {
     });
     line
 }
-
 fn fits(lines: &[FooterLine], width: usize) -> bool {
     lines.iter().all(|line| line.width() <= width)
 }
-
 fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine> {
     let mut selected: Vec<&FooterAction> = actions.help_quit();
     let current = line_from_actions(&selected, "  ");
@@ -310,12 +260,6 @@ fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine
     when!(line.width() <= width => return vec![line]);
     vec![current]
 }
-
-/// Build the footer rows for `width` and at most `max_lines` rows.
-///
-/// Width picks the stage (wide, medium, narrow, very narrow). Height limits
-/// the row count, dropping presets, verbose/headset and lower-priority groups
-/// before help/quit.
 pub(super) fn build_footer_lines(
     state: &UiState,
     keys: &KeyConfig,
@@ -344,14 +288,11 @@ pub(super) fn build_footer_lines(
     when!(max_lines == 1 => lines = compact_height_lines(&actions, width));
     lines.into_iter().take(max_lines).collect()
 }
-
-/// One prioritized dynamic footer hint used while a modal or popup is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FooterHint {
     pub(super) text: String,
     pub(super) essential: bool,
 }
-
 impl FooterHint {
     pub(super) fn essential(text: impl Into<String>) -> Self {
         Self {
@@ -359,7 +300,6 @@ impl FooterHint {
             essential: true,
         }
     }
-
     pub(super) fn optional(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -367,7 +307,6 @@ impl FooterHint {
         }
     }
 }
-
 fn pack_footer_hints(
     hints: &[&FooterHint],
     width: usize,
@@ -405,12 +344,6 @@ fn pack_footer_hints(
             .collect(),
     )
 }
-
-/// Build centered dynamic footer rows from prioritized hints within
-/// `max_lines` rows and `width` columns.
-///
-/// All hints are rendered in order when they fit. Otherwise optional hints are
-/// dropped from the end first so essential Enter/Esc-style hints stay visible.
 pub(super) fn build_dynamic_footer_lines(
     hints: &[FooterHint],
     width: usize,
@@ -430,13 +363,10 @@ pub(super) fn build_dynamic_footer_lines(
         selected.remove(position);
     }
 }
-
-/// Draw the precomputed footer rows centered below the main screen.
 pub(super) fn draw_footer(f: &mut Frame, area: Rect, lines: &[FooterLine], theme: &Theme) {
     let text: Vec<Line> = lines.iter().map(|line| line.to_line(theme)).collect();
     f.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
