@@ -1,132 +1,46 @@
 //! Canonical key binding strings and their parsing.
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
-
-/// A key that is not a plain character.
+macro_rules! special_keys {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SpecialKey { $($variant,)* F(u8) }
+        impl fmt::Display for SpecialKey {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self { $(SpecialKey::$variant => f.write_str($name),)* SpecialKey::F(n) => write!(f, "f{n}") }
+            }
+        }
+        impl FromStr for SpecialKey {
+            type Err = ParseKeyBindingError;
+            fn from_str(input: &str) -> Result<Self, Self::Err> {
+                let lower = input.to_lowercase();
+                if let Some(rest) = lower.strip_prefix('f')
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(number @ 1..=12) = rest.parse::<u8>() {
+                    return Ok(SpecialKey::F(number));
+                }
+                match lower.as_str() {
+                    $($name => Ok(SpecialKey::$variant),)*
+                    _ => Err(ParseKeyBindingError::new(input, INVALID)),
+                }
+            }
+        }
+    };
+}
+special_keys! { Space => "space", Enter => "enter", Tab => "tab", BackTab => "backtab", Backspace => "backspace", Delete => "delete", Insert => "insert", Home => "home", End => "end", PageUp => "pageup", PageDown => "pagedown", Esc => "esc", Left => "left", Right => "right", Up => "up", Down => "down" }
+#[rustfmt::skip]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SpecialKey {
-    Space,
-    Enter,
-    Tab,
-    BackTab,
-    Backspace,
-    Delete,
-    Insert,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Esc,
-    Left,
-    Right,
-    Up,
-    Down,
-    F(u8),
-}
-
-impl SpecialKey {
-    fn name(self) -> String {
-        match self {
-            SpecialKey::Space => "space".to_string(),
-            SpecialKey::Enter => "enter".to_string(),
-            SpecialKey::Tab => "tab".to_string(),
-            SpecialKey::BackTab => "backtab".to_string(),
-            SpecialKey::Backspace => "backspace".to_string(),
-            SpecialKey::Delete => "delete".to_string(),
-            SpecialKey::Insert => "insert".to_string(),
-            SpecialKey::Home => "home".to_string(),
-            SpecialKey::End => "end".to_string(),
-            SpecialKey::PageUp => "pageup".to_string(),
-            SpecialKey::PageDown => "pagedown".to_string(),
-            SpecialKey::Esc => "esc".to_string(),
-            SpecialKey::Left => "left".to_string(),
-            SpecialKey::Right => "right".to_string(),
-            SpecialKey::Up => "up".to_string(),
-            SpecialKey::Down => "down".to_string(),
-            SpecialKey::F(number) => format!("f{number}"),
-        }
-    }
-}
-
-impl fmt::Display for SpecialKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name())
-    }
-}
-
-impl FromStr for SpecialKey {
-    type Err = ParseKeyBindingError;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let lower = input.to_lowercase();
-
-        if let Some(rest) = lower.strip_prefix('f')
-            && !rest.is_empty()
-            && rest.chars().all(|character| character.is_ascii_digit())
-        {
-            return match rest.parse::<u8>() {
-                Ok(number @ 1..=12) => Ok(SpecialKey::F(number)),
-                _ => Err(ParseKeyBindingError::new(input)),
-            };
-        }
-
-        match lower.as_str() {
-            "space" => Ok(SpecialKey::Space),
-            "enter" => Ok(SpecialKey::Enter),
-            "tab" => Ok(SpecialKey::Tab),
-            "backtab" => Ok(SpecialKey::BackTab),
-            "backspace" => Ok(SpecialKey::Backspace),
-            "delete" => Ok(SpecialKey::Delete),
-            "insert" => Ok(SpecialKey::Insert),
-            "home" => Ok(SpecialKey::Home),
-            "end" => Ok(SpecialKey::End),
-            "pageup" => Ok(SpecialKey::PageUp),
-            "pagedown" => Ok(SpecialKey::PageDown),
-            "esc" => Ok(SpecialKey::Esc),
-            "left" => Ok(SpecialKey::Left),
-            "right" => Ok(SpecialKey::Right),
-            "up" => Ok(SpecialKey::Up),
-            "down" => Ok(SpecialKey::Down),
-            _ => Err(ParseKeyBindingError::new(input)),
-        }
-    }
-}
-
-/// A single key binding: a printable character, a Ctrl combination or a
-/// special key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KeyBinding {
-    /// Plain character. Letters are lowercase, symbols are kept unchanged.
-    Char(char),
-    /// Explicit Ctrl combination. Letters are lowercase.
-    Ctrl(char),
-    /// Named special key.
-    Special(SpecialKey),
-}
-
-/// Normalize a character so uppercase and lowercase input compare equal.
+pub enum KeyBinding { Char(char), Ctrl(char), Special(SpecialKey) }
 pub fn normalise_char(character: char) -> char {
     character.to_lowercase().next().unwrap_or(character)
 }
-
 pub(crate) fn is_forbidden_binding_char(character: char) -> bool {
     character.is_control()
         || character.is_whitespace()
-        || matches!(
-            character,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-        )
+        || matches!(character, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}')
 }
-
 impl KeyBinding {
-    /// Build a binding from a typed character, normalizing letters and
-    /// treating a space as the `space` special key.
     pub fn from_char(character: char) -> Self {
         if character == ' ' {
             KeyBinding::Special(SpecialKey::Space)
@@ -134,8 +48,6 @@ impl KeyBinding {
             KeyBinding::Char(normalise_char(character))
         }
     }
-
-    /// Normalize hand-constructed bindings the same way parsed ones are.
     pub fn normalised(self) -> Self {
         match self {
             KeyBinding::Char(character) => KeyBinding::from_char(character),
@@ -144,7 +56,6 @@ impl KeyBinding {
         }
     }
 }
-
 impl fmt::Display for KeyBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.normalised() {
@@ -154,109 +65,68 @@ impl fmt::Display for KeyBinding {
         }
     }
 }
-
-/// Why a key binding string could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseKeyBindingError {
-    input: String,
-    reason: &'static str,
-}
-
+#[rustfmt::skip]
+pub struct ParseKeyBindingError { input: String, reason: &'static str }
+const INVALID: &str = "not a valid key binding";
+const CTRL_ONLY: &str = "only Ctrl is supported as a modifier";
 impl ParseKeyBindingError {
-    fn new(input: &str) -> Self {
-        Self {
-            input: input.chars().take(32).collect(),
-            reason: "not a valid key binding",
-        }
-    }
-
-    fn unsupported_modifier(input: &str) -> Self {
-        Self {
-            input: input.chars().take(32).collect(),
-            reason: "only Ctrl is supported as a modifier",
-        }
+    fn new(input: &str, reason: &'static str) -> Self {
+        let input = input.chars().take(32).collect();
+        Self { input, reason }
     }
 }
-
 impl fmt::Display for ParseKeyBindingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid key binding '{}': {}", self.input, self.reason)
     }
 }
-
 impl std::error::Error for ParseKeyBindingError {}
-
 impl FromStr for KeyBinding {
     type Err = ParseKeyBindingError;
-
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if input.is_empty() {
-            return Err(ParseKeyBindingError::new(input));
+        match input {
+            "" => return Err(ParseKeyBindingError::new(input, INVALID)),
+            " " => return Ok(KeyBinding::Special(SpecialKey::Space)),
+            _ => {}
         }
-
-        if input == " " {
-            return Ok(KeyBinding::Special(SpecialKey::Space));
-        }
-
-        // Modifier prefixes are case-insensitive; only Ctrl is supported.
         if let Some((modifier, rest)) = input.split_once('+') {
             if modifier.eq_ignore_ascii_case("alt") || modifier.eq_ignore_ascii_case("super") {
-                return Err(ParseKeyBindingError::unsupported_modifier(input));
+                return Err(ParseKeyBindingError::new(input, CTRL_ONLY));
             }
-
             if modifier.eq_ignore_ascii_case("ctrl") {
-                let mut characters = rest.chars();
-                let Some(character) = characters.next() else {
-                    return Err(ParseKeyBindingError::new(input));
+                let mut chars = rest.chars();
+                return match (chars.next(), chars.next()) {
+                    (Some(c), None) if !is_forbidden_binding_char(c) => {
+                        Ok(KeyBinding::Ctrl(normalise_char(c)))
+                    }
+                    _ => Err(ParseKeyBindingError::new(input, INVALID)),
                 };
-                if characters.next().is_some() || is_forbidden_binding_char(character) {
-                    return Err(ParseKeyBindingError::new(input));
-                }
-                return Ok(KeyBinding::Ctrl(normalise_char(character)));
             }
         }
-
-        // Single characters (letters, symbols, umlauts) are plain bindings.
-        let mut characters = input.chars();
-        if let Some(character) = characters.next()
-            && characters.next().is_none()
+        let mut chars = input.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && !is_forbidden_binding_char(c)
         {
-            if character == ' ' {
-                return Ok(KeyBinding::Special(SpecialKey::Space));
-            }
-            if is_forbidden_binding_char(character) {
-                return Err(ParseKeyBindingError::new(input));
-            }
-            return Ok(KeyBinding::Char(normalise_char(character)));
+            return Ok(KeyBinding::Char(normalise_char(c)));
         }
-
-        if let Ok(special) = SpecialKey::from_str(input) {
-            return Ok(KeyBinding::Special(special));
-        }
-
-        Err(ParseKeyBindingError::new(input))
+        SpecialKey::from_str(input)
+            .map(KeyBinding::Special)
+            .map_err(|_| ParseKeyBindingError::new(input, INVALID))
     }
 }
-
 impl Serialize for KeyBinding {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
     }
 }
-
 impl<'de> Deserialize<'de> for KeyBinding {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

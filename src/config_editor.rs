@@ -1,181 +1,75 @@
-//! In-TUI configuration editor.
-//!
-//! The editor is a small form rendered as a modal over the main screen. It owns
-//! a copy of the configuration, so cancelling never touches the file on disk.
-
 use crate::config::{Config, KeyField, format_presets, parse_presets};
 use crate::headset::SIDETONE_MAX;
 use crate::input::PAGE_STEP;
 use crate::keybinding::{KeyBinding, SpecialKey, is_forbidden_binding_char, normalise_char};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// One selectable row in the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Row {
-    DefaultSidetone,
-    Presets,
-    Key(KeyField),
-    Save,
-    Cancel,
-}
-
-/// What the event loop should do after the editor handled a key.
+#[rustfmt::skip]
+pub enum Row { DefaultSidetone, Presets, Key(KeyField), Save, Cancel }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditorOutcome {
-    Continue,
-    Save(Config),
-    Cancel,
-}
-
-/// State of the modal configuration form.
+#[rustfmt::skip]
+pub enum EditorOutcome { Continue, Save(Config), Cancel }
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[rustfmt::skip]
+struct EditState { active: bool, fresh: bool, buffer: String }
+#[derive(Clone, Copy)]
+#[rustfmt::skip]
+enum EditKind { Sidetone, Presets }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigEditor {
-    pub config: Config,
-    /// Configuration loaded when the editor opened, used for dirty tracking.
-    pub original: Config,
-    selected: usize,
-    editing_sidetone: bool,
-    sidetone_buffer: String,
-    /// True when the buffer was prefilled with Enter and the next digit should
-    /// replace it instead of appending.
-    sidetone_fresh: bool,
-    editing_presets: bool,
-    presets_buffer: String,
-    /// True when Enter prefilled the buffer and the next digit should replace it.
-    presets_fresh: bool,
-    capturing_key: Option<KeyField>,
-    pub message: Option<String>,
-}
+#[rustfmt::skip]
+pub struct ConfigEditor { pub config: Config, pub original: Config, selected: usize, edits: [EditState; 2], capturing_key: Option<KeyField>, pub message: Option<String> }
+macro_rules! getters { ($($vis:vis fn $name:ident(&self) -> $ret:ty = |$this:ident| $body:expr;)*) => { $($vis fn $name(&self) -> $ret { let $this = self; $body })* }; }
+macro_rules! editor_fields { ($($field:ident: $value:expr),* $(,)?) => { Self { $($field: $value),* } }; }
+macro_rules! early { ($($cond:expr => $body:expr),* $(,)?) => { $(if $cond { return $body; })* }; }
 
 impl ConfigEditor {
-    /// Rows in display order, built from the single key field table.
     pub fn rows() -> Vec<Row> {
         let mut rows = vec![Row::DefaultSidetone, Row::Presets];
         rows.extend(KeyField::ALL.iter().copied().map(Row::Key));
-        rows.push(Row::Save);
-        rows.push(Row::Cancel);
+        rows.extend([Row::Save, Row::Cancel]);
         rows
     }
-
     pub fn new(config: Config) -> Self {
         let original = config.clone();
         let message = config.keys.conflict().map(|conflict| conflict.to_string());
-
-        Self {
-            config,
-            original,
-            selected: 0,
-            editing_sidetone: false,
-            sidetone_buffer: String::new(),
-            sidetone_fresh: false,
-            editing_presets: false,
-            presets_buffer: String::new(),
-            presets_fresh: false,
-            capturing_key: None,
-            message,
-        }
+        editor_fields! { config: config, original: original, selected: 0, edits: [EditState::default(), EditState::default()], capturing_key: None, message: message }
+    }
+    getters! {
+        pub fn selected(&self) -> usize = |this| this.selected; pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
+        pub fn is_editing_sidetone(&self) -> bool = |this| this.edits[0].active; pub fn sidetone_buffer(&self) -> &str = |this| &this.edits[0].buffer;
+        pub fn is_editing_presets(&self) -> bool = |this| this.edits[1].active; pub fn presets_buffer(&self) -> &str = |this| &this.edits[1].buffer;
+        pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key; pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
+    }
+    fn goto(&mut self, index: usize) -> EditorOutcome {
+        self.selected = index;
+        EditorOutcome::Continue
+    }
+    fn step(&mut self, delta: isize) -> EditorOutcome {
+        let total = Self::rows().len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(total) as usize;
+        EditorOutcome::Continue
+    }
+    fn page(&mut self, up: bool) -> EditorOutcome {
+        let last = Self::rows().len() - 1;
+        let cur = self.selected.min(last);
+        let step = PAGE_STEP as isize * (1 - 2 * up as isize);
+        self.goto((cur as isize + step).clamp(0, last as isize) as usize)
     }
 
-    /// Index of the selected row.
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-
-    /// The currently selected row.
-    pub fn selected_row(&self) -> Row {
-        Self::rows()
-            .get(self.selected)
-            .copied()
-            .unwrap_or(Row::DefaultSidetone)
-    }
-
-    /// Whether the sidetone value is currently being typed.
-    pub fn is_editing_sidetone(&self) -> bool {
-        self.editing_sidetone
-    }
-
-    /// Current sidetone edit buffer.
-    pub fn sidetone_buffer(&self) -> &str {
-        &self.sidetone_buffer
-    }
-
-    /// Whether the preset list is currently being typed.
-    pub fn is_editing_presets(&self) -> bool {
-        self.editing_presets
-    }
-
-    /// Current preset list edit buffer.
-    pub fn presets_buffer(&self) -> &str {
-        &self.presets_buffer
-    }
-
-    /// The key field currently waiting for a captured key press.
-    pub fn capturing_key(&self) -> Option<KeyField> {
-        self.capturing_key
-    }
-
-    /// Whether anything was changed since the editor opened.
-    pub fn is_dirty(&self) -> bool {
-        self.config != self.original
-    }
-
-    fn next(&mut self) {
-        self.selected = (self.selected + 1) % Self::rows().len();
-    }
-
-    fn previous(&mut self) {
-        self.selected = (self.selected + Self::rows().len() - 1) % Self::rows().len();
-    }
-
-    fn page_down(&mut self) {
-        let total = Self::rows().len();
-        self.selected = (self.selected.min(total - 1) + PAGE_STEP).min(total - 1);
-    }
-
-    fn page_up(&mut self) {
-        let total = Self::rows().len();
-        self.selected = self.selected.min(total - 1).saturating_sub(PAGE_STEP);
-    }
-
-    /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
-        if self.editing_sidetone {
-            return self.handle_sidetone_edit(key);
+        early! {
+            self.edits[0].active => self.handle_edit(key, EditKind::Sidetone),
+            self.edits[1].active => self.handle_edit(key, EditKind::Presets),
+            self.capturing_key.is_some() => self.handle_capture(key),
         }
-
-        if self.editing_presets {
-            return self.handle_presets_edit(key);
-        }
-
-        if self.capturing_key.is_some() {
-            return self.handle_capture(key);
-        }
-
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
-                self.previous();
-                EditorOutcome::Continue
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                self.next();
-                EditorOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                self.page_up();
-                EditorOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                self.page_down();
-                EditorOutcome::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                EditorOutcome::Continue
-            }
-            KeyCode::End => {
-                self.selected = Self::rows().len() - 1;
-                EditorOutcome::Continue
-            }
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
+            KeyCode::PageUp => self.page(true),
+            KeyCode::PageDown => self.page(false),
+            KeyCode::Home => self.goto(0),
+            KeyCode::End => self.goto(Self::rows().len() - 1),
             KeyCode::Enter => self.activate(),
             KeyCode::Esc => EditorOutcome::Cancel,
             KeyCode::F(2) => self.save(),
@@ -185,342 +79,179 @@ impl ConfigEditor {
                 if character == ' ' && matches!(self.selected_row(), Row::Save | Row::Cancel) {
                     self.activate()
                 } else {
-                    self.type_character(character);
-                    EditorOutcome::Continue
+                    self.type_character(character)
                 }
             }
             _ => EditorOutcome::Continue,
         }
     }
-
     fn activate(&mut self) -> EditorOutcome {
         match self.selected_row() {
-            Row::DefaultSidetone => {
-                self.begin_sidetone_edit();
-                EditorOutcome::Continue
-            }
-            Row::Presets => {
-                self.begin_presets_edit();
-                EditorOutcome::Continue
-            }
-            Row::Key(field) => {
-                self.begin_capture(field);
-                EditorOutcome::Continue
-            }
+            Row::DefaultSidetone => self.begin(0, self.config.default_sidetone.to_string(), true),
+            Row::Presets => self.begin(1, format_presets(&self.config.presets), true),
+            Row::Key(field) => self.begin_capture(field),
             Row::Save => self.save(),
             Row::Cancel => EditorOutcome::Cancel,
         }
     }
-
     fn save(&mut self) -> EditorOutcome {
-        match self.config.keys.conflict() {
-            Some(conflict) => {
-                self.message = Some(conflict.to_string());
+        if let Some(conflict) = self.config.keys.conflict() {
+            self.message = Some(conflict.to_string());
+            return EditorOutcome::Continue;
+        }
+        EditorOutcome::Save(self.config.clone())
+    }
+    fn begin(&mut self, idx: usize, buffer: String, fresh: bool) -> EditorOutcome {
+        let state = &mut self.edits[idx];
+        state.active = true;
+        state.fresh = fresh;
+        state.buffer = buffer;
+        self.message = None;
+        EditorOutcome::Continue
+    }
+    fn start_char(&mut self, idx: usize, character: char) -> EditorOutcome {
+        self.begin(idx, character.to_string(), false)
+    }
+    fn type_character(&mut self, character: char) -> EditorOutcome {
+        match self.selected_row() {
+            Row::DefaultSidetone if character.is_ascii_digit() => self.start_char(0, character),
+            Row::Presets if character.is_ascii_digit() => self.start_char(1, character),
+            Row::Key(field) => {
+                self.bind_key(field, KeyBinding::from_char(character));
                 EditorOutcome::Continue
             }
-            None => EditorOutcome::Save(self.config.clone()),
+            _ => EditorOutcome::Continue,
         }
     }
-
-    fn type_character(&mut self, character: char) {
-        match self.selected_row() {
-            Row::DefaultSidetone => {
-                if character.is_ascii_digit() {
-                    self.editing_sidetone = true;
-                    self.sidetone_buffer = character.to_string();
-                    self.sidetone_fresh = false;
-                    self.message = None;
-                }
-            }
-            Row::Presets => {
-                if character.is_ascii_digit() {
-                    self.editing_presets = true;
-                    self.presets_buffer = character.to_string();
-                    self.presets_fresh = false;
-                    self.message = None;
-                }
-            }
-            Row::Key(field) => {
-                let key = KeyBinding::from_char(character);
-                self.bind_key(field, key);
-            }
-            // Save and Cancel are activated by Enter or Space in `handle_key`;
-            // other characters are ignored here.
-            Row::Save | Row::Cancel => {}
-        }
-    }
-
-    fn begin_sidetone_edit(&mut self) {
-        self.editing_sidetone = true;
-        self.sidetone_buffer = self.config.default_sidetone.to_string();
-        // Let the first typed digit replace the prefilled value.
-        self.sidetone_fresh = true;
-        self.message = None;
-    }
-
-    fn begin_presets_edit(&mut self) {
-        self.editing_presets = true;
-        self.presets_buffer = format_presets(&self.config.presets);
-        self.presets_fresh = true;
-        self.message = None;
-    }
-
-    fn begin_capture(&mut self, field: KeyField) {
+    fn begin_capture(&mut self, field: KeyField) -> EditorOutcome {
         self.capturing_key = Some(field);
-        self.editing_sidetone = false;
+        self.edits[0].active = false;
         self.message = None;
+        EditorOutcome::Continue
     }
-
-    /// Bind `key` to `field`, swapping with another field when needed.
-    ///
-    /// Returns whether the binding was applied. A reserved key leaves the
-    /// configuration untouched and keeps the error visible.
     fn bind_key(&mut self, field: KeyField, key: KeyBinding) -> bool {
-        match self.config.keys.assign_or_swap(field, key) {
-            Ok(swapped) => {
-                // A different field may still carry a conflict loaded from an
-                // older config, so re-check the whole set.
-                self.message = self
-                    .config
-                    .keys
-                    .conflict()
-                    .map(|conflict| conflict.to_string())
-                    .or_else(|| swapped.map(|other| format!("Swapped with {}", other.name())));
-                true
-            }
-            Err(conflict) => {
-                self.message = Some(conflict.to_string());
-                false
-            }
-        }
+        let result = self.config.keys.assign_or_swap(field, key);
+        let msg = self.config.keys.conflict().map(|c| c.to_string());
+        self.message = match &result {
+            Ok(swapped) => msg.or_else(|| swapped.map(|o| format!("Swapped with {}", o.name()))),
+            Err(conflict) => Some(conflict.to_string()),
+        };
+        result.is_ok()
     }
 
     fn handle_capture(&mut self, key: KeyEvent) -> EditorOutcome {
-        if key.kind == KeyEventKind::Release {
-            return EditorOutcome::Continue;
-        }
-
+        early! { key.kind == KeyEventKind::Release => EditorOutcome::Continue }
         if key.code == KeyCode::Esc {
             self.capturing_key = None;
             self.message = None;
-            return EditorOutcome::Continue;
-        }
-
-        let Some(field) = self.capturing_key else {
-            return EditorOutcome::Continue;
-        };
-
-        match binding_from_key_event(&key) {
-            Ok(binding) => {
-                if self.bind_key(field, binding) {
-                    self.capturing_key = None;
-                }
-            }
-            Err(CaptureError::UnsupportedModifier) => {
-                self.message = Some("Alt/Super are not supported".to_string());
-            }
-            Err(CaptureError::UnsupportedKey) => {
-                self.message = Some("This key cannot be bound".to_string());
+        } else if let Some(field) = self.capturing_key {
+            match binding_from_key_event(&key) {
+                Ok(binding) if self.bind_key(field, binding) => self.capturing_key = None,
+                Ok(_) => {}
+                Err(message) => self.message = Some(message.to_string()),
             }
         }
-
         EditorOutcome::Continue
     }
-
-    fn handle_sidetone_edit(&mut self, key: KeyEvent) -> EditorOutcome {
+    fn handle_edit(&mut self, key: KeyEvent, kind: EditKind) -> EditorOutcome {
+        let release = key.kind == KeyEventKind::Release;
+        early! { release && matches!(kind, EditKind::Presets) => EditorOutcome::Continue }
         match key.code {
-            KeyCode::Char(character) if character.is_ascii_digit() => {
-                let buffer = if self.sidetone_fresh {
-                    self.sidetone_fresh = false;
-                    String::new()
-                } else {
-                    self.sidetone_buffer.clone()
-                };
-
-                let candidate = format!("{buffer}{character}");
-                match candidate.parse::<u16>() {
-                    Ok(value) if value <= u16::from(SIDETONE_MAX) => {
-                        self.sidetone_buffer = candidate;
-                        self.message = None;
-                    }
-                    _ => {
-                        self.message =
-                            Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
-                    }
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Backspace => {
-                self.sidetone_buffer.pop();
-                self.sidetone_fresh = false;
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Enter => {
-                if self.commit_sidetone() {
-                    self.next();
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Esc => {
-                self.editing_sidetone = false;
-                self.sidetone_fresh = false;
-                self.sidetone_buffer.clear();
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::F(2) => {
-                if self.commit_sidetone() {
-                    self.save()
-                } else {
-                    EditorOutcome::Continue
-                }
-            }
-            _ => EditorOutcome::Continue,
+            KeyCode::Char(character) => self.edit_char(kind, character),
+            KeyCode::Backspace => self.edit_release(kind, false),
+            KeyCode::Esc => self.edit_release(kind, true),
+            KeyCode::Enter if self.commit_edit(kind) => return self.step(1),
+            KeyCode::F(2) if self.commit_edit(kind) => return self.save(),
+            _ => {}
+        }
+        EditorOutcome::Continue
+    }
+    fn edit_char(&mut self, kind: EditKind, character: char) {
+        let digit = character.is_ascii_digit();
+        let presets = matches!(kind, EditKind::Presets);
+        if !digit && (!presets || self.edits[1].fresh || !matches!(character, ',' | ' ')) {
+            return;
+        }
+        let state = &mut self.edits[kind as usize];
+        if state.fresh {
+            state.fresh = false;
+            state.buffer.clear();
+        }
+        if presets {
+            state.buffer.push(character);
+            self.message = None;
+            return;
+        }
+        let candidate = format!("{}{}", state.buffer, character);
+        let parsed = candidate.parse::<u16>();
+        if parsed.is_ok_and(|v| v <= u16::from(SIDETONE_MAX)) {
+            state.buffer = candidate;
+            self.message = None;
+        } else {
+            self.message = Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
         }
     }
-
-    fn handle_presets_edit(&mut self, key: KeyEvent) -> EditorOutcome {
-        if key.kind == KeyEventKind::Release {
-            return EditorOutcome::Continue;
+    fn edit_release(&mut self, kind: EditKind, cancel: bool) {
+        let state = &mut self.edits[kind as usize];
+        if cancel {
+            state.active = false;
+            state.buffer.clear();
+        } else {
+            state.buffer.pop();
         }
-
-        match key.code {
-            KeyCode::Char(character)
-                if character.is_ascii_digit() || character == ',' || character == ' ' =>
-            {
-                if self.presets_fresh {
-                    if !character.is_ascii_digit() {
-                        return EditorOutcome::Continue;
-                    }
-                    self.presets_fresh = false;
-                    self.presets_buffer.clear();
-                }
-                self.presets_buffer.push(character);
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Backspace => {
-                self.presets_buffer.pop();
-                self.presets_fresh = false;
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::Enter => {
-                if self.commit_presets() {
-                    self.next();
-                }
-                EditorOutcome::Continue
-            }
-            KeyCode::Esc => {
-                self.editing_presets = false;
-                self.presets_fresh = false;
-                self.presets_buffer.clear();
-                self.message = None;
-                EditorOutcome::Continue
-            }
-            KeyCode::F(2) => {
-                if self.commit_presets() {
-                    self.save()
-                } else {
-                    EditorOutcome::Continue
-                }
-            }
-            _ => EditorOutcome::Continue,
-        }
+        state.fresh = false;
+        self.message = None;
     }
-
-    /// Validate and store the preset edit buffer. Returns whether it was
-    /// committed.
-    fn commit_presets(&mut self) -> bool {
-        match parse_presets(&self.presets_buffer) {
-            Ok(presets) => {
-                self.config.presets = presets;
-                self.editing_presets = false;
-                self.presets_fresh = false;
-                self.message = None;
-                true
-            }
-            Err(message) => {
-                self.message = Some(message.to_string());
-                false
-            }
-        }
-    }
-
-    /// Validate and store the sidetone edit buffer. Returns whether it was
-    /// committed.
-    fn commit_sidetone(&mut self) -> bool {
-        match self.sidetone_buffer.parse::<u16>() {
-            Ok(value) if value <= u16::from(SIDETONE_MAX) => {
-                self.config.default_sidetone = value as u8;
-                self.editing_sidetone = false;
-                self.sidetone_fresh = false;
-                self.message = None;
-                true
-            }
-            _ => {
+    fn commit_edit(&mut self, kind: EditKind) -> bool {
+        if matches!(kind, EditKind::Sidetone) {
+            let parsed = self.edits[0].buffer.parse::<u16>().ok();
+            let Some(value) = parsed.filter(|v| *v <= u16::from(SIDETONE_MAX)) else {
                 self.message = Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
-                false
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureError {
-    UnsupportedModifier,
-    UnsupportedKey,
-}
-
-fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, CaptureError> {
-    let modifiers = key.modifiers;
-    if modifiers.intersects(
-        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
-    ) {
-        return Err(CaptureError::UnsupportedModifier);
-    }
-
-    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-
-    match key.code {
-        KeyCode::Char(character) => {
-            if ctrl {
-                if character == ' '
-                    || is_forbidden_binding_char(character)
-                    || (modifiers.contains(KeyModifiers::SHIFT) && !character.is_alphabetic())
-                {
-                    return Err(CaptureError::UnsupportedKey);
+                return false;
+            };
+            self.config.default_sidetone = value as u8;
+        } else {
+            match parse_presets(&self.edits[1].buffer) {
+                Ok(presets) => self.config.presets = presets,
+                Err(message) => {
+                    self.message = Some(message.to_string());
+                    return false;
                 }
-                Ok(KeyBinding::Ctrl(normalise_char(character)))
-            } else if character != ' ' && is_forbidden_binding_char(character) {
-                Err(CaptureError::UnsupportedKey)
-            } else {
-                Ok(KeyBinding::from_char(character))
             }
         }
-        KeyCode::F(number) if !ctrl && (1..=12).contains(&number) => {
-            Ok(KeyBinding::Special(SpecialKey::F(number)))
-        }
-        KeyCode::Enter if !ctrl => Ok(KeyBinding::Special(SpecialKey::Enter)),
-        KeyCode::Tab if !ctrl => Ok(KeyBinding::Special(SpecialKey::Tab)),
-        KeyCode::BackTab if !ctrl => Ok(KeyBinding::Special(SpecialKey::BackTab)),
-        KeyCode::Backspace if !ctrl => Ok(KeyBinding::Special(SpecialKey::Backspace)),
-        KeyCode::Delete if !ctrl => Ok(KeyBinding::Special(SpecialKey::Delete)),
-        KeyCode::Insert if !ctrl => Ok(KeyBinding::Special(SpecialKey::Insert)),
-        KeyCode::Home if !ctrl => Ok(KeyBinding::Special(SpecialKey::Home)),
-        KeyCode::End if !ctrl => Ok(KeyBinding::Special(SpecialKey::End)),
-        KeyCode::PageUp if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageUp)),
-        KeyCode::PageDown if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageDown)),
-        KeyCode::Left if !ctrl => Ok(KeyBinding::Special(SpecialKey::Left)),
-        KeyCode::Right if !ctrl => Ok(KeyBinding::Special(SpecialKey::Right)),
-        KeyCode::Up if !ctrl => Ok(KeyBinding::Special(SpecialKey::Up)),
-        KeyCode::Down if !ctrl => Ok(KeyBinding::Special(SpecialKey::Down)),
-        KeyCode::Esc if !ctrl => Ok(KeyBinding::Special(SpecialKey::Esc)),
-        _ => Err(CaptureError::UnsupportedKey),
+        self.edits[kind as usize].active = false;
+        self.edits[kind as usize].fresh = false;
+        self.message = None;
+        true
     }
 }
+macro_rules! special_keys { ($code:expr, $ctrl:expr; $($name:ident),* $(,)?) => { match $code { $(KeyCode::$name if !$ctrl => Ok(KeyBinding::Special(SpecialKey::$name)),)* _ => Err("This key cannot be bound"), } }; }
 
+const UNSUPPORTED: &str = "This key cannot be bound";
+fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, &'static str> {
+    let modifiers = key.modifiers;
+    let mask = KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+    if modifiers.intersects(mask) {
+        return Err("Alt/Super are not supported");
+    }
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    let shift = modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Char(c) if ctrl => {
+            let bad = c == ' ' || is_forbidden_binding_char(c) || (shift && !c.is_alphabetic());
+            if bad {
+                return Err(UNSUPPORTED);
+            }
+            Ok(KeyBinding::Ctrl(normalise_char(c)))
+        }
+        KeyCode::Char(c) if c != ' ' && is_forbidden_binding_char(c) => Err(UNSUPPORTED),
+        KeyCode::Char(c) => Ok(KeyBinding::from_char(c)),
+        KeyCode::F(n) if !ctrl && matches!(n, 1..=12) => Ok(KeyBinding::Special(SpecialKey::F(n))),
+        _ => {
+            special_keys!(key.code, ctrl; Enter, Tab, BackTab, Backspace, Delete, Insert, Home, End, PageUp, PageDown, Left, Right, Up, Down, Esc)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

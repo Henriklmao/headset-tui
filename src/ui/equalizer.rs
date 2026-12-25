@@ -1,226 +1,146 @@
-use crate::device_editor::{
-    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfileOverlay,
-    ProfilePrompt,
-};
+use super::{Theme, footer::FooterHint, modal::wrap_message};
+use crate::device_editor::{CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor};
+use crate::device_editor::{ParametricField, ProfileOverlay, ProfilePrompt};
 use crate::equalizer::{ParametricBand, parametric_response};
-use ratatui::{
-    layout::Rect,
-    style::{Modifier, Style},
-    text::{Line, Span},
-};
-
-use super::Theme;
-use super::footer::FooterHint;
-use super::modal::wrap_message;
-
-fn format_eq_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-const CUSTOM_FOOTER_DETAILS: [&str; 7] = [
-    "←/→ band",
-    "↑/↓ gain",
-    "PgUp/PgDn ±5",
-    "Home/End",
-    "Enter edit gain",
-    "r/R reset",
-    "F5/F6 profiles",
-];
-
-const EQ_FREQUENCY_MIN: f64 = 20.0;
-const EQ_FREQUENCY_MAX: f64 = 20_000.0;
-/// Minimum inner modal width (columns) for the Braille frequency response
-/// curve. Narrower terminals fall back to the band bar chart or compact index
-/// row, keeping 40-column layouts stable.
-const RESPONSE_CHART_MIN_WIDTH: usize = 36;
-/// Minimum plot height in rows; each Braille cell holds 4 vertical subcells.
-const RESPONSE_CHART_MIN_ROWS: usize = 4;
-/// Maximum plot height in rows for the response curve.
-const RESPONSE_CHART_MAX_ROWS: usize = 8;
-
-/// Braille dot bit masks indexed by horizontal subcell (left/right) and
-/// vertical subcell (top to bottom) within one 2x4 cell.
-const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-
-const PARAMETRIC_FOOTER_DETAILS: [&str; 11] = [
-    "←/→ band",
-    "Tab/ShiftTab field",
-    "↑/↓ adjust",
-    "PgUp/PgDn coarse",
-    "Home/End",
-    "Enter edit/type",
-    "Space type",
-    "a add",
-    "d del",
-    "s sort",
-    "F5/F6 profiles",
-];
-
-fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    wrap_message(&prompt.text(), width)
-        .into_iter()
-        .map(|line| Line::from(Span::styled(line, theme.warning())))
-        .collect()
-}
-
-/// Add the modified marker to an editor header, preferring `modified` when
-/// it fits and falling back to a `*` suffix on narrow terminals.
-fn equalizer_header(wide: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
-    let mut text = if wide.chars().count() > width {
-        narrow.unwrap_or(wide)
-    } else {
-        wide
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHint::$kind($text)),*] }; }
+macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
+macro_rules! markers { ($($label:literal => $freq:expr),* $(,)?) => { [$(($label, $freq)),*] }; }
+macro_rules! styled_line { ($($text:expr => $style:expr);+ $(;)?) => { Line::from(vec![$(Span::styled($text, $style)),+]) }; }
+macro_rules! styled_span { ($($text:expr => $style:expr);+ $(;)?) => { { let (t, s) = [$(($text, $style)),+].into_iter().next().unwrap(); Span::styled(t, s) } }; }
+macro_rules! line_spans { ($($span:expr);+ $(;)?) => { vec![$($span),+] }; }
+macro_rules! eq_metrics { ($($f:ident = $v:expr);+ $(;)?) => { Metrics { $($f: $v),+ } }; }
+macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
+macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
+macro_rules! push_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.push($value); })+ }; }
+macro_rules! extend_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.extend($value); })+ }; }
+macro_rules! struct_fields { ($name:ident; $($f:ident: $t:ty);+ $(;)?) => { #[derive(Debug, Clone, Copy)] struct $name { $($f: $t),+ } }; }
+macro_rules! label_rows {
+    ($m:expr) => {
+        usize::from($m.col_width >= 2) + usize::from($m.col_width >= 5)
     };
-    if dirty {
-        let with_word = format!("{text} · modified");
-        if with_word.chars().count() <= width {
-            text = with_word;
-        } else if format!("{text} *").chars().count() <= width {
-            text = format!("{text} *");
-        } else {
-            let suffix = " *";
-            let budget = width.saturating_sub(suffix.chars().count());
-            text = format!("{}{suffix}", text.chars().take(budget).collect::<String>());
-        }
+}
+pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
+const CUSTOM_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "↑/↓ gain"; "PgUp/PgDn ±5"; "Home/End"; "Enter edit gain"; "r/R reset"; "F5/F6 profiles"];
+const PARAMETRIC_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "Tab/ShiftTab field"; "↑/↓ adjust"; "PgUp/PgDn coarse"; "Home/End"; "Enter edit/type"; "Space type"; "a add"; "d del"; "s sort"; "F5/F6 profiles"];
+const FREQ_MIN: f64 = 20.0;
+const FREQ_MAX: f64 = 20_000.0;
+const RESP_MIN_WIDTH: usize = 36;
+const RESP_MIN_ROWS: usize = 4;
+const RESP_MAX_ROWS: usize = 8;
+const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+const BAR_WIDTHS: [usize; 12] = [1, 1, 1, 3, 3, 3, 3, 3, 5, 5, 5, 5];
+struct_fields!(EqScale; min: f64; max: f64; baseline: f64);
+fn fmt_num(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_string()
+}
+fn fits(text: &str, width: usize) -> bool {
+    text.chars().count() <= width
+}
+fn spaces(count: usize) -> String {
+    " ".repeat(count)
+}
+fn axis_label_width(min: f64, max: f64, baseline: f64) -> usize {
+    let width = |v: f64| fmt_num(v).len();
+    width(min).max(width(max)).max(width(baseline)).max(3)
+}
+fn axis_gutter(label: &str, width: usize) -> String {
+    format!("{label:>width$} │")
+}
+fn axis_row_label(row: usize, rows: usize, baseline_row: usize, scale: EqScale) -> String {
+    match row {
+        0 => fmt_num(scale.max),
+        r if r == rows - 1 => fmt_num(scale.min),
+        r if r == baseline_row => fmt_num(scale.baseline),
+        _ => String::new(),
     }
-    text
 }
-
-/// Palette slot used for each parametric field, keeping field focus colors
-/// aligned with the semantic band palette.
-fn parametric_field_index(field: ParametricField) -> usize {
-    match field {
-        ParametricField::Freq => 0,
-        ParametricField::Gain => 1,
-        ParametricField::Q => 2,
-        ParametricField::Kind => 3,
+fn prompt_lines(p: Option<&ProfilePrompt>, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let Some(prompt) = p else {
+        return Vec::new();
+    };
+    let style = theme.warning();
+    let mut lines = Vec::new();
+    for line in wrap_message(&prompt.text(), width) {
+        lines.push(styled_line!(line => style));
     }
+    lines
 }
-
-struct EqChartMetrics {
-    with_axis: bool,
-    axis_label_width: usize,
-    col_width: usize,
-    bar_width: usize,
-    left_pad: usize,
-    show_labels: bool,
-    show_gains: bool,
-    show_units: bool,
+fn equalizer_header(mut text: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
+    if !fits(&text, width) {
+        text = narrow.unwrap_or(text);
+    }
+    skip_if!(!dirty => return text);
+    let budget = width.saturating_sub(2);
+    let short = format!("{} *", text.chars().take(budget).collect::<String>());
+    let mut candidates = [format!("{text} · modified"), format!("{text} *")].into_iter();
+    candidates.find(|c| fits(c, width)).unwrap_or(short)
 }
-
-impl EqChartMetrics {
-    fn new(inner_width: usize, total: usize, min: f64, max: f64, baseline: f64) -> Self {
-        let axis_label_width = [min, max, baseline]
-            .iter()
-            .map(|value| format_eq_number(*value).chars().count())
-            .max()
-            .unwrap_or(1)
-            .max(3);
-        let axis_width = axis_label_width + 2;
+struct_fields!(Metrics; with_axis: bool; axis_label_width: usize; col_width: usize; bar_width: usize; left_pad: usize);
+impl Metrics {
+    fn new(inner_width: usize, total: usize, scale: EqScale) -> Self {
+        let axis_label_width = axis_label_width(scale.min, scale.max, scale.baseline);
         let with_axis = inner_width >= 60;
-        let usable_width = inner_width.saturating_sub(if with_axis { axis_width } else { 0 });
-        let raw_col_width = usable_width.checked_div(total).unwrap_or(1);
-        let col_width = raw_col_width.clamp(1, 12);
-        let bar_width = match col_width {
-            0..=3 => 1,
-            4..=8 => 3,
-            _ => 5,
-        };
-        let left_pad = usable_width.saturating_sub(col_width * total) / 2;
-        let show_labels = col_width >= 2;
-        let show_gains = col_width >= 5;
-        let show_units = col_width >= 9;
-        Self {
-            with_axis,
-            axis_label_width,
-            col_width,
-            bar_width,
-            left_pad,
-            show_labels,
-            show_gains,
-            show_units,
-        }
-    }
-
-    fn label_rows(&self) -> usize {
-        usize::from(self.show_labels) + usize::from(self.show_gains)
-    }
-
-    fn axis_gutter(&self, label: &str) -> String {
-        format!("{label:>width$} │", width = self.axis_label_width)
+        let usable = inner_width.saturating_sub(usize::from(with_axis) * (axis_label_width + 2));
+        let col_width = usable.checked_div(total).unwrap_or(1).clamp(1, 12);
+        eq_metrics!(with_axis = with_axis; axis_label_width = axis_label_width; col_width = col_width; bar_width = BAR_WIDTHS[col_width - 1]; left_pad = usable.saturating_sub(col_width * total) / 2)
     }
 }
-
+fn chart_row_prefix(metrics: &Metrics, label: &str, style: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    push_if!(metrics.with_axis; spans; styled_span!(axis_gutter(label, metrics.axis_label_width) => style));
+    spans.extend((metrics.left_pad > 0).then(|| Span::raw(spaces(metrics.left_pad))));
+    spans
+}
+fn band_style(theme: &Theme, index: usize, selected: usize, cell: bool) -> Style {
+    match (index == selected, cell) {
+        (true, true) => theme.band(index).add_modifier(Modifier::BOLD),
+        (true, false) => theme.selected(),
+        (false, _) => theme.band(index),
+    }
+}
+fn label_line(m: &Metrics, items: &[String], sel: usize, theme: &Theme) -> Line<'static> {
+    let mut spans = chart_row_prefix(m, "", theme.axis());
+    spans.extend(items.iter().enumerate().map(|(index, label)| styled_span!(center_eq_text(label, m.col_width) => band_style(theme, index, sel, false))));
+    Line::from(spans)
+}
 fn center_eq_text(text: &str, width: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() >= width {
-        return chars[..width].iter().collect();
-    }
+    skip_if!(chars.len() >= width => return chars[..width].iter().collect());
     let left = (width - chars.len()) / 2;
     let right = width - chars.len() - left;
-    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
+    format!("{}{text}{}", spaces(left), spaces(right))
 }
-
 fn eq_value_row(value: f64, min: f64, max: f64, rows: usize) -> usize {
-    if rows <= 1 || max <= min {
-        return 0;
-    }
+    skip_if!(rows <= 1 || max <= min => return 0);
     let ratio = ((max - value) / (max - min)).clamp(0.0, 1.0);
     (ratio * (rows - 1) as f64).round() as usize
 }
-
-/// Format a parametric band frequency so it fits `width` terminal columns.
-///
-/// Exact `Hz` is preferred; larger values fall back to an exact `kHz`
-/// representation and `None` when even that does not fit.
+fn pad_truncate(text: &str, width: usize) -> String {
+    let truncated: String = text.chars().take(width).collect();
+    format!("{truncated:<width$}")
+}
+fn gain_label(gain: f64, units: bool) -> String {
+    format!("{:+.1}{}", gain, if units { " dB" } else { "" })
+}
 pub(super) fn format_eq_frequency(freq: u16, width: usize) -> Option<String> {
     let exact = format!("{freq}Hz");
-    if exact.chars().count() <= width {
-        return Some(exact);
-    }
-    if freq < 1000 {
-        return None;
-    }
-
-    let mut candidates = Vec::new();
-    if freq.is_multiple_of(1000) {
-        candidates.push(format!("{}kHz", freq / 1000));
-    }
+    skip_if!(fits(&exact, width) => return Some(exact));
+    skip_if!(freq < 1000 => return None);
+    let mut cands = Vec::new();
+    push_if!(freq.is_multiple_of(1000); cands; format!("{}kHz", freq / 1000));
     let khz = f64::from(freq) / 1000.0;
     for precision in [1usize, 2] {
         let rounded = format!("{khz:.precision$}");
-        let Ok(parsed) = rounded.parse::<f64>() else {
-            continue;
-        };
-        if (parsed * 1000.0 - f64::from(freq)).abs() >= 0.5 {
-            continue;
-        }
-        let trimmed = rounded
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string();
-        candidates.push(format!("{trimmed}kHz"));
+        let parsed = rounded.parse::<f64>();
+        let close = parsed.is_ok_and(|p| (p * 1000.0 - f64::from(freq)).abs() < 0.5);
+        push_if!(close; cands; format!("{}kHz", rounded.trim_end_matches('0').trim_end_matches('.')));
     }
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.chars().count() <= width)
+    cands.into_iter().find(|c| fits(c, width))
 }
-
-#[derive(Debug, Clone, Copy)]
-struct EqScale {
-    min: f64,
-    max: f64,
-    baseline: f64,
-}
-
-/// Render the vertical side-by-side equalizer band chart and its label rows.
-///
-/// `freqs` is optional; the custom equalizer has no reported band frequencies,
-/// while parametric bands label each column with its frequency when it fits.
 fn eq_chart_lines(
     gains: &[f64],
     freqs: Option<&[u16]>,
@@ -230,208 +150,81 @@ fn eq_chart_lines(
     rows: usize,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
-    let EqScale { min, max, baseline } = scale;
     let total = gains.len();
-    let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
+    let metrics = Metrics::new(inner_width, total, scale);
     let mut chart_lines = Vec::with_capacity(rows);
-    if total == 0 || rows == 0 {
-        return (chart_lines, Vec::new());
-    }
-
-    let baseline_row = eq_value_row(baseline, min, max, rows);
+    skip_if!(total == 0 || rows == 0 => return (chart_lines, Vec::new()));
+    let baseline_row = eq_value_row(scale.baseline, scale.min, scale.max, rows);
     let axis_style = theme.axis();
+    let (bar_width, col_width) = (metrics.bar_width, metrics.col_width);
     for row in 0..rows {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if metrics.with_axis {
-            let label = if row == 0 {
-                format_eq_number(max)
-            } else if row == rows - 1 {
-                format_eq_number(min)
-            } else if row == baseline_row {
-                format_eq_number(baseline)
-            } else {
-                String::new()
-            };
-            spans.push(Span::styled(metrics.axis_gutter(&label), axis_style));
-        }
-        if metrics.left_pad > 0 {
-            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
-        }
+        let label = axis_row_label(row, rows, baseline_row, scale);
+        let mut spans = chart_row_prefix(&metrics, &label, axis_style);
         for (index, gain) in gains.iter().enumerate() {
-            let gain_row = eq_value_row(*gain, min, max, rows);
-            let low = gain_row.min(baseline_row);
-            let high = gain_row.max(baseline_row);
-            let filled = gain_row != baseline_row && row >= low && row <= high;
-            let mut cell = vec![' '; metrics.col_width];
-            let bar_start = (metrics.col_width - metrics.bar_width) / 2;
+            let gain_row = eq_value_row(*gain, scale.min, scale.max, rows);
+            let range = gain_row.min(baseline_row)..=gain_row.max(baseline_row);
+            let filled = gain_row != baseline_row && range.contains(&row);
+            let mut cell = vec![' '; col_width];
+            let bar_start = (col_width - bar_width) / 2;
             if filled {
-                for cell_item in &mut cell[bar_start..bar_start + metrics.bar_width] {
-                    *cell_item = '█';
-                }
+                cell[bar_start..bar_start + bar_width].fill('█');
             } else if row == baseline_row {
-                let center = bar_start + metrics.bar_width / 2;
-                cell[center] = '│';
+                cell[bar_start + bar_width / 2] = '│';
             }
-            let style = if index == selected {
-                // Chart cells contain spaces and block glyphs, so reversing
-                // them would invert full and empty cells. Use bold on the
-                // band color instead; text-only labels keep `selected()`.
-                theme.band(index).add_modifier(Modifier::BOLD)
-            } else {
-                theme.band(index)
-            };
-            spans.push(Span::styled(cell.into_iter().collect::<String>(), style));
+            spans.push(styled_span!(cell.into_iter().collect::<String>() => band_style(theme, index, selected, true)));
         }
         chart_lines.push(Line::from(spans));
     }
-
-    let frequency_labels: Option<Vec<String>> = freqs
-        .filter(|freqs| freqs.len() == total)
-        .and_then(|freqs| {
-            freqs
-                .iter()
-                .map(|freq| format_eq_frequency(*freq, metrics.col_width))
-                .collect()
-        });
-    let band_labels: Vec<String> =
-        frequency_labels.unwrap_or_else(|| (1..=total).map(|index| index.to_string()).collect());
-
+    let freq_label = |freq: &u16| format_eq_frequency(*freq, col_width);
+    let band_labels: Vec<String> = freqs
+        .filter(|f| f.len() == total)
+        .and_then(|f| f.iter().map(freq_label).collect())
+        .unwrap_or_else(|| (1..=total).map(|i| i.to_string()).collect());
     let mut label_lines = Vec::new();
-    if metrics.show_labels {
-        let mut spans = Vec::new();
-        if metrics.with_axis {
-            spans.push(Span::styled(metrics.axis_gutter(""), axis_style));
-        }
-        if metrics.left_pad > 0 {
-            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
-        }
-        for (index, label) in band_labels.iter().enumerate() {
-            let style = if index == selected {
-                theme.selected()
-            } else {
-                theme.band(index)
-            };
-            spans.push(Span::styled(
-                center_eq_text(label, metrics.col_width),
-                style,
-            ));
-        }
-        label_lines.push(Line::from(spans));
-    }
-    if metrics.show_gains {
-        let mut spans = Vec::new();
-        if metrics.with_axis {
-            spans.push(Span::styled(metrics.axis_gutter(""), axis_style));
-        }
-        if metrics.left_pad > 0 {
-            spans.push(Span::raw(" ".repeat(metrics.left_pad)));
-        }
-        for (index, gain) in gains.iter().enumerate() {
-            let style = if index == selected {
-                theme.selected()
-            } else {
-                theme.band(index)
-            };
-            let text = if metrics.show_units {
-                format!("{:+.1} dB", gain)
-            } else {
-                format!("{:+.1}", gain)
-            };
-            spans.push(Span::styled(
-                center_eq_text(&text, metrics.col_width),
-                style,
-            ));
-        }
-        label_lines.push(Line::from(spans));
-    }
+    push_if!(col_width >= 2; label_lines; label_line(&metrics, &band_labels, selected, theme));
+    let units = col_width >= 9;
+    let gain_labels: Vec<String> = gains.iter().map(|gain| gain_label(*gain, units)).collect();
+    push_if!(col_width >= 5; label_lines; label_line(&metrics, &gain_labels, selected, theme));
     (chart_lines, label_lines)
 }
-
-fn response_axis_label_width(min: f64, max: f64, baseline: f64) -> usize {
-    [min, max, baseline]
-        .iter()
-        .map(|value| format_eq_number(*value).chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(3)
-}
-
-/// Map a frequency to a plot column on the logarithmic 20 Hz–20 kHz axis.
 fn frequency_to_column(freq: f64, plot_width: usize) -> usize {
-    if plot_width <= 1 {
-        return 0;
-    }
-    let freq = if freq.is_finite() {
-        freq.clamp(EQ_FREQUENCY_MIN, EQ_FREQUENCY_MAX)
-    } else {
-        EQ_FREQUENCY_MIN
-    };
-    let ratio = (freq / EQ_FREQUENCY_MIN).log10() / (EQ_FREQUENCY_MAX / EQ_FREQUENCY_MIN).log10();
-    let ratio = ratio.clamp(0.0, 1.0);
+    skip_if!(plot_width <= 1 => return 0);
+    let freq = [FREQ_MIN, freq][usize::from(freq.is_finite())];
+    let freq = freq.clamp(FREQ_MIN, FREQ_MAX);
+    let span = (FREQ_MAX / FREQ_MIN).log10();
+    let ratio = ((freq / FREQ_MIN).log10() / span).clamp(0.0, 1.0);
     ((ratio * (plot_width - 1) as f64).round() as usize).min(plot_width - 1)
 }
-
-/// Build the frequency axis label row, keeping 20 Hz and 20 kHz anchored to
-/// the edges and dropping interior marks whose labels would collide.
 fn frequency_axis_labels(plot_width: usize) -> String {
-    let markers: [(&str, f64, u8); 5] = [
-        ("20 Hz", EQ_FREQUENCY_MIN, 0),
-        ("20 kHz", EQ_FREQUENCY_MAX, 0),
-        ("1 kHz", 1000.0, 1),
-        ("10 kHz", 10_000.0, 2),
-        ("100 Hz", 100.0, 3),
-    ];
+    let markers = markers!["20 Hz" => FREQ_MIN, "20 kHz" => FREQ_MAX, "1 kHz" => 1000.0, "10 kHz" => 10_000.0, "100 Hz" => 100.0];
     let mut cells = vec![' '; plot_width];
     let mut placed: Vec<(usize, usize)> = Vec::new();
-    let mut order: Vec<usize> = (0..markers.len()).collect();
-    order.sort_by_key(|index| markers[*index].2);
-    for index in order {
-        let (label, freq, _) = markers[index];
+    for (label, freq) in markers {
         let len = label.chars().count();
-        if len > plot_width {
-            continue;
-        }
-        let is_edge = freq <= EQ_FREQUENCY_MIN || freq >= EQ_FREQUENCY_MAX;
-        let preferred = if freq <= EQ_FREQUENCY_MIN {
-            0
-        } else if freq >= EQ_FREQUENCY_MAX {
-            plot_width - len
-        } else {
-            let column = frequency_to_column(freq, plot_width);
-            column
-                .saturating_sub(len / 2)
-                .min(plot_width.saturating_sub(len))
-        };
-        // Endpoint labels stay anchored; interior labels may shift at most half
-        // their width left so the true log-frequency column remains inside or
-        // adjacent to the label. Labels that still collide are dropped. Every
-        // placed label keeps at least one blank column from its neighbor.
-        let max_shift = if is_edge { 0 } else { len / 2 };
+        skip_if!(len > plot_width => continue);
+        let column = frequency_to_column(freq, plot_width);
+        let max_start = plot_width - len;
+        let preferred = column.saturating_sub(len / 2).min(max_start);
+        let edge = freq <= FREQ_MIN || freq >= FREQ_MAX;
+        let max_shift = if edge { 0 } else { len / 2 };
         let start = (0..=max_shift)
             .map(|shift| preferred.saturating_sub(shift))
-            .find(|candidate| {
-                let end = candidate + len;
-                placed.iter().all(|(placed_start, placed_end)| {
-                    end < *placed_start || *placed_end < *candidate
-                })
-            });
-        let Some(start) = start else {
-            continue;
-        };
-        let end = start + len;
+            .find(|&start| placed.iter().all(|&(a, b)| start + len < a || b < start))
+            .unwrap_or(usize::MAX);
+        skip_if!(start == usize::MAX => continue);
         for (offset, character) in label.chars().enumerate() {
             cells[start + offset] = character;
         }
-        placed.push((start, end));
+        placed.push((start, start + len));
     }
     cells.into_iter().collect()
 }
-
-/// Render the parametric frequency response as Braille cells.
-///
-/// Returns the plot rows, the frequency axis label row and the selected-band
-/// marker row. The curve is styled with `theme.accent()`, axis labels with
-/// `theme.axis()`, and the selected band marker and label with its band role.
+fn braille_char(bits: u8) -> char {
+    match bits {
+        0 => ' ',
+        bits => char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' '),
+    }
+}
 fn response_chart_lines(
     bands: &[ParametricBand],
     selected: usize,
@@ -441,251 +234,104 @@ fn response_chart_lines(
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Line<'static>, Line<'static>) {
     let EqScale { min, max, baseline } = scale;
-    let axis_label_width = response_axis_label_width(min, max, baseline);
-    let gutter_width = axis_label_width + 2;
-    let plot_width = inner_width.saturating_sub(gutter_width);
+    let label_width = axis_label_width(min, max, baseline);
+    let plot_width = inner_width.saturating_sub(label_width + 2);
     let rows = rows.max(1);
-    let axis_style = theme.axis();
-    let curve_style = theme.accent();
-
-    let mut chart_lines = Vec::with_capacity(rows);
+    let axis = theme.axis();
+    let curve = theme.accent();
     if bands.is_empty() || plot_width == 0 || max <= min {
-        return (
-            chart_lines,
-            Line::from(Span::styled(frequency_axis_labels(plot_width), axis_style)),
-            Line::from(Span::styled(String::new(), axis_style)),
-        );
+        let axis_line = styled_line!(frequency_axis_labels(plot_width) => axis);
+        return (Vec::new(), axis_line, styled_line!(String::new() => axis));
     }
-
     let subcolumns = plot_width * 2;
-    let samples: Vec<f64> = (0..subcolumns)
-        .map(|subcolumn| {
-            let t = if subcolumns <= 1 {
-                0.0
-            } else {
-                subcolumn as f64 / (subcolumns - 1) as f64
-            };
-            EQ_FREQUENCY_MIN * (EQ_FREQUENCY_MAX / EQ_FREQUENCY_MIN).powf(t)
-        })
-        .collect();
+    let span = FREQ_MAX / FREQ_MIN;
+    let sample = |i: usize| FREQ_MIN * span.powf(i as f64 / (subcolumns - 1) as f64);
+    let samples: Vec<f64> = (0..subcolumns).map(sample).collect();
     let response = parametric_response(bands, &samples);
     let subrows = rows * 4;
     let mut bits = vec![vec![0u8; plot_width]; rows];
-    let to_subrow = |db: f64| -> Option<usize> {
-        if !db.is_finite() || max <= min {
-            return None;
-        }
-        let ratio = ((max - db) / (max - min)).clamp(0.0, 1.0);
-        Some((ratio * (subrows - 1) as f64).round() as usize)
+    let to_subrow = |db: f64| {
+        db.is_finite().then(|| {
+            let ratio = ((max - db) / (max - min)).clamp(0.0, 1.0);
+            (ratio * (subrows - 1) as f64).round() as usize
+        })
     };
     let mut previous: Option<usize> = None;
-    for (subcolumn_index, value) in response.iter().enumerate() {
+    for (index, value) in response.iter().enumerate() {
         let Some(subrow) = to_subrow(*value) else {
             previous = None;
             continue;
         };
-        let column = subcolumn_index / 2;
-        let subcolumn = subcolumn_index % 2;
-        let from = previous.unwrap_or(subrow);
-        let (low, high) = if from <= subrow {
-            (from, subrow)
-        } else {
-            (subrow, from)
-        };
-        for y in low..=high {
-            let row = y / 4;
-            let dot_row = y % 4;
-            if row < rows && column < plot_width {
-                bits[row][column] |= BRAILLE_DOTS[subcolumn][dot_row];
-            }
+        let (column, subcolumn, from) = (index / 2, index % 2, previous.unwrap_or(subrow));
+        for y in from.min(subrow)..=from.max(subrow) {
+            bits[y / 4][column] |= BRAILLE_DOTS[subcolumn][y % 4];
         }
         previous = Some(subrow);
     }
-
     let baseline_row = to_subrow(baseline)
         .map(|subrow| (subrow / 4).min(rows - 1))
         .unwrap_or_else(|| eq_value_row(baseline, min, max, rows));
+    let mut chart_lines = Vec::with_capacity(rows);
     for (row, row_bits) in bits.iter().enumerate() {
-        let label = if row == 0 {
-            format_eq_number(max)
-        } else if row == rows - 1 {
-            format_eq_number(min)
-        } else if row == baseline_row {
-            format_eq_number(baseline)
-        } else {
-            String::new()
-        };
-        let gutter = format!("{label:>width$} │", width = axis_label_width);
-        let plot: String = row_bits
-            .iter()
-            .map(|bits| {
-                if *bits == 0 {
-                    ' '
-                } else {
-                    char::from_u32(0x2800 + u32::from(*bits)).unwrap_or(' ')
-                }
-            })
-            .collect();
-        chart_lines.push(Line::from(vec![
-            Span::styled(gutter, axis_style),
-            Span::styled(plot, curve_style),
-        ]));
+        let gutter = axis_gutter(&axis_row_label(row, rows, baseline_row, scale), label_width);
+        let plot: String = row_bits.iter().map(|&bits| braille_char(bits)).collect();
+        chart_lines.push(styled_line!(gutter => axis; plot => curve));
     }
-
-    let axis_gutter = format!("{:>width$} │", "", width = axis_label_width);
-    let axis_line = Line::from(vec![
-        Span::styled(axis_gutter.clone(), axis_style),
-        Span::styled(frequency_axis_labels(plot_width), axis_style),
-    ]);
-
+    let gutter = axis_gutter("", label_width);
+    let axis_line = styled_line!(gutter.clone() => axis; frequency_axis_labels(plot_width) => axis);
     let selected = selected.min(bands.len().saturating_sub(1));
-    let band = &bands[selected];
-    let marker_column = frequency_to_column(f64::from(band.freq), plot_width);
-    let marker_style = theme.band(selected).add_modifier(Modifier::BOLD);
+    let freq = bands[selected].freq;
+    let marker_column = frequency_to_column(f64::from(freq), plot_width);
     let band_style = theme.band(selected);
-    let label = format!("{}/{} {}Hz", selected + 1, bands.len(), band.freq);
+    let label = format!("{}/{} {}Hz", selected + 1, bands.len(), freq);
     let label_len = label.chars().count();
-    let mut spans = vec![Span::styled(axis_gutter, axis_style)];
+    let marker_style = band_style.add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled(gutter, axis)];
     if marker_column > label_len {
-        spans.push(Span::raw(" ".repeat(marker_column - label_len - 1)));
-        spans.push(Span::styled(label, band_style));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column - label_len - 1)); Span::styled(label, band_style); Span::raw(spaces(1)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 1)))]);
     } else if marker_column + 2 + label_len <= plot_width {
-        spans.push(Span::raw(" ".repeat(marker_column)));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(label, band_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 2 + label_len)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(1)); Span::styled(label, band_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 2 + label_len)))]);
     } else {
-        spans.push(Span::raw(" ".repeat(marker_column)));
-        spans.push(Span::styled("◆".to_string(), marker_style));
-        spans.push(Span::raw(
-            " ".repeat(plot_width.saturating_sub(marker_column + 1)),
-        ));
+        spans.extend(line_spans![Span::raw(spaces(marker_column)); Span::styled("◆".to_string(), marker_style); Span::raw(spaces(plot_width.saturating_sub(marker_column + 1)))]);
     }
-    let marker_line = Line::from(spans);
-    (chart_lines, axis_line, marker_line)
+    (chart_lines, axis_line, Line::from(spans))
 }
-
-fn compact_param_band_row(
-    total: usize,
-    selected: usize,
-    inner_width: usize,
-    theme: &Theme,
-) -> Line<'static> {
-    let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
-    let mut spans = Vec::new();
-    for index in 0..total {
-        let style = if index == selected {
-            theme.selected()
-        } else {
-            theme.band(index)
-        };
-        let label = center_eq_text(&(index + 1).to_string(), col_width);
-        spans.push(Span::styled(label, style));
-    }
-    Line::from(spans)
+fn band_row(total: usize, selected: usize, width: usize, theme: &Theme) -> Line<'static> {
+    let col_width = width.checked_div(total).unwrap_or(1).clamp(1, 4);
+    let spans = (0..total).map(|index| styled_span!(center_eq_text(&(index + 1).to_string(), col_width) => band_style(theme, index, selected, false)));
+    Line::from(spans.collect::<Vec<_>>())
 }
-
-/// Note shown in the equalizer hub because the device cannot report its mode.
-pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
-
-/// Whether the hub note is shown; a message/error replaces the note.
 pub(super) fn equalizer_hub_shows_note(has_message: bool) -> bool {
     !has_message
 }
-
-/// Dynamic footer hints for the equalizer hub.
 pub(super) fn hub_footer_hints() -> Vec<FooterHint> {
-    vec![
-        FooterHint::optional("↑/↓ select"),
-        FooterHint::essential("Enter/Space choose"),
-        FooterHint::essential("Esc back"),
-    ]
+    hints![optional "↑/↓ select"; essential "Enter/Space choose"; essential "Esc back"]
 }
-
-fn editor_profile_footer_hints(
-    prompt: Option<&ProfilePrompt>,
-    overlay: Option<&ProfileOverlay>,
-) -> Option<Vec<FooterHint>> {
-    if let Some(prompt) = prompt {
-        return Some(
-            prompt
-                .footer_hint()
-                .split(" • ")
-                .map(FooterHint::essential)
-                .collect(),
-        );
-    }
-    if let Some(overlay) = overlay {
-        if overlay.delete_confirm().is_some() {
-            return Some(vec![
-                FooterHint::essential("Enter/y delete"),
-                FooterHint::essential("Esc/n cancel"),
-            ]);
-        }
-        return Some(vec![
-            FooterHint::optional("↑/↓ select"),
-            FooterHint::essential("Enter load"),
-            FooterHint::essential("d delete"),
-            FooterHint::essential("Esc close"),
-        ]);
-    }
-    None
-}
-
 fn editor_footer_hints(
     editing: bool,
     details: &[&str],
     prompt: Option<&ProfilePrompt>,
     overlay: Option<&ProfileOverlay>,
 ) -> Vec<FooterHint> {
-    if let Some(hints) = editor_profile_footer_hints(prompt, overlay) {
-        return hints;
+    if let Some(prompt) = prompt {
+        let parts = prompt.footer_hint().split(" • ");
+        return parts.map(FooterHint::essential).collect();
     }
-    if editing {
-        return vec![
-            FooterHint::essential("Enter confirm"),
-            FooterHint::essential("Esc cancel input"),
-            FooterHint::optional("Numeric edit"),
-            FooterHint::optional("digits . -"),
-        ];
+    if let Some(overlay) = overlay {
+        skip_if!(overlay.delete_confirm().is_some() => return hints![essential "Enter/y delete"; essential "Esc/n cancel"]);
+        return hints![optional "↑/↓ select"; essential "Enter load"; essential "d delete"; essential "Esc close"];
     }
-    let mut hints = vec![
-        FooterHint::essential("u undo"),
-        FooterHint::essential("F2 apply"),
-        FooterHint::essential("Esc back"),
-    ];
+    skip_if!(editing => return hints![essential "Enter confirm"; essential "Esc cancel input"; optional "Numeric edit"; optional "digits . -"]);
+    let mut hints = hints![essential "u undo"; essential "F2 apply"; essential "Esc back"];
     hints.extend(details.iter().map(|detail| FooterHint::optional(*detail)));
     hints
 }
-
-/// Dynamic footer hints for the custom equalizer editor.
 pub(super) fn custom_footer_hints(custom: &CustomEqEditor) -> Vec<FooterHint> {
-    editor_footer_hints(
-        custom.is_editing(),
-        &CUSTOM_FOOTER_DETAILS,
-        custom.profile_prompt(),
-        custom.profile_overlay(),
-    )
+    call!(editor_footer_hints; custom.is_editing(); CUSTOM_FOOTER_DETAILS; custom.profile_prompt(); custom.profile_overlay())
 }
-
-/// Dynamic footer hints for the parametric equalizer editor.
 pub(super) fn parametric_footer_hints(param: &ParametricEditor) -> Vec<FooterHint> {
-    editor_footer_hints(
-        param.is_editing(),
-        &PARAMETRIC_FOOTER_DETAILS,
-        param.profile_prompt(),
-        param.profile_overlay(),
-    )
+    call!(editor_footer_hints; param.is_editing(); PARAMETRIC_FOOTER_DETAILS; param.profile_prompt(); param.profile_overlay())
 }
-
 pub(super) fn equalizer_hub_lines(
     inner: Rect,
     editor: &DeviceEditor,
@@ -694,66 +340,26 @@ pub(super) fn equalizer_hub_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
-    let max_rows = usize::from(inner.height);
-    let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled("Equalizer", theme.heading())));
     let active = editor.active_equalizer_mode();
-    if hub.modes().is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No equalizer modes available",
-            theme.muted(),
-        )));
-    } else {
-        for (index, mode) in hub.modes().iter().enumerate() {
-            let marker = if *mode == active { "*" } else { " " };
-            let text = format!(
-                "{marker} {}: {}",
-                mode.label(),
-                editor.equalizer_mode_detail(*mode)
-            );
-            let truncated: String = text.chars().take(inner_width).collect();
-            let padded = format!("{truncated:<width$}", width = inner_width);
-            let style = if index == hub.selected() {
-                theme.selected()
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(padded, style)));
-        }
+    let mut lines = vec![styled_line!("Equalizer" => theme.heading())];
+    push_if!(hub.modes().is_empty(); lines; styled_line!("No equalizer modes available" => theme.muted()));
+    for (index, mode) in hub.modes().iter().enumerate() {
+        let marker = if *mode == active { "*" } else { " " };
+        let detail = editor.equalizer_mode_detail(*mode);
+        let text = format!("{marker} {}: {detail}", mode.label());
+        lines.push(styled_line!(pad_truncate(&text, inner_width) => if index == hub.selected() { theme.selected() } else { Style::default() }));
     }
-
     let profile_count = editor.profile_count();
-    if profile_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("Saved profiles: {profile_count}"),
-            theme.muted(),
-        )));
-    }
-
-    let available_rows = max_rows.saturating_sub(lines.len());
-
-    // Messages take priority over the note.
+    push_if!(profile_count > 0; lines; styled_line!(format!("Saved profiles: {profile_count}") => theme.muted()));
+    let available_rows = usize::from(inner.height).saturating_sub(lines.len());
     let rendered_messages: Vec<Line<'static>> =
         message_lines.iter().take(available_rows).cloned().collect();
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
-    let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
-    let muted = theme.muted();
-    let rendered_note: Vec<Line<'static>> = if equalizer_hub_shows_note(!message_lines.is_empty())
-        && note_lines.len() <= remaining_rows
-    {
-        note_lines
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, muted)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let notes = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
     lines.extend(rendered_messages);
-    lines.extend(rendered_note);
+    extend_if!(equalizer_hub_shows_note(!message_lines.is_empty()) && notes.len() <= remaining_rows; lines; notes.into_iter().map(|line| styled_line!(line => theme.muted())));
     lines
 }
-
 pub(super) fn custom_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
@@ -762,99 +368,36 @@ pub(super) fn custom_equalizer_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
+    let (min, max, baseline) = (info.min, info.max, info.baseline);
     let total = custom.bands.len();
     let selected = custom.selected().min(total.saturating_sub(1));
     let inner_width = usize::from(inner.width);
     let mut lines = Vec::new();
-    let header = equalizer_header(
-        format!(
-            "{} bands · step {} dB · range {}..{}",
-            info.bands,
-            format_eq_number(info.step),
-            format_eq_number(info.min),
-            format_eq_number(info.max)
-        ),
-        Some(format!(
-            "{} bands · {}..{} dB · step {}",
-            info.bands,
-            format_eq_number(info.min),
-            format_eq_number(info.max),
-            format_eq_number(info.step)
-        )),
-        custom.is_dirty(),
-        inner_width,
-    );
-    lines.push(Line::from(Span::styled(header, theme.muted())));
-
-    if total == 0 {
-        lines.push(Line::from(Span::styled(
-            "No equalizer bands",
-            theme.muted(),
-        )));
-    } else {
-        let gain = custom.bands.get(selected).copied().unwrap_or(info.baseline);
-        let gain_text = if custom.is_editing() {
-            format!("[{}_]", custom.edit_buffer().unwrap_or(""))
-        } else {
-            format!("{gain:+.1} dB")
-        };
-        lines.push(Line::from(vec![
-            Span::styled("Band ", theme.muted()),
-            Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
-            Span::styled("  ", theme.muted()),
-            Span::styled(gain_text, theme.selected()),
-        ]));
-    }
-
-    let prompt = custom.profile_prompt();
-    let prompt_lines = prompt
-        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
-        .unwrap_or_default();
-    let prompt_rows = prompt_lines.len();
-    let extra_rows = message_lines.len() + prompt_rows;
-    let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
-    let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + extra_rows;
-    let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
+    let step = fmt_num(info.step);
+    let range = format!("{}..{}", fmt_num(min), fmt_num(max));
+    let wide = format!("{} bands · step {step} dB · range {range}", info.bands);
+    let narrow = Some(format!("{} bands · {range} dB · step {step}", info.bands));
+    lines.push(styled_line!(equalizer_header(wide, narrow, custom.is_dirty(), inner_width) => theme.muted()));
+    let gain = custom.bands.get(selected).copied().unwrap_or(baseline);
+    push_if!(total == 0; lines; styled_line!("No equalizer bands" => theme.muted()));
+    push_if!(total > 0; lines; styled_line!["Band " => theme.muted(); format!("{}/{}", selected + 1, total) => theme.selected(); "  " => theme.muted(); if custom.is_editing() { format!("[{}_]", custom.edit_buffer().unwrap_or("")) } else { format!("{gain:+.1} dB") } => theme.selected()]);
+    let prompt_lines = prompt_lines(custom.profile_prompt(), inner_width, theme);
+    let extra_rows = message_lines.len() + prompt_lines.len();
+    let scale = EqScale { min, max, baseline };
+    let metrics = Metrics::new(inner_width, total, scale);
+    let label_rows = if total == 0 { 0 } else { label_rows!(metrics) };
+    let available_rows = usize::from(inner.height).saturating_sub(2 + extra_rows);
     let chart_rows = available_rows.saturating_sub(label_rows);
     lines.extend(prompt_lines);
-    if total > 0 {
-        if chart_rows >= 3 {
-            let (chart_lines, label_lines) = eq_chart_lines(
-                &custom.bands,
-                None,
-                selected,
-                EqScale {
-                    min: info.min,
-                    max: info.max,
-                    baseline: info.baseline,
-                },
-                inner_width,
-                chart_rows,
-                theme,
-            );
-            lines.extend(chart_lines);
-            lines.extend(label_lines);
-        } else if available_rows >= 1 {
-            let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
-            let mut spans = Vec::new();
-            for index in 0..total {
-                let style = if index == selected {
-                    theme.selected()
-                } else {
-                    theme.band(index)
-                };
-                let label = center_eq_text(&(index + 1).to_string(), col_width);
-                spans.push(Span::styled(label, style));
-            }
-            lines.push(Line::from(spans));
-        }
+    if total > 0 && chart_rows >= 3 {
+        let (chart, labels) = call!(eq_chart_lines; &custom.bands; None; selected; scale; inner_width; chart_rows; theme);
+        lines.extend(chart.into_iter().chain(labels));
+    } else if total > 0 && available_rows >= 1 {
+        lines.push(band_row(total, selected, inner_width, theme));
     }
-
     lines.extend(message_lines.iter().cloned());
     lines
 }
-
 pub(super) fn parametric_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
@@ -862,158 +405,67 @@ pub(super) fn parametric_equalizer_lines(
     message_lines: &[Line<'static>],
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let (min, max) = param
-        .info
-        .map_or((-12.0, 12.0), |info| (info.min, info.max));
-    let baseline = param.info.map_or(0.0, |info| info.baseline);
+    let info = param.info;
+    let (min, max) = info.map_or((-12.0, 12.0), |info| (info.min, info.max));
+    let baseline = info.map_or(0.0, |info| info.baseline);
     let inner_width = usize::from(inner.width);
     let total = param.bands.len();
     let selected = param.selected_band().min(total.saturating_sub(1));
-    let prompt = param.profile_prompt();
-    let prompt_lines = prompt
-        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
-        .unwrap_or_default();
-    let prompt_rows = prompt_lines.len();
-    let extra_rows = message_lines.len() + prompt_rows;
+    let prompt_lines = prompt_lines(param.profile_prompt(), inner_width, theme);
+    let extra_rows = message_lines.len() + prompt_lines.len();
     let mut lines = Vec::new();
-    let header = equalizer_header(
-        format!(
-            "{} bands · gain {}..{} dB",
-            total,
-            format_eq_number(min),
-            format_eq_number(max)
-        ),
-        None,
-        param.is_dirty(),
-        inner_width,
-    );
-    lines.push(Line::from(Span::styled(header, theme.muted())));
+    let range = format!("{}..{}", fmt_num(min), fmt_num(max));
+    let title = format!("{total} bands · gain {range} dB");
+    let head = equalizer_header(title, None, param.is_dirty(), inner_width);
+    lines.push(styled_line!(head => theme.muted()));
     lines.extend(prompt_lines);
-
-    if total == 0 {
-        lines.push(Line::from(Span::styled(
-            "No parametric bands",
-            theme.muted(),
-        )));
-    } else {
-        // Header, field grid and messages are always visible; the chart,
-        // labels and selected-band heading use the remaining rows.
-        let fixed_lines = 1 + 2 + extra_rows;
-        let remaining = usize::from(inner.height).saturating_sub(fixed_lines);
+    push_if!(total == 0; lines; styled_line!("No parametric bands" => theme.muted()));
+    if total > 0 {
+        let remaining = usize::from(inner.height).saturating_sub(3 + extra_rows);
         let scale = EqScale { min, max, baseline };
-        let show_response =
-            inner_width >= RESPONSE_CHART_MIN_WIDTH && remaining >= RESPONSE_CHART_MIN_ROWS + 3;
+        let show_response = inner_width >= RESP_MIN_WIDTH && remaining >= RESP_MIN_ROWS + 3;
         if show_response {
-            let chart_rows = (remaining - 3).min(RESPONSE_CHART_MAX_ROWS);
-            let (chart_lines, axis_line, marker_line) = response_chart_lines(
-                &param.bands,
-                selected,
-                scale,
-                inner_width,
-                chart_rows,
-                theme,
-            );
-            lines.extend(chart_lines);
-            lines.push(axis_line);
-            lines.push(marker_line);
+            let chart_rows = (remaining - 3).min(RESP_MAX_ROWS);
+            let (chart, axis, marker) = call!(response_chart_lines; &param.bands; selected; scale; inner_width; chart_rows; theme);
+            lines.extend(chart.into_iter().chain([axis, marker]));
         } else {
-            let metrics = EqChartMetrics::new(inner_width, total, min, max, baseline);
-            let chart_overhead = 1 + metrics.label_rows();
-            let chart_rows = if remaining > chart_overhead {
-                (remaining - chart_overhead).min(8)
-            } else {
-                0
-            };
+            let metrics = Metrics::new(inner_width, total, scale);
+            let chart_overhead = 1 + label_rows!(metrics);
+            let chart_rows = remaining.saturating_sub(chart_overhead).min(8);
             if chart_rows >= 3 {
                 let gains: Vec<f64> = param.bands.iter().map(|band| band.gain).collect();
                 let freqs: Vec<u16> = param.bands.iter().map(|band| band.freq).collect();
-                let (chart_lines, label_lines) = eq_chart_lines(
-                    &gains,
-                    Some(&freqs),
-                    selected,
-                    scale,
-                    inner_width,
-                    chart_rows,
-                    theme,
-                );
-                lines.extend(chart_lines);
-                lines.extend(label_lines);
+                let (chart, labels) = call!(eq_chart_lines; &gains; Some(&freqs); selected; scale; inner_width; chart_rows; theme);
+                lines.extend(chart.into_iter().chain(labels));
             } else if remaining >= 2 {
-                lines.push(compact_param_band_row(total, selected, inner_width, theme));
+                lines.push(band_row(total, selected, inner_width, theme));
             }
         }
-
         if let Some(band) = param.bands.get(selected) {
-            if remaining >= 1 {
-                lines.push(Line::from(vec![
-                    Span::styled("Band ", theme.muted()),
-                    Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
-                    Span::styled(" · ", theme.muted()),
-                    Span::styled(band.kind.as_arg().to_string(), theme.band(selected)),
-                ]));
-            }
-
-            let half = inner_width / 2;
-            let widths = [half, inner_width.saturating_sub(half)];
-            let rows = [
-                [ParametricField::Freq, ParametricField::Gain],
-                [ParametricField::Q, ParametricField::Kind],
-            ];
-            for fields in rows {
-                let mut spans = Vec::new();
-                for (column, field) in fields.iter().enumerate() {
-                    spans.push(parametric_field_cell(
-                        param,
-                        band,
-                        *field,
-                        widths[column],
-                        theme,
-                    ));
-                }
-                lines.push(Line::from(spans));
-            }
+            push_if!(remaining >= 1; lines; styled_line!["Band " => theme.muted(); format!("{}/{}", selected + 1, total) => theme.selected(); " · " => theme.muted(); band.kind.as_arg().to_string() => theme.band(selected)]);
+            let (w0, w1) = (inner_width / 2, inner_width - inner_width / 2);
+            lines.push(Line::from(line_spans![field_cell(param, band, ParametricField::Freq, w0, theme); field_cell(param, band, ParametricField::Gain, w1, theme)]));
+            lines.push(Line::from(line_spans![field_cell(param, band, ParametricField::Q, w0, theme); field_cell(param, band, ParametricField::Kind, w1, theme)]));
         }
     }
-
     lines.extend(message_lines.iter().cloned());
     lines
 }
-
-fn parametric_field_cell(
+fn field_cell(
     param: &ParametricEditor,
     band: &ParametricBand,
     field: ParametricField,
     width: usize,
     theme: &Theme,
 ) -> Span<'static> {
-    let selected = field == param.selected_field();
-    let label = match field {
-        ParametricField::Freq => "Freq",
-        ParametricField::Gain => "Gain",
-        ParametricField::Q => "Q",
-        ParametricField::Kind => "Type",
+    let (label, value) = match field {
+        ParametricField::Freq => ("Freq", format!("{} Hz", band.freq)),
+        ParametricField::Gain => ("Gain", format!("{:+.1} dB", band.gain)),
+        ParametricField::Q => ("Q", format!("{:.2}", band.q)),
+        ParametricField::Kind => ("Type", band.kind.as_arg().to_string()),
     };
-    let value = if selected && param.is_editing() && field != ParametricField::Kind {
-        format!("[{}_]", param.edit_buffer().unwrap_or(""))
-    } else {
-        match field {
-            ParametricField::Freq => format!("{} Hz", band.freq),
-            ParametricField::Gain => format!("{:+.1} dB", band.gain),
-            ParametricField::Q => format!("{:.2}", band.q),
-            ParametricField::Kind => band.kind.as_arg().to_string(),
-        }
-    };
-    let text = format!("{label}: {value}");
-    let truncated: String = text.chars().take(width).collect();
-    let padded = format!("{truncated:<width$}");
-    let style = if selected {
-        theme.selected()
-    } else {
-        theme.band(parametric_field_index(field))
-    };
-    Span::styled(padded, style)
+    styled_span!(pad_truncate(&format!("{label}: {}", if field == param.selected_field() && param.is_editing() && field != ParametricField::Kind { format!("[{}_]", param.edit_buffer().unwrap_or("")) } else { value }), width) => band_style(theme, field as usize, param.selected_field() as usize, false))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

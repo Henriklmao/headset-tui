@@ -1,436 +1,208 @@
-//! Named equalizer profiles stored per device.
-//!
-//! Profiles live in `~/.config/headset-tui/profiles.toml` (or
-//! `profiles.test.toml` in test mode) as nested tables keyed by the device's
-//! canonical `vid:pid` key:
-//!
-//! ```toml
-//! [devices."1038:12ad".profiles.Bass]
-//! kind = "custom"
-//! bands = [4.0, 2.0, 0.0]
-//!
-//! [devices."1038:12ad".profiles.Vocal]
-//! kind = "parametric"
-//! bands = [{ freq = 250, gain = -2.0, q = 1.0, kind = "lowshelf" }]
-//! ```
-//!
-//! Loading is tolerant per profile entry: malformed or invalid profiles are
-//! skipped and reported as warnings while the rest of the file is kept. A
-//! completely unparseable file yields an empty store plus a warning. Saving
-//! writes a temporary file in the same directory and atomically renames it
-//! over the target.
-
-use crate::equalizer::{
-    EqualizerInfo, ParametricBand, validate_equalizer_curve, validate_parametric_bands,
-};
+use crate::equalizer::{self as eq, EqualizerInfo, ParametricBand};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Counter making temporary file names unique within a process.
+macro_rules! fn_table { ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => { $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )* }; }
+macro_rules! bail { ($($cond:expr => $msg:expr);+ $(;)?) => { $(if $cond { return Err($msg); })+ }; }
+macro_rules! skip { ($w:expr; $($msg:expr);+ $(;)?) => {{ $($w.push($msg);)+ continue; }}; }
+macro_rules! skip_entry { ($w:expr; $device:expr; $name:expr; $reason:expr) => { skip!($w; format!("Profiles: skipped {:?}/{:?}: {}", $device, $name, $reason)) }; }
+macro_rules! fail { ($loaded:expr; $($msg:expr);+ $(;)?) => { return LoadedProfiles::invalid($loaded, vec![$($msg),+]) }; }
+macro_rules! table_or { ($w:expr; $v:expr; $msg:expr $(;)?) => { match $v.as_table() { Some(t) => t, None => skip!($w; $msg) } }; }
+macro_rules! struct_lit { ($name:ident; $($field:ident: $value:expr);+ $(;)?) => { $name { $($field: $value),+ } }; }
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Maximum accepted profile name length in characters.
 pub const MAX_PROFILE_NAME_CHARS: usize = 32;
-
-/// One saved equalizer profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "bands", rename_all = "lowercase")]
 pub enum EqProfile {
     Custom(Vec<f64>),
     Parametric(Vec<ParametricBand>),
 }
-
 impl EqProfile {
-    /// Short kind label used in the profile list and messages.
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Custom(_) => "custom",
-            Self::Parametric(_) => "parametric",
-        }
-    }
-
-    /// Number of bands stored in the profile.
-    pub fn band_count(&self) -> usize {
-        match self {
-            Self::Custom(bands) => bands.len(),
-            Self::Parametric(bands) => bands.len(),
-        }
-    }
-
-    /// Compact summary such as `custom · 10 bands`.
-    pub fn summary(&self) -> String {
-        format!("{} · {} bands", self.kind_label(), self.band_count())
+    fn_table! {
+        pub fn kind_label(&self) -> &'static str { match self { Self::Custom(_) => "custom", Self::Parametric(_) => "parametric" } }
+        pub fn band_count(&self) -> usize { match self { Self::Custom(b) => b.len(), Self::Parametric(b) => b.len() } }
+        pub fn summary(&self) -> String { format!("{} · {} bands", self.kind_label(), self.band_count()) }
     }
 }
-
-/// Profiles stored for one device key.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceProfiles {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, EqProfile>,
 }
-
-/// All saved profiles keyed by device (`vid:pid` or `unknown`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EqProfiles {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<String, DeviceProfiles>,
 }
-
 impl EqProfiles {
-    /// Profiles for `device_key`, if the device has any.
-    pub fn profiles_for(&self, device_key: &str) -> Option<&BTreeMap<String, EqProfile>> {
-        self.devices
-            .get(device_key)
-            .map(|device| &device.profiles)
-            .filter(|profiles| !profiles.is_empty())
+    fn_table! {
+        pub fn profiles_for(&self, device_key: &str) -> Option<&BTreeMap<String, EqProfile>> { self.devices.get(device_key).map(|d| &d.profiles).filter(|p| !p.is_empty()) }
+        pub fn get(&self, device_key: &str, name: &str) -> Option<&EqProfile> { self.profiles_for(device_key)?.get(name) }
+        pub fn insert(&mut self, device_key: &str, name: String, profile: EqProfile) { self.devices.entry(device_key.to_string()).or_default().profiles.insert(name, profile); }
+        pub fn count_for(&self, device_key: &str) -> usize { self.profiles_for(device_key).map_or(0, BTreeMap::len) }
     }
-
-    /// Profile named `name` for `device_key`, if present.
-    pub fn get(&self, device_key: &str, name: &str) -> Option<&EqProfile> {
-        self.profiles_for(device_key)?.get(name)
-    }
-
-    /// Insert or replace a profile for `device_key`.
-    pub fn insert(&mut self, device_key: &str, name: String, profile: EqProfile) {
-        self.devices
-            .entry(device_key.to_string())
-            .or_default()
-            .profiles
-            .insert(name, profile);
-    }
-
-    /// Remove a profile for `device_key`, returning it when it existed.
     pub fn remove(&mut self, device_key: &str, name: &str) -> Option<EqProfile> {
-        let removed = self
-            .devices
-            .get_mut(device_key)
-            .and_then(|device| device.profiles.remove(name));
-        let empty = self
-            .devices
-            .get(device_key)
-            .is_some_and(|device| device.profiles.is_empty());
+        let device = self.devices.get_mut(device_key);
+        let removed = device.and_then(|d| d.profiles.remove(name));
+        let device = self.devices.get(device_key);
+        let empty = device.is_some_and(|d| d.profiles.is_empty());
         if empty {
             self.devices.remove(device_key);
         }
         removed
     }
-
-    /// Number of saved profiles for `device_key`.
-    pub fn count_for(&self, device_key: &str) -> usize {
-        self.profiles_for(device_key).map_or(0, BTreeMap::len)
+}
+fn_table! {
+    fn named(name: &str, reason: impl std::fmt::Display) -> String { format!("Profile \"{name}\": {reason}") }
+    fn sanitize(text: &str) -> String { text.escape_debug().to_string() }
+    fn create_new_temp_file(path: &Path) -> io::Result<fs::File> { OpenOptions::new().write(true).create_new(true).open(path) }
+    fn invalid_path_error() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid profiles path") }
+    pub fn validate_profile_name(input: &str) -> Result<String, String> {
+        let name = input.trim();
+        bail!(input.chars().any(char::is_control) => "Profile name cannot contain control characters".to_string());
+        bail!(name.is_empty() => "Profile name cannot be empty".to_string());
+        bail!(name.chars().count() > MAX_PROFILE_NAME_CHARS => format!("Profile name must be at most {MAX_PROFILE_NAME_CHARS} characters"));
+        Ok(name.to_owned())
+    }
+    pub fn validate_custom_profile(name: &str, profile: &EqProfile, info: &EqualizerInfo) -> Result<Vec<f64>, String> {
+        match profile {
+            EqProfile::Custom(b) => eq::validate_equalizer_curve(b, info).map_err(|r| named(name, r)),
+            EqProfile::Parametric(_) => Err(named(name, "saved as parametric, not custom")),
+        }
+    }
+    pub fn validate_parametric_profile(name: &str, profile: &EqProfile, info: Option<&EqualizerInfo>) -> Result<Vec<ParametricBand>, String> {
+        let EqProfile::Parametric(bands) = profile else {
+            return Err(named(name, "saved as custom, not parametric"));
+        };
+        eq::validate_parametric_bands(bands, info).map_err(|r| named(name, r))?;
+        Ok(bands.clone())
     }
 }
-
-/// Trim and validate a profile name.
-///
-/// Names must be non-empty, at most 32 characters after trimming, and contain
-/// no control characters.
-pub fn validate_profile_name(input: &str) -> Result<String, String> {
-    if input.chars().any(char::is_control) {
-        return Err("Profile name cannot contain control characters".to_string());
-    }
-    let name = input.trim();
-    if name.is_empty() {
-        return Err("Profile name cannot be empty".to_string());
-    }
-    if name.chars().count() > MAX_PROFILE_NAME_CHARS {
-        return Err(format!(
-            "Profile name must be at most {MAX_PROFILE_NAME_CHARS} characters"
-        ));
-    }
-    Ok(name.to_string())
+fn validate_band((index, band): (usize, &ParametricBand)) -> Result<(), String> {
+    let n = index + 1;
+    bail!(!band.gain.is_finite() => format!("Band {n}: gain must be a finite number"));
+    bail!(!(20..=20_000).contains(&band.freq) => format!("Band {n}: frequency must be between 20 and 20000 Hz"));
+    bail!(!band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 => format!("Band {n}: Q must be greater than 0 and at most 20"));
+    Ok(())
 }
-
-/// Validate and normalize a custom profile for `info`.
-///
-/// The curve must match the device band count and is snapped/clamped via
-/// [`validate_equalizer_curve`]. Errors name the profile and reason.
-pub fn validate_custom_profile(
-    name: &str,
-    profile: &EqProfile,
-    info: &EqualizerInfo,
-) -> Result<Vec<f64>, String> {
-    match profile {
-        EqProfile::Custom(bands) => validate_equalizer_curve(bands, info)
-            .map_err(|reason| format!("Profile \"{name}\": {reason}")),
-        EqProfile::Parametric(_) => Err(format!(
-            "Profile \"{name}\": saved as parametric, not custom"
-        )),
-    }
-}
-
-/// Validate a parametric profile against the device limits.
-///
-/// Errors name the profile and reason.
-pub fn validate_parametric_profile(
-    name: &str,
-    profile: &EqProfile,
-    info: Option<&EqualizerInfo>,
-) -> Result<Vec<ParametricBand>, String> {
-    match profile {
-        EqProfile::Parametric(bands) => validate_parametric_bands(bands, info)
-            .map(|()| bands.clone())
-            .map_err(|reason| format!("Profile \"{name}\": {reason}")),
-        EqProfile::Custom(_) => Err(format!(
-            "Profile \"{name}\": saved as custom, not parametric"
-        )),
-    }
-}
-
 fn validate_profile_shape(profile: &EqProfile) -> Result<(), String> {
     match profile {
         EqProfile::Custom(bands) => {
-            if bands.is_empty() {
-                return Err("custom profile needs at least one band".to_string());
-            }
-            if bands.iter().any(|value| !value.is_finite()) {
-                return Err("equalizer gains must be finite numbers".to_string());
-            }
-            Ok(())
+            bail!(bands.is_empty() => "custom profile needs at least one band".to_string());
+            bail!(bands.iter().any(|v| !v.is_finite()) => "equalizer gains must be finite numbers".to_string());
         }
         EqProfile::Parametric(bands) => {
-            if bands.is_empty() {
-                return Err("parametric profile needs at least one band".to_string());
-            }
-            if bands.len() > 16 {
-                return Err(format!(
-                    "parametric profile supports at most 16 bands, got {}",
-                    bands.len()
-                ));
-            }
-            for (index, band) in bands.iter().enumerate() {
-                let number = index + 1;
-                if !band.gain.is_finite() {
-                    return Err(format!("Band {number}: gain must be a finite number"));
-                }
-                if !(20..=20_000).contains(&band.freq) {
-                    return Err(format!(
-                        "Band {number}: frequency must be between 20 and 20000 Hz"
-                    ));
-                }
-                if !band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 {
-                    return Err(format!(
-                        "Band {number}: Q must be greater than 0 and at most 20"
-                    ));
-                }
-            }
-            Ok(())
+            bail!(bands.is_empty() => "parametric profile needs at least one band".to_string());
+            bail!(bands.len() > 16 => format!("parametric profile supports at most 16 bands, got {}", bands.len()));
+            bands.iter().enumerate().try_for_each(validate_band)?;
         }
     }
+    Ok(())
 }
-
-/// Result of loading the profiles file, including whether it is safe to write.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProfiles {
     pub profiles: EqProfiles,
     pub warnings: Vec<String>,
-    /// `true` only when the file is missing or was read and parsed cleanly.
     pub writable: bool,
 }
-
 impl LoadedProfiles {
-    fn clean(profiles: EqProfiles) -> Self {
-        Self {
-            profiles,
-            warnings: Vec::new(),
-            writable: true,
-        }
-    }
-
-    fn invalid(profiles: EqProfiles, warnings: Vec<String>) -> Self {
-        Self {
-            profiles,
-            writable: warnings.is_empty(),
-            warnings,
-        }
+    fn_table! {
+        fn clean(profiles: EqProfiles) -> Self { struct_lit!(LoadedProfiles; profiles: profiles; warnings: Vec::new(); writable: true) }
+        fn invalid(profiles: EqProfiles, warnings: Vec<String>) -> Self { struct_lit!(LoadedProfiles; profiles: profiles; writable: warnings.is_empty(); warnings: warnings) }
     }
 }
-
-/// Load profiles from `path`, tolerating missing, corrupt and invalid entries.
-///
-/// Returns the valid profiles, one warning per skipped entry or file problem,
-/// and whether the file is safe to overwrite. A missing or empty file produces
-/// an empty store without warnings and remains writable; any warning marks
-/// the load non-writable so existing user data is never discarded.
 pub fn load(path: &Path) -> LoadedProfiles {
     match fs::read_to_string(path) {
         Ok(content) => parse(&content),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            LoadedProfiles::clean(EqProfiles::default())
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LoadedProfiles::clean(Default::default()),
         Err(err) => {
+            let target = sanitize(&path.display().to_string());
             let detail = sanitize(&err.to_string());
-            LoadedProfiles::invalid(
-                EqProfiles::default(),
-                vec![format!(
-                    "Could not read profiles {}: {detail}",
-                    sanitize(&path.display().to_string())
-                )],
-            )
+            fail!(EqProfiles::default(); format!("Could not read profiles {target}: {detail}"));
         }
     }
 }
-
-fn sanitize(text: &str) -> String {
-    text.escape_debug().to_string()
-}
-
-/// Parse profile TOML text tolerantly, one profile entry at a time.
 pub fn parse(content: &str) -> LoadedProfiles {
     if content.trim().is_empty() {
         return LoadedProfiles::clean(EqProfiles::default());
     }
-
     let mut loaded = EqProfiles::default();
     let mut warnings = Vec::new();
-    let table: toml::Table = match content.parse() {
+    let parsed = content.parse::<toml::Table>();
+    let table = match parsed.map_err(|e| sanitize(&e.to_string())) {
         Ok(table) => table,
-        Err(err) => {
-            warnings.push(format!(
-                "Could not parse profiles file: {}",
-                sanitize(&err.to_string())
-            ));
-            return LoadedProfiles::invalid(loaded, warnings);
-        }
+        Err(detail) => fail!(loaded; format!("Could not parse profiles file: {detail}")),
     };
-
-    let Some(devices_value) = table.get("devices") else {
-        warnings.push("Profiles: missing 'devices' table; skipped".to_string());
-        return LoadedProfiles::invalid(loaded, warnings);
+    let Some(devices) = table.get("devices") else {
+        fail!(loaded; "Profiles: missing 'devices' table; skipped".to_string());
     };
-    let Some(devices) = devices_value.as_table() else {
-        warnings.push("Profiles: 'devices' must be a table; skipped".to_string());
-        return LoadedProfiles::invalid(loaded, warnings);
+    let Some(devices) = devices.as_table() else {
+        fail!(loaded; "Profiles: 'devices' must be a table; skipped".to_string());
     };
-
     for (device_key, device_value) in devices {
-        let Some(device_table) = device_value.as_table() else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} must be a table; skipped"
-            ));
-            continue;
-        };
+        let device_table = table_or!(warnings; device_value; format!("Profiles: device {device_key:?} must be a table; skipped"));
         let Some(profiles_value) = device_table.get("profiles") else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} has no profiles table; skipped"
-            ));
-            continue;
+            skip!(warnings; format!("Profiles: device {device_key:?} has no profiles table; skipped"));
         };
-        let Some(profile_table) = profiles_value.as_table() else {
-            warnings.push(format!(
-                "Profiles: device {device_key:?} profiles must be a table; skipped"
-            ));
-            continue;
-        };
-
+        let profile_table = table_or!(warnings; profiles_value; format!("Profiles: device {device_key:?} profiles must be a table; skipped"));
         for (name, value) in profile_table {
             let normalized = match validate_profile_name(name) {
                 Ok(normalized) => normalized,
-                Err(reason) => {
-                    warnings.push(format!(
-                        "Profiles: skipped {device_key:?}/{name:?}: {reason}"
-                    ));
-                    continue;
-                }
+                Err(reason) => skip_entry!(warnings; device_key; name; reason),
             };
             if normalized != *name {
-                warnings.push(format!(
-                    "Profiles: skipped {device_key:?}/{name:?}: profile name has surrounding whitespace"
-                ));
-                continue;
+                skip_entry!(warnings; device_key; name; "profile name has surrounding whitespace");
             }
             let profile = match value.clone().try_into::<EqProfile>() {
                 Ok(profile) => profile,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Profiles: skipped {device_key:?}/{name:?}: {}",
-                        sanitize(&err.to_string())
-                    ));
-                    continue;
-                }
+                Err(err) => skip_entry!(warnings; device_key; name; sanitize(&err.to_string())),
             };
             if let Err(reason) = validate_profile_shape(&profile) {
-                warnings.push(format!(
-                    "Profiles: skipped {device_key:?}/{name:?}: {reason}"
-                ));
-                continue;
+                skip_entry!(warnings; device_key; name; reason);
             }
             loaded.insert(device_key, name.clone(), profile);
         }
     }
-
     LoadedProfiles::invalid(loaded, warnings)
 }
-
 fn temp_path_for(parent: &Path, file_name: &std::ffi::OsStr, counter: u64) -> PathBuf {
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(file_name);
     temp_name.push(format!(".tmp.{}.{counter}", std::process::id()));
     parent.join(temp_name)
 }
-
-fn create_new_temp_file(path: &Path) -> io::Result<fs::File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-/// Atomically write profiles to `path`, creating parent directories.
-///
-/// The content is written to a fresh temporary file in the same directory
-/// (created with `create_new`, never following or truncating a pre-existing
-/// path), synced, and renamed over the target. On failure only the temporary
-/// file created by this call is removed and any existing target is left
-/// untouched.
 pub fn save_to_path(path: &Path, profiles: &EqProfiles) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    parent.iter().try_for_each(fs::create_dir_all)?;
     let content = toml::to_string_pretty(profiles).map_err(io::Error::other)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid profiles path"))?;
-
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = path.file_name() else {
+        return Err(invalid_path_error());
+    };
     let mut attempts = 0u64;
     let (temp_path, mut file) = loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = temp_path_for(parent, file_name, counter);
         match create_new_temp_file(&candidate) {
             Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
-                attempts += 1;
-                continue;
-            }
-            Err(err) => return Err(err),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => attempts += 1,
+            Err(e) => return Err(e),
         }
     };
-
-    let result = (|| -> io::Result<()> {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)
-    })();
-
+    let result = file.write_all(content.as_bytes());
+    let result = result.and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp_path, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
     result
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

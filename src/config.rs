@@ -1,5 +1,3 @@
-//! Configuration and file locations.
-
 use crate::cli::Mode;
 use crate::headset::{DeviceId, SIDETONE_MAX};
 use crate::keybinding::{KeyBinding, SpecialKey};
@@ -8,398 +6,180 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-
-/// Keybindings.
-#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
-pub struct KeyConfig {
-    pub dec1: KeyBinding,
-    pub dec10: KeyBinding,
-    pub inc1: KeyBinding,
-    pub inc10: KeyBinding,
-    pub full: KeyBinding,
-    pub none: KeyBinding,
-    pub quit: KeyBinding,
-    pub config: KeyBinding,
-    pub device: KeyBinding,
-    pub device_select: KeyBinding,
-    pub verbose: KeyBinding,
-    pub help: KeyBinding,
-}
-
-/// Raw keybindings used to fill missing fields from defaults.
-#[derive(Deserialize)]
-struct RawKeyConfig {
-    dec1: Option<KeyBinding>,
-    dec10: Option<KeyBinding>,
-    inc1: Option<KeyBinding>,
-    inc10: Option<KeyBinding>,
-    full: Option<KeyBinding>,
-    none: Option<KeyBinding>,
-    quit: Option<KeyBinding>,
-    config: Option<KeyBinding>,
-    device: Option<KeyBinding>,
-    device_select: Option<KeyBinding>,
-    verbose: Option<KeyBinding>,
-    help: Option<KeyBinding>,
-}
-
-impl<'de> Deserialize<'de> for KeyConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = RawKeyConfig::deserialize(deserializer)?;
-        let defaults = KeyConfig::default();
-        let mut keys = KeyConfig {
-            dec1: raw.dec1.unwrap_or(defaults.dec1),
-            dec10: raw.dec10.unwrap_or(defaults.dec10),
-            inc1: raw.inc1.unwrap_or(defaults.inc1),
-            inc10: raw.inc10.unwrap_or(defaults.inc10),
-            full: raw.full.unwrap_or(defaults.full),
-            none: raw.none.unwrap_or(defaults.none),
-            quit: raw.quit.unwrap_or(defaults.quit),
-            config: raw.config.unwrap_or(defaults.config),
-            device: raw.device.unwrap_or(defaults.device),
-            device_select: raw.device_select.unwrap_or(defaults.device_select),
-            verbose: raw.verbose.unwrap_or(defaults.verbose),
-            help: raw.help.unwrap_or(defaults.help),
-        };
-
-        if raw.device_select.is_none() {
-            keys.device_select = default_device_select(&keys, defaults.device_select);
+macro_rules! key_config {
+    (
+        fields { $($field:ident: $variant:ident, $name:literal, $label:literal, $default:literal;)+ }
+        enum [$($ordered:ident),+ $(,)?]
+    ) => {
+        #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+        pub struct KeyConfig { $(pub $field: KeyBinding,)+ }
+        #[derive(Deserialize)]
+        struct RawKeyConfig { $($field: Option<KeyBinding>,)+ }
+        impl Default for KeyConfig {
+            fn default() -> Self { Self { $($field: KeyBinding::Char($default),)+ } }
         }
-
-        Ok(keys)
-    }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum KeyField { $($ordered,)+ }
+        impl KeyField {
+            pub const ALL: [KeyField; 12] = [$(KeyField::$ordered),+];
+            pub fn label(self) -> &'static str { match self { $(Self::$variant => $label,)+ } }
+            pub fn name(self) -> &'static str { match self { $(Self::$variant => $name,)+ } }
+            pub fn get(self, keys: &KeyConfig) -> KeyBinding { match self { $(Self::$variant => keys.$field,)+ } }
+            pub fn set(self, keys: &mut KeyConfig, value: KeyBinding) { match self { $(Self::$variant => keys.$field = value,)+ } }
+        }
+        impl<'de> Deserialize<'de> for KeyConfig {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = RawKeyConfig::deserialize(deserializer)?;
+                let defaults = KeyConfig::default();
+                let mut keys = KeyConfig { $($field: raw.$field.unwrap_or(defaults.$field),)+ };
+                if raw.device_select.is_none() {
+                    keys.device_select = default_device_select(&keys, defaults.device_select);
+                }
+                Ok(keys)
+            }
+        }
+    };
 }
-
-/// Choose the default `device_select` binding without shadowing an existing
-/// legacy binding.
+key_config! {
+    fields {
+        dec1: Dec1, "dec1", "Decrease sidetone by 1", 'a';
+        dec10: Dec10, "dec10", "Decrease sidetone by 10", 's';
+        inc1: Inc1, "inc1", "Increase sidetone by 1", 'd';
+        inc10: Inc10, "inc10", "Increase sidetone by 10", 'w';
+        full: Full, "full", "Set sidetone to full (128)", 'f';
+        none: None, "none", "Set sidetone to none (0)", 'e';
+        quit: Quit, "quit", "Quit the application", 'q';
+        config: Config, "config", "Open configuration menu", 'c';
+        device: Device, "device", "Open device controls", 'm';
+        device_select: DeviceSelect, "device_select", "Select headset", 'p';
+        verbose: Verbose, "verbose", "Toggle verbose mode", 'v';
+        help: Help, "help", "Show key help", '?';
+    }
+    enum [Dec1, Dec10, Inc1, Inc10, Full, None, Config, Device, DeviceSelect, Verbose, Help, Quit]
+}
 fn default_device_select(keys: &KeyConfig, preferred: KeyBinding) -> KeyBinding {
     let used = |candidate: KeyBinding| {
         let candidate = candidate.normalised();
-        KeyField::ALL
-            .into_iter()
-            .filter(|field| *field != KeyField::DeviceSelect)
-            .any(|field| field.get(keys).normalised() == candidate)
+        KeyField::ALL.iter().any(|field| {
+            *field != KeyField::DeviceSelect && field.get(keys).normalised() == candidate
+        })
     };
-
     let preferred = preferred.normalised();
-    if !is_reserved_binding(preferred) && !used(preferred) {
-        return preferred;
-    }
-
-    for byte in b'a'..=b'z' {
-        let candidate = KeyBinding::Char(char::from(byte));
-        if !is_reserved_binding(candidate) && !used(candidate) {
-            return candidate;
-        }
-    }
-
-    preferred
+    std::iter::once(preferred)
+        .chain((b'a'..=b'z').map(|byte| KeyBinding::Char(char::from(byte))))
+        .find(|&candidate| !is_reserved_binding(candidate) && !used(candidate))
+        .unwrap_or(preferred)
 }
-
-impl Default for KeyConfig {
-    fn default() -> Self {
-        Self {
-            dec1: KeyBinding::Char('a'),
-            dec10: KeyBinding::Char('s'),
-            inc1: KeyBinding::Char('d'),
-            inc10: KeyBinding::Char('w'),
-            full: KeyBinding::Char('f'),
-            none: KeyBinding::Char('e'),
-            quit: KeyBinding::Char('q'),
-            config: KeyBinding::Char('c'),
-            device: KeyBinding::Char('m'),
-            device_select: KeyBinding::Char('p'),
-            verbose: KeyBinding::Char('v'),
-            help: KeyBinding::Char('?'),
-        }
-    }
-}
-
-/// One configurable keybinding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyField {
-    Dec1,
-    Dec10,
-    Inc1,
-    Inc10,
-    Full,
-    None,
-    Config,
-    Device,
-    DeviceSelect,
-    Verbose,
-    Help,
-    Quit,
-}
-
-impl KeyField {
-    /// Every keybinding, in the order the dialogs list them.
-    pub const ALL: [KeyField; 12] = [
-        KeyField::Dec1,
-        KeyField::Dec10,
-        KeyField::Inc1,
-        KeyField::Inc10,
-        KeyField::Full,
-        KeyField::None,
-        KeyField::Config,
-        KeyField::Device,
-        KeyField::DeviceSelect,
-        KeyField::Verbose,
-        KeyField::Help,
-        KeyField::Quit,
-    ];
-
-    /// Human readable description, matching the key binding dialogs.
-    pub fn label(self) -> &'static str {
-        match self {
-            KeyField::Dec1 => "Decrease sidetone by 1",
-            KeyField::Dec10 => "Decrease sidetone by 10",
-            KeyField::Inc1 => "Increase sidetone by 1",
-            KeyField::Inc10 => "Increase sidetone by 10",
-            KeyField::Full => "Set sidetone to full (128)",
-            KeyField::None => "Set sidetone to none (0)",
-            KeyField::Config => "Open configuration menu",
-            KeyField::Device => "Open device controls",
-            KeyField::DeviceSelect => "Select headset",
-            KeyField::Verbose => "Toggle verbose mode",
-            KeyField::Help => "Show key help",
-            KeyField::Quit => "Quit the application",
-        }
-    }
-
-    /// Name used in the TOML file and in conflict messages.
-    pub fn name(self) -> &'static str {
-        match self {
-            KeyField::Dec1 => "dec1",
-            KeyField::Dec10 => "dec10",
-            KeyField::Inc1 => "inc1",
-            KeyField::Inc10 => "inc10",
-            KeyField::Full => "full",
-            KeyField::None => "none",
-            KeyField::Config => "config",
-            KeyField::Device => "device",
-            KeyField::DeviceSelect => "device_select",
-            KeyField::Verbose => "verbose",
-            KeyField::Help => "help",
-            KeyField::Quit => "quit",
-        }
-    }
-
-    /// The binding currently assigned to this field.
-    pub fn get(self, keys: &KeyConfig) -> KeyBinding {
-        match self {
-            KeyField::Dec1 => keys.dec1,
-            KeyField::Dec10 => keys.dec10,
-            KeyField::Inc1 => keys.inc1,
-            KeyField::Inc10 => keys.inc10,
-            KeyField::Full => keys.full,
-            KeyField::None => keys.none,
-            KeyField::Config => keys.config,
-            KeyField::Device => keys.device,
-            KeyField::DeviceSelect => keys.device_select,
-            KeyField::Verbose => keys.verbose,
-            KeyField::Help => keys.help,
-            KeyField::Quit => keys.quit,
-        }
-    }
-
-    /// Bind `value` to this field.
-    pub fn set(self, keys: &mut KeyConfig, value: KeyBinding) {
-        match self {
-            KeyField::Dec1 => keys.dec1 = value,
-            KeyField::Dec10 => keys.dec10 = value,
-            KeyField::Inc1 => keys.inc1 = value,
-            KeyField::Inc10 => keys.inc10 = value,
-            KeyField::Full => keys.full = value,
-            KeyField::None => keys.none = value,
-            KeyField::Config => keys.config = value,
-            KeyField::Device => keys.device = value,
-            KeyField::DeviceSelect => keys.device_select = value,
-            KeyField::Verbose => keys.verbose = value,
-            KeyField::Help => keys.help = value,
-            KeyField::Quit => keys.quit = value,
-        }
-    }
-}
-
-/// Whether a binding is reserved for a built-in fixed shortcut.
 pub fn is_reserved_binding(binding: KeyBinding) -> bool {
+    use SpecialKey::*;
     match binding.normalised() {
-        KeyBinding::Char(character) => {
-            matches!(character, 'h' | 'j' | 'k' | 'l' | '+' | '-' | '1'..='5')
-        }
-        KeyBinding::Special(key) => matches!(
-            key,
-            SpecialKey::Left
-                | SpecialKey::Right
-                | SpecialKey::Up
-                | SpecialKey::Down
-                | SpecialKey::Esc
-        ),
+        KeyBinding::Char(c) => matches!(c, 'h' | 'j' | 'k' | 'l' | '+' | '-' | '1'..='5'),
+        KeyBinding::Special(key) => matches!(key, Left | Right | Up | Down | Esc),
         KeyBinding::Ctrl(_) => false,
     }
 }
-
-/// Why a key cannot be assigned to a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyConflict {
-    /// The binding is reserved for a fixed shortcut.
-    Reserved { field: KeyField, key: KeyBinding },
-    /// Another action already uses the binding.
+    Reserved {
+        field: KeyField,
+        key: KeyBinding,
+    },
     Duplicate {
         field: KeyField,
         key: KeyBinding,
         other: KeyField,
     },
 }
-
 impl fmt::Display for KeyConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            KeyConflict::Reserved { field, key } => {
-                write!(
-                    f,
-                    "{}: '{key}' is reserved for a fixed shortcut",
-                    field.name()
-                )
-            }
-            KeyConflict::Duplicate { field, key, other } => {
-                write!(
-                    f,
-                    "{}: '{key}' is already bound to {}",
-                    field.name(),
-                    other.name()
-                )
-            }
+        let (field, key) = match *self {
+            Self::Reserved { field, key } | Self::Duplicate { field, key, .. } => (field, key),
+        };
+        let name = field.name();
+        if let Self::Duplicate { other, .. } = self {
+            return write!(f, "{name}: '{key}' is already bound to {}", other.name());
         }
+        write!(f, "{name}: '{key}' is reserved for a fixed shortcut")
     }
 }
-
 impl std::error::Error for KeyConflict {}
-
 impl KeyConfig {
-    /// Check whether `key` can be assigned to `field`.
     pub fn binding_available(&self, field: KeyField, key: KeyBinding) -> Result<(), KeyConflict> {
         let key = key.normalised();
-
         if is_reserved_binding(key) {
             return Err(KeyConflict::Reserved { field, key });
         }
-
-        for other in KeyField::ALL {
-            if other != field && other.get(self).normalised() == key {
-                return Err(KeyConflict::Duplicate { field, key, other });
-            }
-        }
-
-        Ok(())
+        KeyField::ALL
+            .into_iter()
+            .find(|&other| other != field && other.get(self).normalised() == key)
+            .map_or(Ok(()), |other| {
+                Err(KeyConflict::Duplicate { field, key, other })
+            })
     }
-
-    /// Assign `key` to `field`, swapping with the field that already uses it.
-    ///
-    /// Returns the field that received the old binding of `field`, if any.
-    /// Reserved bindings are rejected without changing anything; assigning a
-    /// field's own binding is a no-op.
     pub fn assign_or_swap(
         &mut self,
         field: KeyField,
         key: KeyBinding,
     ) -> Result<Option<KeyField>, KeyConflict> {
+        let old = field.get(self).normalised();
         match self.binding_available(field, key) {
+            Ok(()) if old == key.normalised() => Ok(None),
             Ok(()) => {
-                let key = key.normalised();
-                if field.get(self).normalised() == key {
-                    return Ok(None);
-                }
-                field.set(self, key);
+                field.set(self, key.normalised());
                 Ok(None)
             }
-            Err(KeyConflict::Reserved { field, key }) => Err(KeyConflict::Reserved { field, key }),
+            Err(conflict @ KeyConflict::Reserved { .. }) => Err(conflict),
             Err(KeyConflict::Duplicate { field, key, other }) => {
-                let old = field.get(self).normalised();
                 other.set(self, old);
                 field.set(self, key);
                 Ok(Some(other))
             }
         }
     }
-
-    /// The first conflicting binding in the configuration, if any.
     pub fn conflict(&self) -> Option<KeyConflict> {
-        let mut seen: Vec<(KeyBinding, KeyField)> = Vec::new();
-
-        for field in KeyField::ALL {
+        for (index, field) in KeyField::ALL.into_iter().enumerate() {
             let key = field.get(self).normalised();
-
             if is_reserved_binding(key) {
                 return Some(KeyConflict::Reserved { field, key });
             }
-
-            if let Some((_, other)) = seen.iter().find(|(seen_key, _)| *seen_key == key) {
-                return Some(KeyConflict::Duplicate {
-                    field,
-                    key,
-                    other: *other,
-                });
+            let earlier = &KeyField::ALL[..index];
+            if let Some(other) = earlier
+                .iter()
+                .copied()
+                .find(|&o| o.get(self).normalised() == key)
+            {
+                return Some(KeyConflict::Duplicate { field, key, other });
             }
-
-            seen.push((key, field));
         }
-
         None
     }
 }
-
-/// Default sidetone values assigned to the fixed `1`-`5` shortcuts.
 pub const DEFAULT_PRESETS: [u8; 5] = [0, 32, 64, 96, 128];
-
-/// Serde default for [`Config::presets`].
 pub fn default_presets() -> [u8; 5] {
     DEFAULT_PRESETS
 }
-
-/// Message shown when a comma-separated preset list is invalid.
 const INVALID_PRESETS: &str = "Presets must be 5 numbers between 0 and 128";
-
-/// Parse exactly five comma-separated preset values, each 0-128.
 pub fn parse_presets(input: &str) -> Result<[u8; 5], &'static str> {
-    let parts: Vec<&str> = input.split(',').collect();
-
-    if parts.len() != DEFAULT_PRESETS.len() {
-        return Err(INVALID_PRESETS);
-    }
-
-    let mut presets = DEFAULT_PRESETS;
-
-    for (slot, part) in presets.iter_mut().zip(parts) {
-        let trimmed = part.trim();
-
+    let mut presets = [0; 5];
+    let mut parts = input.split(',');
+    for slot in &mut presets {
+        let trimmed = parts.next().ok_or(INVALID_PRESETS)?.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(INVALID_PRESETS);
         }
-
-        match trimmed.parse::<u16>() {
-            Ok(value) if value <= u16::from(SIDETONE_MAX) => *slot = value as u8,
-            _ => return Err(INVALID_PRESETS),
+        let value = trimmed.parse::<u16>().map_err(|_| INVALID_PRESETS)?;
+        if value > u16::from(SIDETONE_MAX) {
+            return Err(INVALID_PRESETS);
         }
+        *slot = value as u8;
     }
-
-    Ok(presets)
+    (parts.next().is_none())
+        .then_some(presets)
+        .ok_or(INVALID_PRESETS)
 }
-
-/// Format presets as a comma-separated list.
 pub fn format_presets(presets: &[u8; 5]) -> String {
-    presets
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+    (*presets).map(|value| value.to_string()).join(",")
 }
-
-/// Persisted configuration.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
@@ -407,11 +187,9 @@ pub struct Config {
     pub default_sidetone: u8,
     #[serde(default = "default_presets")]
     pub presets: [u8; 5],
-    /// Optional headset selected by USB vendor/product ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
 }
-
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -422,174 +200,78 @@ impl Default for Config {
         }
     }
 }
-
-/// Effective device for a run: a `--device` value overrides `config.device`.
 pub fn resolve_device(cli_device: Option<DeviceId>, config: &Config) -> Option<DeviceId> {
     cli_device.or(config.device)
 }
-
-/// `~/.config/headset-tui`.
-pub fn config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".config/headset-tui")
+pub fn resolve_device_for_mode(
+    mode: Mode,
+    cli_device: Option<DeviceId>,
+    config: &Config,
+) -> Option<DeviceId> {
+    if mode.is_test() {
+        cli_device
+    } else {
+        resolve_device(cli_device, config)
+    }
 }
-
-/// `~/.cache`.
-pub fn cache_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".cache")
+macro_rules! paths {
+    ($($builder:ident, $runtime:ident, $parent:ident, $pattern:literal;)+) => {
+        pub fn config_dir() -> PathBuf { dirs::home_dir().unwrap_or_default().join(".config/headset-tui") }
+        pub fn cache_dir() -> PathBuf { dirs::home_dir().unwrap_or_default().join(".cache") }
+        $(pub fn $builder(dir: &Path, mode: Mode) -> PathBuf { dir.join(format!($pattern, mode.suffix())) }
+        pub fn $runtime(mode: Mode) -> PathBuf { $builder(&$parent(), mode) })+
+    };
 }
-
-/// Path builder for a config file inside `dir`.
-pub fn config_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("config{}.toml", mode.suffix()))
+paths! {
+    config_path_in, config_path, config_dir, "config{}.toml";
+    state_path_in, state_path, cache_dir, "headset-tui-sidetone-state{}";
+    level_path_in, level_path, cache_dir, "headset-tui-sidetone-level{}";
+    lights_state_path_in, lights_state_path, cache_dir, "headset-tui-lights-state{}";
+    device_state_path_in, device_state_path, cache_dir, "headset-tui-device-state{}";
+    profiles_path_in, profiles_path, config_dir, "profiles{}.toml";
 }
-
-/// Path builder for a sidetone state file inside `dir`.
-pub fn state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-sidetone-state{}", mode.suffix()))
-}
-
-/// Path builder for the last-set sidetone level inside `dir`.
-pub fn level_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-sidetone-level{}", mode.suffix()))
-}
-
-/// Legacy file path builder for the remembered lights state.
-///
-/// Only used as a read-only fallback; new writes go into the per-device state
-/// file from [`device_state_path_in`].
-pub fn lights_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-lights-state{}", mode.suffix()))
-}
-
-/// Path builder for the per-device state cache inside `dir`.
-pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-device-state{}", mode.suffix()))
-}
-
-/// Path builder for the named equalizer profiles file inside `dir`.
-pub fn profiles_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("profiles{}.toml", mode.suffix()))
-}
-
-/// Config file used at runtime.
-///
-/// Test mode uses `config.test.toml`, so `--config --test` never touches the
-/// real configuration.
-pub fn config_path(mode: Mode) -> PathBuf {
-    config_path_in(&config_dir(), mode)
-}
-
-/// Named equalizer profiles file used at runtime.
-///
-/// Test mode uses `profiles.test.toml`, mirroring [`config_path`].
-pub fn profiles_path(mode: Mode) -> PathBuf {
-    profiles_path_in(&config_dir(), mode)
-}
-
-/// Sidetone toggle state file used at runtime.
-pub fn state_path(mode: Mode) -> PathBuf {
-    state_path_in(&cache_dir(), mode)
-}
-
-/// File that remembers the sidetone level this app set last.
-pub fn level_path(mode: Mode) -> PathBuf {
-    level_path_in(&cache_dir(), mode)
-}
-
-/// Legacy file that remembered whether the headset lights were last set on.
-///
-/// Only read as a fallback when migrating to the per-device cache; new writes
-/// store `lights_on` in [`device_state_path`].
-pub fn lights_state_path(mode: Mode) -> PathBuf {
-    lights_state_path_in(&cache_dir(), mode)
-}
-
-/// Cache file for per-device values (volume, ANC, equalizer preset, lights).
-pub fn device_state_path(mode: Mode) -> PathBuf {
-    device_state_path_in(&cache_dir(), mode)
-}
-
-/// Load the configuration, creating it with defaults when it does not exist.
 pub fn load(mode: Mode) -> Config {
     load_or_create(&config_path(mode))
 }
-
-/// Load a config file, creating it with defaults when it does not exist yet.
-///
-/// An existing but unreadable config is left untouched and defaults are used
-/// for this run, so a typo never destroys the user's bindings.
 pub fn load_or_create(path: &Path) -> Config {
     if path.exists() {
         return read(path).unwrap_or_default();
     }
-
-    let config = Config::default();
-    let _ = save_to_path(path, &config);
-    config
+    let _ = save_to_path(path, &Config::default());
+    Config::default()
 }
-
-/// Read a config file, or `None` when it is missing or invalid.
 pub fn read(path: &Path) -> Option<Config> {
-    let content = fs::read_to_string(path).ok()?;
-    toml::from_str(&content).ok()
+    toml::from_str(&fs::read_to_string(path).ok()?).ok()
 }
-
-/// Write a config file, creating its directory when missing.
 pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
     let content = toml::to_string_pretty(config).map_err(io::Error::other)?;
-
-    fs::write(path, content)
+    crate::atomic_file::write_atomic(path, content.as_bytes())
 }
-
-/// Update the selected device in `path`, preserving every other setting.
-///
-/// Returns the config to use for the current session and an optional error
-/// message when persistence failed. An existing config that cannot be read or
-/// parsed is left untouched, so a malformed file is never overwritten with
-/// defaults; the session falls back to defaults in that case. A missing file
-/// is created with defaults plus the selected device. When only saving fails,
-/// the session keeps the already loaded settings (such as `default_sidetone`)
-/// instead of dropping them.
 pub fn persist_device_selection(path: &Path, device: DeviceId) -> (Config, Option<String>) {
-    let mut config = if path.exists() {
-        match read(path) {
-            Some(config) => config,
-            None => {
-                let message = format!(
-                    "Could not read configuration {}: file is unreadable or invalid; left untouched",
-                    path.display()
-                );
-                let fallback = Config {
-                    device: Some(device),
-                    ..Config::default()
-                };
-                return (fallback, Some(message));
-            }
-        }
-    } else {
+    let mut config = if !path.exists() {
         Config::default()
+    } else if let Some(config) = read(path) {
+        config
+    } else {
+        let fallback = Config {
+            device: Some(device),
+            ..Config::default()
+        };
+        let message = format!(
+            "Could not read configuration {}: file is unreadable or invalid; left untouched",
+            path.display()
+        );
+        return (fallback, Some(message));
     };
-
     config.device = Some(device);
     match save_to_path(path, &config) {
         Ok(()) => (config, None),
-        Err(err) => (
-            config,
-            Some(format!(
-                "Could not save configuration {}: {err}",
-                path.display()
-            )),
-        ),
+        Err(err) => {
+            let message = format!("Could not save configuration {}: {err}", path.display());
+            (config, Some(message))
+        }
     }
 }
-
-/// Interactively edit the configuration for `mode`.
 pub fn interactive_config(
     mode: Mode,
     input: &mut impl BufRead,
@@ -597,106 +279,65 @@ pub fn interactive_config(
 ) -> io::Result<()> {
     interactive_config_at(&config_path(mode), input, output)
 }
-
-/// Interactively edit the configuration stored at `path`.
-///
-/// Reads answers line by line, so the whole dialog can be exercised in tests.
-/// End of input discards the changes instead of looping forever.
+macro_rules! prompt {
+    ($output:expr => $($arg:tt)*) => {{
+        write!($output, $($arg)*)?;
+        $output.flush()
+    }};
+}
+macro_rules! next_line_or_discard {
+    ($input:expr, $output:expr, $line:ident, $message:literal) => {
+        let Some($line) = read_line($input)? else {
+            writeln!($output, $message)?;
+            return Ok(());
+        };
+    };
+}
 pub fn interactive_config_at(
     path: &Path,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let mut config = read(path).unwrap_or_default();
-
     writeln!(output, "\n=== Headset Control Configuration ===\n")?;
-
     loop {
-        write!(
-            output,
-            "Default sidetone level (0-128): [{}] ",
-            config.default_sidetone
-        )?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "\nInput closed, changes discarded")?;
-            return Ok(());
-        };
-
+        prompt!(output => "Default sidetone level (0-128): [{}] ", config.default_sidetone)?;
+        next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-
         match trimmed.parse::<u8>() {
             Ok(level) if level <= SIDETONE_MAX => {
                 config.default_sidetone = level;
                 break;
             }
             Ok(_) => writeln!(output, "Please enter a value between 0 and 128")?,
+            Err(_) if trimmed.is_empty() => break,
             Err(_) => writeln!(output, "Invalid input")?,
         }
     }
-
     loop {
-        write!(
-            output,
-            "Sidetone presets (1-5): [{}] ",
-            format_presets(&config.presets)
-        )?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "\nInput closed, changes discarded")?;
-            return Ok(());
-        };
-
+        prompt!(output => "Sidetone presets (1-5): [{}] ", format_presets(&config.presets))?;
+        next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-
         match parse_presets(trimmed) {
             Ok(presets) => {
                 config.presets = presets;
                 break;
             }
+            Err(_) if trimmed.is_empty() => break,
             Err(message) => writeln!(output, "{message}")?,
         }
     }
-
     writeln!(output, "\n=== Key Bindings ===\n")?;
-
     loop {
         for field in KeyField::ALL {
-            write!(
-                output,
-                "{} ({}): [{}] ",
-                field.label(),
-                field.name(),
-                field.get(&config.keys)
-            )?;
-            output.flush()?;
-
+            prompt!(output => "{} ({}): [{}] ", field.label(), field.name(), field.get(&config.keys))?;
             loop {
-                let Some(line) = read_line(input)? else {
-                    writeln!(output, "\nInput closed, changes discarded")?;
-                    return Ok(());
-                };
-
+                next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
                 let raw = line.trim_end_matches(['\r', '\n']);
-                let binding_text = if raw == " " {
-                    Some("space")
-                } else {
-                    let trimmed = raw.trim();
-                    (!trimmed.is_empty()).then_some(trimmed)
-                };
-
-                let Some(text) = binding_text else {
+                let text = if raw == " " { "space" } else { raw.trim() };
+                if text.is_empty() {
                     break;
-                };
-
+                }
                 match text.parse::<KeyBinding>() {
                     Ok(binding) => {
                         field.set(&mut config.keys, binding);
@@ -704,19 +345,11 @@ pub fn interactive_config_at(
                     }
                     Err(err) => {
                         writeln!(output, "{err}")?;
-                        write!(
-                            output,
-                            "{} ({}): [{}] ",
-                            field.label(),
-                            field.name(),
-                            field.get(&config.keys)
-                        )?;
-                        output.flush()?;
+                        prompt!(output => "{} ({}): [{}] ", field.label(), field.name(), field.get(&config.keys))?;
                     }
                 }
             }
         }
-
         match config.keys.conflict() {
             Some(conflict) => {
                 writeln!(output, "\nInvalid keybindings: {conflict}")?;
@@ -728,44 +361,25 @@ pub fn interactive_config_at(
             None => break,
         }
     }
-
     writeln!(output, "\nSave changes? (w - write, esc - discard)")?;
-
     loop {
-        write!(output, "> ")?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "Changes discarded")?;
-            return Ok(());
-        };
-
+        prompt!(output => "> ")?;
+        next_line_or_discard!(input, output, line, "Changes discarded");
         match line.trim().to_lowercase().as_str() {
             "w" => {
                 save_to_path(path, &config)?;
                 writeln!(output, "Configuration saved to {}", path.display())?;
-                return Ok(());
             }
-            "" | "esc" => {
-                writeln!(output, "Changes discarded")?;
-                return Ok(());
-            }
-            _ => {}
+            "" | "esc" => writeln!(output, "Changes discarded")?,
+            _ => continue,
         }
+        return Ok(());
     }
 }
-
-/// Read one line; `None` signals end of input.
 fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut line = String::new();
-
-    if input.read_line(&mut line)? == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(line))
-    }
+    Ok((input.read_line(&mut line)? > 0).then_some(line))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1446,6 +1060,26 @@ quit = \"r\"
     }
 
     #[test]
+    fn test_mode_ignores_configured_device_unless_cli_device_is_given() {
+        let config_device = DeviceId::new(0x1038, 0x12ad);
+        let cli_device = DeviceId::new(0xf00b, 0xa00c);
+        let config = Config {
+            device: Some(config_device),
+            ..Config::default()
+        };
+
+        assert_eq!(
+            resolve_device_for_mode(Mode::Normal, None, &config),
+            Some(config_device)
+        );
+        assert_eq!(resolve_device_for_mode(Mode::Test, None, &config), None);
+        assert_eq!(
+            resolve_device_for_mode(Mode::Test, Some(cli_device), &config),
+            Some(cli_device)
+        );
+    }
+
+    #[test]
     fn old_config_without_presets_uses_default_presets() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1746,6 +1380,24 @@ quit = \"r\"
         save_to_path(&path, &config).unwrap();
 
         assert_eq!(read(&path), Some(config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_a_symlink_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        let path = dir.path().join("config.toml");
+        fs::write(&victim, "victim").unwrap();
+        symlink(&victim, &path).unwrap();
+
+        save_to_path(&path, &Config::default()).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(read(&path), Some(Config::default()));
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
     }
 
     // --------------------------------------------------------- load_or_create

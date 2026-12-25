@@ -1,220 +1,145 @@
-//! Command line parsing.
-
 use crate::headset::{DeviceId, SIDETONE_MAX};
-use std::fmt;
-
-/// Runtime mode.
-///
-/// `Test` keeps every side effect away from a real setup: it uses
-/// HeadsetControl's simulated device, a separate config file and a separate
-/// sidetone state file, so any feature can be tried without hardware and
-/// without touching the user's real configuration.
+use std::{collections::HashSet, fmt, iter::Peekable};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Test,
 }
-
 impl Mode {
-    /// Suffix appended to config and state files in test mode.
     pub fn suffix(self) -> &'static str {
-        match self {
-            Mode::Normal => "",
-            Mode::Test => ".test",
-        }
+        if self.is_test() { ".test" } else { "" }
     }
-
     pub fn is_test(self) -> bool {
         self == Mode::Test
     }
 }
-
-/// What the user asked the binary to do.
+#[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Tui,
-    WaybarStatus,
-    ToggleSidetone,
-    Increase(u8),
-    Decrease(u8),
-    SetSidetone(u8),
-    EqProfile(String),
-    ListEqProfiles,
-    Config,
-    InstallWaybarConfig,
-    Help,
-}
-
+pub enum Command { Tui, WaybarStatus, ToggleSidetone, Increase(u8), Decrease(u8), SetSidetone(u8), EqProfile(String), ListEqProfiles, Config, InstallWaybarConfig, Help }
+#[rustfmt::skip]
 impl Command {
-    /// The flag that selects this command, if it has one (`Tui` is the default).
     pub fn flag(&self) -> Option<&'static str> {
         match self {
-            Command::Tui => None,
-            Command::WaybarStatus => Some("--waybar-status"),
-            Command::ToggleSidetone => Some("--toggle-sidetone"),
-            Command::Increase(_) => Some("--increase"),
-            Command::Decrease(_) => Some("--decrease"),
-            Command::SetSidetone(_) => Some("--set-sidetone"),
-            Command::EqProfile(_) => Some("--eq-profile"),
-            Command::ListEqProfiles => Some("--list-eq-profiles"),
-            Command::Config => Some("--config"),
-            Command::InstallWaybarConfig => Some("--install-waybar-config"),
-            Command::Help => Some("--help"),
+            Self::Tui => None, Self::WaybarStatus => Some("--waybar-status"), Self::ToggleSidetone => Some("--toggle-sidetone"),
+            Self::Increase(_) => Some("--increase"), Self::Decrease(_) => Some("--decrease"), Self::SetSidetone(_) => Some("--set-sidetone"),
+            Self::EqProfile(_) => Some("--eq-profile"), Self::ListEqProfiles => Some("--list-eq-profiles"), Self::Config => Some("--config"),
+            Self::InstallWaybarConfig => Some("--install-waybar-config"), Self::Help => Some("--help"),
         }
     }
 }
-
-/// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub mode: Mode,
     pub command: Command,
     pub device: Option<DeviceId>,
 }
-
-/// Why a command line could not be parsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseError {
-    /// An argument that this binary does not know.
-    UnknownArgument(String),
-    /// More than one command was requested (e.g. `--config --waybar-status`).
-    ConflictingCommands(Vec<&'static str>),
-    /// A command that requires a value was given without one.
-    MissingValue(&'static str),
-    /// A command value was not a number in the allowed range.
-    InvalidValue {
-        flag: &'static str,
-        value: String,
-        min: u8,
-        max: u8,
-    },
-    /// A device ID was not a valid hex `VID:PID` pair.
-    InvalidDevice(String),
-    /// An equalizer profile name was empty, too long or contained controls.
-    InvalidProfileName {
-        flag: &'static str,
-        value: String,
-        reason: String,
-    },
-    /// Two different device IDs were requested.
+macro_rules! parse_errors {
+    ($($variant:ident $(($type:ty))? $( { $($field:ident: $field_ty:ty),+ $(,)? } )?),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum ParseError { $($variant $(($type))? $( { $($field: $field_ty),+ } )?),+ }
+    };
+}
+parse_errors! {
+    UnknownArgument(String), ConflictingCommands(Vec<&'static str>), MissingValue(&'static str),
+    InvalidValue { flag: &'static str, value: String, min: u8, max: u8 },
+    InvalidDevice(String), InvalidProfileName { flag: &'static str, value: String, reason: String },
     ConflictingDevices { first: DeviceId, second: DeviceId },
 }
-
+macro_rules! arms {
+    ($value:expr => { $($pattern:pat => $arm:expr),+ $(,)? }) => {
+        match $value { $($pattern => $arm,)+ }
+    };
+}
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ParseError::UnknownArgument(argument) => {
-                write!(f, "unknown argument '{argument}'")
-            }
-            ParseError::ConflictingCommands(flags) => {
-                write!(f, "conflicting commands: {}", flags.join(", "))
-            }
-            ParseError::MissingValue(flag) => write!(f, "missing value for {flag}"),
-            ParseError::InvalidValue {
-                flag,
-                value,
-                min,
-                max,
-            } => write!(
-                f,
-                "invalid value '{value}' for {flag}: expected a number between {min} and {max}"
-            ),
-            ParseError::InvalidDevice(value) => write!(
-                f,
-                "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"
-            ),
-            ParseError::InvalidProfileName {
-                flag,
-                value,
-                reason,
-            } => write!(
-                f,
-                "invalid value '{}' for {flag}: {reason}",
-                value.escape_debug()
-            ),
-            ParseError::ConflictingDevices { first, second } => {
-                write!(f, "conflicting --device values: {first}, {second}")
-            }
-        }
+        arms!(self => {
+            Self::UnknownArgument(arg) => write!(f, "unknown argument '{arg}'"),
+            Self::ConflictingCommands(flags) => write!(f, "conflicting commands: {}", flags.join(", ")),
+            Self::MissingValue(flag) => write!(f, "missing value for {flag}"),
+            Self::InvalidValue { flag, value, min, max } => write!(f, "invalid value '{value}' for {flag}: expected a number between {min} and {max}"),
+            Self::InvalidDevice(value) => write!(f, "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"),
+            Self::InvalidProfileName { flag, value, reason } => write!(f, "invalid value '{}' for {flag}: {reason}", value.escape_debug()),
+            Self::ConflictingDevices { first, second } => write!(f, "conflicting --device values: {first}, {second}"),
+        })
     }
 }
-
 impl std::error::Error for ParseError {}
-
-/// Parse a numeric command value, restricted to an inclusive range.
+macro_rules! parse_error {
+    ($variant:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
+        ParseError::$variant { $($field $(: $value)?),+ }
+    };
+}
 fn parse_value(flag: &'static str, value: &str, min: u8, max: u8) -> Result<u8, ParseError> {
-    let numeric = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-
-    if numeric
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
         && let Ok(number) = value.parse::<u16>()
-        && number >= u16::from(min)
-        && number <= u16::from(max)
+        && (u16::from(min)..=u16::from(max)).contains(&number)
     {
         return Ok(number as u8);
     }
-
-    Err(ParseError::InvalidValue {
-        flag,
-        value: value.to_string(),
-        min,
-        max,
-    })
+    Err(parse_error! { InvalidValue { flag, value: value.to_string(), min, max } })
 }
-
-/// Whether a token looks like an option instead of an optional value.
-fn option_like(argument: &str) -> bool {
-    match argument.strip_prefix('-') {
-        Some(rest) => !matches!(rest.chars().next(), Some(character) if character.is_ascii_digit()),
-        None => false,
-    }
+fn option_like(arg: &str) -> bool {
+    arg.starts_with('-') && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
 }
-
-/// Take the next token as a value if it does not look like an option.
-fn take_optional_value<I>(args: &mut std::iter::Peekable<I>) -> Option<String>
-where
-    I: Iterator<Item = String>,
-{
-    if args.peek().is_some_and(|argument| !option_like(argument)) {
-        args.next()
-    } else {
-        None
-    }
+fn take_value(args: &mut Peekable<impl Iterator<Item = String>>) -> Option<String> {
+    args.next_if(|arg| !option_like(arg))
 }
-
+fn command_value(
+    inline: Option<&str>,
+    args: &mut Peekable<impl Iterator<Item = String>>,
+) -> Option<String> {
+    inline.map(str::to_string).or_else(|| take_value(args))
+}
 fn parse_device(value: &str) -> Result<DeviceId, ParseError> {
-    value
-        .parse()
-        .map_err(|_| ParseError::InvalidDevice(value.to_string()))
+    let parsed: Result<DeviceId, _> = value.parse();
+    parsed.map_err(|_| ParseError::InvalidDevice(value.to_string()))
 }
-
 fn parse_profile_name(flag: &'static str, value: &str) -> Result<String, ParseError> {
     crate::eq_profiles::validate_profile_name(value).map_err(|reason| {
-        ParseError::InvalidProfileName {
-            flag,
-            value: value.to_string(),
-            reason,
-        }
+        parse_error! { InvalidProfileName { flag, value: value.to_string(), reason } }
     })
 }
-
 fn set_device(selected: &mut Option<DeviceId>, value: DeviceId) -> Result<(), ParseError> {
-    match *selected {
-        Some(existing) if existing != value => Err(ParseError::ConflictingDevices {
-            first: existing,
-            second: value,
-        }),
-        _ => {
-            *selected = Some(value);
-            Ok(())
+    let first = selected.unwrap_or(value);
+    if first != value {
+        return Err(parse_error! { ConflictingDevices { first, second: value } });
+    }
+    *selected = Some(value);
+    Ok(())
+}
+fn parse_command(
+    arg: &str,
+    args: &mut Peekable<impl Iterator<Item = String>>,
+) -> Result<Command, ParseError> {
+    let (flag, inline) = match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    };
+    let mut num = |flag: &'static str, min: u8, d: Option<u8>| match command_value(inline, args) {
+        Some(value) => parse_value(flag, &value, min, SIDETONE_MAX),
+        None => d.ok_or(ParseError::MissingValue(flag)),
+    };
+    match (flag, inline) {
+        ("--help" | "-h", None) => Ok(Command::Help),
+        ("--config", None) => Ok(Command::Config),
+        ("--install-waybar-config", None) => Ok(Command::InstallWaybarConfig),
+        ("--toggle-sidetone", None) => Ok(Command::ToggleSidetone),
+        ("--waybar-status", None) => Ok(Command::WaybarStatus),
+        ("--list-eq-profiles", None) => Ok(Command::ListEqProfiles),
+        ("--eq-profile", _) => {
+            let value =
+                command_value(inline, args).ok_or(ParseError::MissingValue("--eq-profile"))?;
+            let profile = parse_profile_name("--eq-profile", &value)?;
+            Ok(Command::EqProfile(profile))
         }
+        ("--increase", _) => Ok(Command::Increase(num("--increase", 1, Some(1))?)),
+        ("--decrease", _) => Ok(Command::Decrease(num("--decrease", 1, Some(1))?)),
+        ("--set-sidetone", _) => Ok(Command::SetSidetone(num("--set-sidetone", 0, None)?)),
+        _ => Err(ParseError::UnknownArgument(arg.to_string())),
     }
 }
-
 impl Cli {
-    /// Parse the arguments that follow the binary name.
-    ///
-    /// `--test` and `--device` are modifiers and may appear anywhere; every
-    /// other known flag selects one command.
     pub fn parse<I, S>(args: I) -> Result<Self, ParseError>
     where
         I: IntoIterator<Item = S>,
@@ -223,103 +148,33 @@ impl Cli {
         let mut mode = Mode::Normal;
         let mut device = None;
         let mut commands: Vec<Command> = Vec::new();
-        let mut args = args
-            .into_iter()
-            .map(|argument| argument.as_ref().to_string())
-            .peekable();
-
+        let mut args = args.into_iter().map(|s| s.as_ref().to_owned()).peekable();
         while let Some(argument) = args.next() {
-            let argument = argument.as_str();
-
-            if let Some(value) = argument.strip_prefix("--device=") {
+            let arg = argument.as_str();
+            if arg == "--test" {
+                mode = Mode::Test;
+            } else if let Some(value) = arg.strip_prefix("--device=") {
                 set_device(&mut device, parse_device(value)?)?;
-                continue;
-            }
-
-            if argument == "--device" {
-                let Some(value) = take_optional_value(&mut args) else {
-                    return Err(ParseError::MissingValue("--device"));
-                };
+            } else if arg == "--device" {
+                let value = take_value(&mut args).ok_or(ParseError::MissingValue("--device"))?;
                 set_device(&mut device, parse_device(&value)?)?;
-                continue;
-            }
-
-            let command = if let Some(value) = argument.strip_prefix("--increase=") {
-                Command::Increase(parse_value("--increase", value, 1, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--decrease=") {
-                Command::Decrease(parse_value("--decrease", value, 1, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--set-sidetone=") {
-                Command::SetSidetone(parse_value("--set-sidetone", value, 0, SIDETONE_MAX)?)
-            } else if let Some(value) = argument.strip_prefix("--eq-profile=") {
-                Command::EqProfile(parse_profile_name("--eq-profile", value)?)
             } else {
-                match argument {
-                    "--test" => {
-                        mode = Mode::Test;
-                        continue;
-                    }
-                    "--help" | "-h" => Command::Help,
-                    "--config" => Command::Config,
-                    "--install-waybar-config" => Command::InstallWaybarConfig,
-                    "--toggle-sidetone" => Command::ToggleSidetone,
-                    "--waybar-status" => Command::WaybarStatus,
-                    "--list-eq-profiles" => Command::ListEqProfiles,
-                    "--eq-profile" => {
-                        let Some(value) = take_optional_value(&mut args) else {
-                            return Err(ParseError::MissingValue("--eq-profile"));
-                        };
-                        Command::EqProfile(parse_profile_name("--eq-profile", &value)?)
-                    }
-                    "--increase" => {
-                        let steps = match take_optional_value(&mut args) {
-                            Some(value) => parse_value("--increase", &value, 1, SIDETONE_MAX)?,
-                            None => 1,
-                        };
-                        Command::Increase(steps)
-                    }
-                    "--decrease" => {
-                        let steps = match take_optional_value(&mut args) {
-                            Some(value) => parse_value("--decrease", &value, 1, SIDETONE_MAX)?,
-                            None => 1,
-                        };
-                        Command::Decrease(steps)
-                    }
-                    "--set-sidetone" => {
-                        let Some(value) = take_optional_value(&mut args) else {
-                            return Err(ParseError::MissingValue("--set-sidetone"));
-                        };
-                        Command::SetSidetone(parse_value(
-                            "--set-sidetone",
-                            &value,
-                            0,
-                            SIDETONE_MAX,
-                        )?)
-                    }
-                    unknown => return Err(ParseError::UnknownArgument(unknown.to_string())),
+                let command = parse_command(arg, &mut args)?;
+                if !commands.contains(&command) {
+                    commands.push(command);
                 }
-            };
-
-            if !commands.contains(&command) {
-                commands.push(command);
             }
         }
-
         let command = match commands.as_slice() {
             [] => Command::Tui,
             [command] => command.clone(),
             _ => {
-                let mut flags: Vec<&'static str> = Vec::new();
-                for command in &commands {
-                    if let Some(flag) = command.flag()
-                        && !flags.contains(&flag)
-                    {
-                        flags.push(flag);
-                    }
-                }
+                let mut flags: Vec<_> = commands.iter().filter_map(Command::flag).collect();
+                let mut seen = HashSet::new();
+                flags.retain(|flag| seen.insert(*flag));
                 return Err(ParseError::ConflictingCommands(flags));
             }
         };
-
         Ok(Cli {
             mode,
             command,
@@ -327,73 +182,21 @@ impl Cli {
         })
     }
 }
-
-/// Usage text for `--help`.
+const HELP: &str = concat!(
+    "headset-tui - HeadsetControl integration for Waybar\n\nUSAGE:\n    headset-tui [OPTIONS]\n\nCOMMANDS:\n",
+    "    (none)              Launch the interactive TUI\n    --waybar-status     Print the Waybar JSON for the battery module\n    --toggle-sidetone   Toggle sidetone between off and the default or last level\n    --increase [N]      Increase sidetone by N (default 1, range 1-128)\n    --decrease [N]      Decrease sidetone by N (default 1, range 1-128)\n    --set-sidetone <N>  Set sidetone to N (range 0-128)\n",
+    "    --eq-profile <name> Apply a saved equalizer profile for the active device\n                        (--eq-profile=<name> also accepted)\n    --list-eq-profiles  List saved equalizer profiles for the active device\n                        as name<TAB>kind<TAB>N bands\n    --config            Edit keybindings, presets and default sidetone\n    --install-waybar-config\n",
+    "                        Add the Waybar module to the user's config safely\n    -h, --help          Show this help\n\nOPTIONS:\n    --test              Run the whole tool simulated: HeadsetControl's mock\n                        device (--test-device), a separate config file\n",
+    "                        (config.test.toml), a separate profiles file\n                        (profiles.test.toml) and a separate sidetone state\n                        file. Works with every command, e.g.\n                        `headset-tui --test`, `headset-tui --waybar-status --test`\n                        or `headset-tui --config --test`.\n    --device <VID:PID>  Select a headset by USB VID:PID in hex\n",
+    "                        (1-4 digits each, optional 0x prefix, e.g. 1038:12ad\n                        or 0x1038:0x12ad). Also accepts --device=VID:PID.\n                        Overrides the `device` setting in config.toml. Without\n                        an explicit device, --test uses the mock device ID\n                        reported by HeadsetControl (e.g. f00b:a00c).\n\n",
+    "EQUALIZER PROFILES:\n    Profiles are stored per device in ~/.config/headset-tui/profiles.toml.\n    --list-eq-profiles resolves the device from --device or config.toml;\n    when neither sets a device it probes HeadsetControl's status for the\n    reported USB ID and falls back to `unknown` if probing fails or no USB\n    ID is reported. It prints one profile per line, reports skipped entries\n",
+    "    or an unreadable/unparseable file as warnings on stderr while still\n    listing valid profiles, and exits 0. --eq-profile requires the matching\n    equalizer capability, validates the named profile against the headset's\n    reported equalizer information, writes it and updates the per-device\n    cache; lookup uses the USB ID reported by HeadsetControl for the active\n    device. Valid profiles still apply when other entries warn. Both\n",
+    "    commands conflict with every other command.\n\nEXIT CODES:\n    0  Success, including a profile list with warnings or no profiles.\n    1  Device, validation, write or cache failure (including a missing\n       capability or equalizer metadata).\n",
+    "    2  Invalid arguments, conflicting commands, or a requested equalizer\n       profile that cannot be found (unknown name or unusable profiles file).\n\nNOTE:\n    --test requires HeadsetControl with the --test-device option.\n    No headset needs to be connected.",
+);
 pub fn help_text() -> String {
-    "\
-headset-tui - HeadsetControl integration for Waybar
-
-USAGE:
-    headset-tui [OPTIONS]
-
-COMMANDS:
-    (none)              Launch the interactive TUI
-    --waybar-status     Print the Waybar JSON for the battery module
-    --toggle-sidetone   Toggle sidetone between off and the default or last level
-    --increase [N]      Increase sidetone by N (default 1, range 1-128)
-    --decrease [N]      Decrease sidetone by N (default 1, range 1-128)
-    --set-sidetone <N>  Set sidetone to N (range 0-128)
-    --eq-profile <name> Apply a saved equalizer profile for the active device
-                        (--eq-profile=<name> also accepted)
-    --list-eq-profiles  List saved equalizer profiles for the active device
-                        as name<TAB>kind<TAB>N bands
-    --config            Edit keybindings, presets and default sidetone
-    --install-waybar-config
-                        Add the Waybar module to the user's config safely
-    -h, --help          Show this help
-
-OPTIONS:
-    --test              Run the whole tool simulated: HeadsetControl's mock
-                        device (--test-device), a separate config file
-                        (config.test.toml), a separate profiles file
-                        (profiles.test.toml) and a separate sidetone state
-                        file. Works with every command, e.g.
-                        `headset-tui --test`, `headset-tui --waybar-status --test`
-                        or `headset-tui --config --test`.
-    --device <VID:PID>  Select a headset by USB VID:PID in hex
-                        (1-4 digits each, optional 0x prefix, e.g. 1038:12ad
-                        or 0x1038:0x12ad). Also accepts --device=VID:PID.
-                        Overrides the `device` setting in config.toml. Without
-                        an explicit device, --test uses the mock device ID
-                        reported by HeadsetControl (e.g. f00b:a00c).
-
-EQUALIZER PROFILES:
-    Profiles are stored per device in ~/.config/headset-tui/profiles.toml.
-    --list-eq-profiles resolves the device from --device or config.toml;
-    when neither sets a device it probes HeadsetControl's status for the
-    reported USB ID and falls back to `unknown` if probing fails or no USB
-    ID is reported. It prints one profile per line, reports skipped entries
-    or an unreadable/unparseable file as warnings on stderr while still
-    listing valid profiles, and exits 0. --eq-profile requires the matching
-    equalizer capability, validates the named profile against the headset's
-    reported equalizer information, writes it and updates the per-device
-    cache; lookup uses the USB ID reported by HeadsetControl for the active
-    device. Valid profiles still apply when other entries warn. Both
-    commands conflict with every other command.
-
-EXIT CODES:
-    0  Success, including a profile list with warnings or no profiles.
-    1  Device, validation, write or cache failure (including a missing
-       capability or equalizer metadata).
-    2  Invalid arguments, conflicting commands, or a requested equalizer
-       profile that cannot be found (unknown name or unusable profiles file).
-
-NOTE:
-    --test requires HeadsetControl with the --test-device option.
-    No headset needs to be connected."
-        .to_string()
+    HELP.to_string()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

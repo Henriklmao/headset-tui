@@ -1,8 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::str::FromStr;
-
-/// Equalizer metadata reported by HeadsetControl.
+use std::{f64::consts::PI, fmt, str::FromStr};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqualizerInfo {
     pub bands: u8,
@@ -11,201 +8,77 @@ pub struct EqualizerInfo {
     pub min: f64,
     pub max: f64,
 }
-
+macro_rules! equalizer_info { ($($fields:tt)*) => { EqualizerInfo { $($fields)* } }; }
 impl EqualizerInfo {
-    /// Build metadata after rejecting nonsensical values.
     pub fn new(bands: u8, baseline: f64, step: f64, min: f64, max: f64) -> Option<Self> {
-        if bands == 0
-            || !baseline.is_finite()
-            || !step.is_finite()
-            || !min.is_finite()
-            || !max.is_finite()
-            || step <= 0.0
-            || min >= max
-        {
-            return None;
-        }
-        Some(Self {
-            bands,
-            baseline,
-            step,
-            min,
-            max,
-        })
+        let finite = [baseline, step, min, max].iter().all(|v| v.is_finite());
+        let valid = bands > 0 && finite && step > 0.0 && min < max;
+        valid.then_some(equalizer_info!(bands, baseline, step, min, max))
     }
-
-    /// Conservative metadata for devices whose status omits the equalizer
-    /// object.
     pub fn fallback(bands: u8) -> Self {
-        Self {
-            bands: bands.max(1),
-            baseline: 0.0,
-            step: 1.0,
-            min: -12.0,
-            max: 12.0,
-        }
+        equalizer_info!(bands: bands.max(1), baseline: 0.0, step: 1.0, min: -12.0, max: 12.0)
     }
-
-    /// Clamp a gain reading to the supported range; non-finite values fall
-    /// back to the (clamped) baseline.
     pub fn clamp_gain(&self, gain: f64) -> f64 {
         if !gain.is_finite() {
             return self.baseline.clamp(self.min, self.max);
         }
         gain.clamp(self.min, self.max)
     }
-
-    /// Clamp a gain and snap it to the nearest step relative to the baseline.
     pub fn snap_gain(&self, gain: f64) -> f64 {
         let clamped = self.clamp_gain(gain);
-        let steps = ((clamped - self.baseline) / self.step).round();
-        let snapped = self.baseline + steps * self.step;
+        let snapped = self.baseline + ((clamped - self.baseline) / self.step).round() * self.step;
         let snapped = snapped.clamp(self.min, self.max);
-        // Strip binary floating point noise such as 0.30000000000000004
-        // while keeping plenty of precision for dB values.
-        let normalized = if snapped.is_finite() {
-            (snapped * 1e9).round() / 1e9
-        } else {
-            snapped
-        };
-        let normalized = normalized.clamp(self.min, self.max);
-        if normalized == 0.0 { 0.0 } else { normalized }
+        let q = (snapped * 1e9).round() / 1e9;
+        (if snapped.is_finite() { q } else { snapped }).clamp(self.min, self.max) + 0.0
     }
 }
-
-/// Which equalizer configuration is currently active on the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EqualizerMode {
-    Preset,
-    Custom,
-    Parametric,
-}
-
-impl EqualizerMode {
-    /// UI label for the mode.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preset => "Preset",
-            Self::Custom => "Custom",
-            Self::Parametric => "Parametric",
+macro_rules! labeled_enum {
+    ($name:ident, $err:literal; $($variant:ident => $text:literal / $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            #[allow(dead_code)]
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
         }
-    }
-}
-
-impl fmt::Display for EqualizerMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Preset => "preset",
-            Self::Custom => "custom",
-            Self::Parametric => "parametric",
-        })
-    }
-}
-
-impl FromStr for EqualizerMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "preset" => Ok(Self::Preset),
-            "custom" => Ok(Self::Custom),
-            "parametric" => Ok(Self::Parametric),
-            _ => Err(format!(
-                "unknown equalizer mode '{value}', expected preset, custom or parametric"
-            )),
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$variant => $text),+ })
+            }
         }
-    }
-}
-
-/// Filter shape for a parametric equalizer band.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParametricKind {
-    LowShelf,
-    LowPass,
-    Peaking,
-    HighPass,
-    HighShelf,
-    Notch,
-}
-
-impl ParametricKind {
-    /// Argument spelling accepted by `headsetcontrol --parametric-equalizer`.
-    pub fn as_arg(self) -> &'static str {
-        match self {
-            Self::LowShelf => "lowshelf",
-            Self::LowPass => "lowpass",
-            Self::Peaking => "peaking",
-            Self::HighPass => "highpass",
-            Self::HighShelf => "highshelf",
-            Self::Notch => "notch",
+        impl FromStr for $name {
+            type Err = String;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(format!($err, value)),
+                }
+            }
         }
-    }
-
-    /// Human-readable label for the UI.
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LowShelf => "Low shelf",
-            Self::LowPass => "Low pass",
-            Self::Peaking => "Peaking",
-            Self::HighPass => "High pass",
-            Self::HighShelf => "High shelf",
-            Self::Notch => "Notch",
-        }
-    }
-
-    /// Cycle through all filter types in display order.
-    pub fn next(self) -> Self {
-        match self {
-            Self::LowShelf => Self::LowPass,
-            Self::LowPass => Self::Peaking,
-            Self::Peaking => Self::HighPass,
-            Self::HighPass => Self::HighShelf,
-            Self::HighShelf => Self::Notch,
-            Self::Notch => Self::LowShelf,
-        }
-    }
-
-    /// Cycle through all filter types in reverse display order.
-    pub fn previous(self) -> Self {
-        match self {
-            Self::LowShelf => Self::Notch,
-            Self::LowPass => Self::LowShelf,
-            Self::Peaking => Self::LowPass,
-            Self::HighPass => Self::Peaking,
-            Self::HighShelf => Self::HighPass,
-            Self::Notch => Self::HighShelf,
-        }
-    }
+    };
 }
-
-impl fmt::Display for ParametricKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_arg())
-    }
-}
-
-impl FromStr for ParametricKind {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "lowshelf" => Ok(Self::LowShelf),
-            "lowpass" => Ok(Self::LowPass),
-            "peaking" => Ok(Self::Peaking),
-            "highpass" => Ok(Self::HighPass),
-            "highshelf" => Ok(Self::HighShelf),
-            "notch" => Ok(Self::Notch),
-            _ => Err(format!(
-                "unknown parametric filter type '{value}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch"
-            )),
+macro_rules! parametric_kind_cycle {
+    ($($variant:ident => $arg:literal),+ $(,)?) => {
+        impl ParametricKind {
+            pub fn as_arg(self) -> &'static str {
+                match self { $(Self::$variant => $arg),+ }
+            }
+            pub fn next(self) -> Self {
+                let kinds = [$(Self::$variant),+];
+                kinds[(self as usize + 1) % kinds.len()]
+            }
+            pub fn previous(self) -> Self {
+                let kinds = [$(Self::$variant),+];
+                kinds[(self as usize + kinds.len() - 1) % kinds.len()]
+            }
         }
-    }
+    };
 }
-
-/// One band of a parametric equalizer.
+labeled_enum! { EqualizerMode, "unknown equalizer mode '{}', expected preset, custom or parametric"; Preset => "preset" / "Preset", Custom => "custom" / "Custom", Parametric => "parametric" / "Parametric" }
+labeled_enum! { ParametricKind, "unknown parametric filter type '{}', expected lowshelf, lowpass, peaking, highpass, highshelf or notch"; LowShelf => "lowshelf" / "Low shelf", LowPass => "lowpass" / "Low pass", Peaking => "peaking" / "Peaking", HighPass => "highpass" / "High pass", HighShelf => "highshelf" / "High shelf", Notch => "notch" / "Notch" }
+parametric_kind_cycle! { LowShelf => "lowshelf", LowPass => "lowpass", Peaking => "peaking", HighPass => "highpass", HighShelf => "highshelf", Notch => "notch" }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParametricBand {
     pub freq: u16,
@@ -213,105 +86,47 @@ pub struct ParametricBand {
     pub q: f64,
     pub kind: ParametricKind,
 }
-
-/// Sample rate used only for the display frequency response chart.
-///
-/// HeadsetControl does not report the hardware sample rate, so the curve uses
-/// a fixed 48 kHz rate for visualization. This constant never touches the CLI
-/// or write path.
 pub const DISPLAY_SAMPLE_RATE: f64 = 48_000.0;
-
 const RESPONSE_DB_FLOOR: f64 = -120.0;
 const RESPONSE_DB_CEILING: f64 = 120.0;
-const RESPONSE_MIN_FREQUENCY: f64 = 1e-3;
-
-/// Compute the RBJ biquad magnitude of one band in dB at `freq`.
-///
-/// Uses the Audio EQ Cookbook formulas with `alpha = sin(w0) / (2 * Q)` for
-/// every filter type and `A = 10^(gain_db / 40)` for peaking/shelf bands.
+const MIN_FREQ: f64 = 1e-3;
+const NYQUIST: f64 = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
+macro_rules! coeffs { ($($e:expr);*) => { ($($e),*) }; }
 fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
-    let fs = DISPLAY_SAMPLE_RATE;
-    let nyquist_limit = fs * 0.5 * 0.999;
+    use ParametricKind::*;
     if band.freq == 0 || !band.gain.is_finite() || !band.q.is_finite() || band.q <= 0.0 {
         return 0.0;
     }
-
-    let f0 = f64::from(band.freq).clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
-    let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
-    let (sin_w0, cos_w0) = w0.sin_cos();
-    let alpha = sin_w0 / (2.0 * band.q.max(f64::MIN_POSITIVE));
+    let w0 = 2.0 * PI * f64::from(band.freq).clamp(MIN_FREQ, NYQUIST) / DISPLAY_SAMPLE_RATE;
+    let (s, c) = w0.sin_cos();
+    let al = s / (2.0 * band.q.max(f64::MIN_POSITIVE));
     let a = 10f64.powf(band.gain / 40.0);
-    let sqrt_a = a.sqrt();
-    if !a.is_finite() || a <= 0.0 || !alpha.is_finite() {
+    let sa = a.sqrt();
+    if !a.is_finite() || a <= 0.0 || !al.is_finite() {
         return 0.0;
     }
-
+    let m = 1.0 - c;
+    let p = 1.0 + c;
+    let t = -2.0 * c;
     let (b0, b1, b2, a0, a1, a2) = match band.kind {
-        ParametricKind::LowPass => (
-            (1.0 - cos_w0) / 2.0,
-            1.0 - cos_w0,
-            (1.0 - cos_w0) / 2.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
+        LowPass => coeffs!(m / 2.0; m; m / 2.0; 1.0 + al; t; 1.0 - al),
+        HighPass => coeffs!(p / 2.0; -p; p / 2.0; 1.0 + al; t; 1.0 - al),
+        Peaking => coeffs!(1.0 + al * a; t; 1.0 - al * a; 1.0 + al / a; t; 1.0 - al / a),
+        Notch => coeffs!(1.0; t; 1.0; 1.0 + al; t; 1.0 - al),
+        LowShelf => coeffs!(
+            a * ((a + 1.0) - (a - 1.0) * c + 2.0 * sa * al); 2.0 * a * ((a - 1.0) - (a + 1.0) * c); a * ((a + 1.0) - (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) + (a - 1.0) * c + 2.0 * sa * al; -2.0 * ((a - 1.0) + (a + 1.0) * c); (a + 1.0) + (a - 1.0) * c - 2.0 * sa * al
         ),
-        ParametricKind::HighPass => (
-            (1.0 + cos_w0) / 2.0,
-            -(1.0 + cos_w0),
-            (1.0 + cos_w0) / 2.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
-        ),
-        ParametricKind::Peaking => (
-            1.0 + alpha * a,
-            -2.0 * cos_w0,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w0,
-            1.0 - alpha / a,
-        ),
-        ParametricKind::Notch => (
-            1.0,
-            -2.0 * cos_w0,
-            1.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
-        ),
-        ParametricKind::LowShelf => (
-            a * ((a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
-            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
-            a * ((a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
-            (a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
-            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
-            (a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
-        ),
-        ParametricKind::HighShelf => (
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
-            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
-            (a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
-            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
-            (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        HighShelf => coeffs!(
+            a * ((a + 1.0) + (a - 1.0) * c + 2.0 * sa * al); -2.0 * a * ((a - 1.0) + (a + 1.0) * c); a * ((a + 1.0) + (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) - (a - 1.0) * c + 2.0 * sa * al; 2.0 * ((a - 1.0) - (a + 1.0) * c); (a + 1.0) - (a - 1.0) * c - 2.0 * sa * al
         ),
     };
-
     if !a0.is_finite() || a0.abs() < 1e-12 {
         return 0.0;
     }
-    let b0 = b0 / a0;
-    let b1 = b1 / a0;
-    let b2 = b2 / a0;
-    let a1 = a1 / a0;
-    let a2 = a2 / a0;
-
-    let f = freq.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
-    let w = 2.0 * std::f64::consts::PI * f / fs;
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    let w = 2.0 * PI * freq.clamp(MIN_FREQ, NYQUIST) / DISPLAY_SAMPLE_RATE;
     let (sin_w, cos_w) = w.sin_cos();
-    let cos_2w = (2.0 * w).cos();
-    let sin_2w = (2.0 * w).sin();
-
+    let (cos_2w, sin_2w) = ((2.0 * w).cos(), (2.0 * w).sin());
     let num_re = b0 + b1 * cos_w + b2 * cos_2w;
     let num_im = -(b1 * sin_w + b2 * sin_2w);
     let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
@@ -320,99 +135,49 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     let den_sq = den_re * den_re + den_im * den_im;
     response_db_from_squared(num_sq, den_sq)
 }
-
-/// Convert squared numerator/denominator magnitudes into a bounded dB value.
-///
-/// A near-zero denominator with a nonzero numerator is a pole and clips to the
-/// ceiling; a zero numerator or a non-finite value clips to the floor.
 fn response_db_from_squared(num_sq: f64, den_sq: f64) -> f64 {
-    if !num_sq.is_finite() || !den_sq.is_finite() {
+    if !num_sq.is_finite() || !den_sq.is_finite() || num_sq <= 1e-24 {
         return RESPONSE_DB_FLOOR;
     }
     if den_sq <= 1e-24 {
-        return if num_sq > 1e-24 {
-            RESPONSE_DB_CEILING
-        } else {
-            RESPONSE_DB_FLOOR
-        };
+        return RESPONSE_DB_CEILING;
     }
-    if num_sq <= 1e-24 {
-        return RESPONSE_DB_FLOOR;
-    }
-
     let ratio_sq = num_sq / den_sq;
     if !ratio_sq.is_finite() {
-        return if num_sq > den_sq {
-            RESPONSE_DB_CEILING
-        } else {
-            RESPONSE_DB_FLOOR
-        };
+        return [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][(num_sq > den_sq) as usize];
     }
     if ratio_sq <= 1e-12 {
         return RESPONSE_DB_FLOOR;
     }
     let db = 10.0 * ratio_sq.log10();
-    if db.is_finite() {
-        db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
-    } else if ratio_sq > 1.0 {
-        RESPONSE_DB_CEILING
-    } else {
-        RESPONSE_DB_FLOOR
+    if !db.is_finite() {
+        return [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][(ratio_sq > 1.0) as usize];
     }
+    db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
 }
-
-/// Evaluate the combined frequency response of parametric bands in dB.
-///
-/// Each band is an RBJ biquad; the cascade multiplies magnitudes, which is a
-/// sum of the per-band dB values at each sample frequency. The result is
-/// display-only and always finite: invalid sample frequencies are clamped to a
-/// small positive value below Nyquist, poles clip to the ceiling and near-zero
-/// numerators use a dB floor.
 pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
-    let nyquist_limit = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
-    sample_frequencies
-        .iter()
-        .map(|sample| {
-            let freq = if sample.is_finite() && *sample > 0.0 {
-                sample.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit)
-            } else {
-                RESPONSE_MIN_FREQUENCY
-            };
-            let mut total = 0.0;
-            for band in bands {
-                total += response_band_db(band, freq);
-            }
-            if total.is_finite() {
-                total
-            } else {
-                RESPONSE_DB_FLOOR
-            }
-        })
-        .collect()
+    let lo = MIN_FREQ;
+    let floor = RESPONSE_DB_FLOOR;
+    let response_at = |sample: &f64| {
+        let ok = sample.is_finite() && *sample > 0.0;
+        let freq = if ok { sample.clamp(lo, NYQUIST) } else { lo };
+        let total: f64 = bands.iter().map(|b| response_band_db(b, freq)).sum();
+        if total.is_finite() { total } else { floor }
+    };
+    sample_frequencies.iter().map(response_at).collect()
 }
-
 fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    let finite = |value: f64| value.is_finite().then_some(value);
     match value? {
-        serde_json::Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
-        serde_json::Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite()),
+        serde_json::Value::Number(number) => number.as_f64().and_then(finite),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok().and_then(finite),
         _ => None,
     }
 }
-
 fn json_bands(value: Option<&serde_json::Value>) -> Option<u8> {
     let value = json_f64(value)?;
-    if value.fract() != 0.0 || value < 1.0 || value > f64::from(u8::MAX) {
-        return None;
-    }
-    Some(value as u8)
+    (value.fract() == 0.0 && (1.0..=f64::from(u8::MAX)).contains(&value)).then_some(value as u8)
 }
-
-/// Parse the `equalizer` metadata object. Missing or malformed fields
-/// invalidate the metadata instead of rejecting the status document.
 pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<EqualizerInfo> {
     let object = value?.as_object()?;
     let bands = json_bands(object.get("bands"))?;
@@ -422,77 +187,45 @@ pub fn parse_equalizer_info(value: Option<&serde_json::Value>) -> Option<Equaliz
     let max = json_f64(object.get("max"))?;
     EqualizerInfo::new(bands, baseline, step, min, max)
 }
-
-/// Parse `equalizer_presets` values in JSON object order. A malformed preset
-/// entry yields an empty curve so preset names and curves stay index-aligned.
+fn parse_preset_curve(curve: &serde_json::Value) -> Vec<f64> {
+    let serde_json::Value::Array(values) = curve else {
+        return Vec::new();
+    };
+    let parsed: Option<Vec<f64>> = values.iter().map(|value| json_f64(Some(value))).collect();
+    parsed.unwrap_or_default()
+}
 pub fn parse_equalizer_preset_curves(value: Option<&serde_json::Value>) -> Vec<Vec<f64>> {
     let Some(serde_json::Value::Object(presets)) = value else {
         return Vec::new();
     };
-
-    presets
-        .values()
-        .map(|curve| match curve {
-            serde_json::Value::Array(values) => {
-                let parsed: Option<Vec<f64>> =
-                    values.iter().map(|value| json_f64(Some(value))).collect();
-                parsed.unwrap_or_default()
-            }
-            _ => Vec::new(),
-        })
-        .collect()
+    presets.values().map(parse_preset_curve).collect()
 }
-
 fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_string()
-    } else {
-        value.to_string()
-    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_string()
 }
-
-/// Format comma-separated equalizer gains for `headsetcontrol -e`.
 pub fn equalizer_arg(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|value| format_number(*value))
-        .collect::<Vec<_>>()
-        .join(",")
+    let parts: Vec<_> = values.iter().map(|value| format_number(*value)).collect();
+    parts.join(",")
 }
-
-/// Format parametric bands for `headsetcontrol --parametric-equalizer`.
 pub fn parametric_arg(bands: &[ParametricBand]) -> String {
-    bands
-        .iter()
-        .map(|band| {
-            format!(
-                "{},{},{},{}",
-                band.freq,
-                format_number(band.gain),
-                format_number(band.q),
-                band.kind.as_arg()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+    let format_band = |band: &ParametricBand| {
+        let (freq, gain, q) = (band.freq, format_number(band.gain), format_number(band.q));
+        format!("{freq},{gain},{q},{}", band.kind.as_arg())
+    };
+    bands.iter().map(format_band).collect::<Vec<_>>().join(";")
 }
-
-/// Validate and normalize a custom equalizer curve against device metadata.
+macro_rules! msg { ($($t:tt)*) => { format!($($t)*) }; }
 pub fn validate_equalizer_curve(values: &[f64], info: &EqualizerInfo) -> Result<Vec<f64>, String> {
     if values.iter().any(|value| !value.is_finite()) {
         return Err("Equalizer gains must be finite numbers".to_string());
     }
     if values.len() != info.bands as usize {
-        return Err(format!(
-            "Equalizer needs {} bands, got {}",
-            info.bands,
-            values.len()
-        ));
+        let (need, got) = (info.bands, values.len());
+        return Err(msg!("Equalizer needs {need} bands, got {got}"));
     }
     Ok(values.iter().map(|value| info.snap_gain(*value)).collect())
 }
-
-/// Validate a parametric equalizer band list before invoking HeadsetControl.
 pub fn validate_parametric_bands(
     bands: &[ParametricBand],
     info: Option<&EqualizerInfo>,
@@ -501,38 +234,27 @@ pub fn validate_parametric_bands(
         return Err("Parametric equalizer needs at least one band".to_string());
     }
     if bands.len() > 16 {
-        return Err(format!(
-            "Parametric equalizer supports at most 16 bands, got {}",
-            bands.len()
-        ));
+        let got = bands.len();
+        let text = msg!("Parametric equalizer supports at most 16 bands, got {got}");
+        return Err(text);
     }
-
-    let (min, max) = info.map_or((-12.0, 12.0), |info| (info.min, info.max));
-    for (index, band) in bands.iter().enumerate() {
-        let number = index + 1;
+    let (lo, hi) = info.map_or((-12.0, 12.0), |info| (info.min, info.max));
+    for (n, band) in (1..).zip(bands) {
         if !band.gain.is_finite() {
-            return Err(format!("Band {number}: gain must be a finite number"));
+            return Err(msg!("Band {n}: gain must be a finite number"));
         }
-        if band.gain < min || band.gain > max {
-            return Err(format!(
-                "Band {number}: gain must be between {min} and {max} dB"
-            ));
+        if band.gain < lo || band.gain > hi {
+            return Err(msg!("Band {n}: gain must be between {lo} and {hi} dB"));
         }
         if !(20..=20_000).contains(&band.freq) {
-            return Err(format!(
-                "Band {number}: frequency must be between 20 and 20000 Hz"
-            ));
+            return Err(msg!("Band {n}: frequency must be between 20 and 20000 Hz"));
         }
         if !band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 {
-            return Err(format!(
-                "Band {number}: Q must be greater than 0 and at most 20"
-            ));
+            return Err(msg!("Band {n}: Q must be greater than 0 and at most 20"));
         }
     }
     Ok(())
 }
-
-/// Validate a single parametric band.
 #[allow(dead_code)]
 pub fn validate_parametric_band(
     band: &ParametricBand,
@@ -540,7 +262,6 @@ pub fn validate_parametric_band(
 ) -> Result<(), String> {
     validate_parametric_bands(std::slice::from_ref(band), info)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

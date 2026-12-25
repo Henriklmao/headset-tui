@@ -1,42 +1,6 @@
-//! Semantic styles for the terminal UI.
-//!
-//! The default theme uses only terminal standard ANSI colors (no RGB
-//! assumptions), so it follows the user's terminal palette and works on light
-//! and dark backgrounds. Selection never relies on a specific foreground or
-//! background color: `selected()` inverts and bolds the text.
-//!
-//! Equalizer bands use a reduced, colorblind-oriented palette based on
-//! Okabe-Ito. Mapping to the closest ratatui standard colors:
-//!
-//! | Okabe-Ito color | Reference | Terminal color |
-//! |---|---|---|
-//! | sky blue | `#56B4E9` | `LightCyan` |
-//! | blue | `#0072B2` | `Blue` |
-//! | bluish green | `#009E73` | `Green` |
-//! | yellow | `#F0E442` | `Yellow` |
-//! | vermillion | `#D55E00` | `LightRed` |
-//! | reddish purple | `#CC79A7` | `Magenta` |
-//!
-//! Okabe-Ito's orange has no clearly distinct standard terminal counterpart
-//! next to yellow, so it is left out and the palette cycles every six bands.
-//! Selection is never color-only: text-only cues (selected labels, headers and
-//! parametric fields) use `selected()` (reverse video plus bold), while
-//! equalizer chart body cells stay bold in their band color without reverse
-//! video so spaces and block glyphs are not inverted. Battery rows keep their
-//! text, percentage and state label.
-//!
-//! When `NO_COLOR` is set to a non-empty value, `Theme::from_env()` returns
-//! the reset theme: every role drops its foreground and background colors and
-//! keeps only its modifiers. Bold headings/keys, reversed+bold text selection
-//! and bold selected equalizer bars remain, along with `DIM` on read-only
-//! rows, axes and separators; muted hints and labels lose their gray color and
-//! become plain text (they have no modifier cue). RGB color swatches in the
-//! light color picker are also disabled under `NO_COLOR`, keeping only the
-//! preview hex text, block glyphs and selection gutter/modifiers as cues.
-
 use ratatui::style::{Color, Modifier, Style};
 
-/// Colorblind-friendly band palette; see the module documentation.
+// Okabe-Ito band palette mapped to ANSI colors; cycles every six bands.
 const BAND_PALETTE: [Color; 6] = [
     Color::LightCyan,
     Color::Blue,
@@ -46,23 +10,15 @@ const BAND_PALETTE: [Color; 6] = [
     Color::Magenta,
 ];
 
-/// Semantic style roles shared by every TUI renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Theme {
     no_color: bool,
 }
 
 impl Theme {
-    /// Build the theme from the environment (`NO_COLOR`).
-    ///
-    /// Any non-empty `NO_COLOR` value collapses every role to reset colors
-    /// while retaining modifier-based cues.
     pub fn from_env() -> Self {
         Self::from_no_color(std::env::var_os("NO_COLOR").as_deref())
     }
-
-    /// Resolve the `NO_COLOR` value into a theme without touching the process
-    /// environment, so tests can cover unset, empty and non-empty values.
     fn from_no_color(value: Option<&std::ffi::OsStr>) -> Self {
         let no_color = value.is_some_and(|value| !value.is_empty());
         if no_color {
@@ -71,18 +27,15 @@ impl Theme {
             Self::default()
         }
     }
-
-    /// Deterministic theme with every role reduced to reset colors and
-    /// modifiers, used when `NO_COLOR` is set and in tests.
     pub const fn no_color() -> Self {
         Self { no_color: true }
     }
-
-    /// Whether explicit RGB colors are allowed (false under `NO_COLOR`).
     pub(crate) const fn colors_enabled(&self) -> bool {
         !self.no_color
     }
-
+    pub fn selected(&self) -> Style {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    }
     fn fg(&self, color: Color) -> Style {
         if self.no_color {
             Style::default()
@@ -90,68 +43,28 @@ impl Theme {
             Style::default().fg(color)
         }
     }
-
-    /// Borders and general focus accents.
-    pub fn accent(&self) -> Style {
-        self.fg(Color::Cyan)
-    }
-
-    /// Titles and section headings.
-    pub fn heading(&self) -> Style {
-        self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
-    }
-
-    /// Selected rows, fields and text labels: reverse video plus bold, never
-    /// a hardcoded color pair. Equalizer chart body cells do not use this, so
-    /// their block glyphs are not inverted.
-    pub fn selected(&self) -> Style {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    }
-
-    /// Muted labels, hints and secondary text.
-    pub fn muted(&self) -> Style {
-        self.fg(Color::DarkGray)
-    }
-
-    /// Read-only rows: muted and further dimmed.
-    pub fn read_only(&self) -> Style {
-        self.muted().add_modifier(Modifier::DIM)
-    }
-
-    /// Error messages and failing battery states.
-    pub fn error(&self) -> Style {
-        self.fg(Color::Red)
-    }
-
-    /// Healthy battery states.
-    pub fn success(&self) -> Style {
-        self.fg(Color::Green)
-    }
-
-    /// Warnings such as low battery or the too-small terminal hint.
-    pub fn warning(&self) -> Style {
-        self.fg(Color::Yellow)
-    }
-
-    /// Chart axis labels and gutters.
-    pub fn axis(&self) -> Style {
-        self.muted().add_modifier(Modifier::DIM)
-    }
-
-    /// Equalizer band `index`; cycles through the bounded palette.
     pub fn band(&self, index: usize) -> Style {
         self.fg(BAND_PALETTE[index % BAND_PALETTE.len()])
     }
+}
 
-    /// Footer and action keys: accent colored and bold.
-    pub fn key(&self) -> Style {
-        self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
-    }
-
-    /// Separators such as the footer dot: darker than muted labels.
-    pub fn separator(&self) -> Style {
-        self.muted().add_modifier(Modifier::DIM)
-    }
+#[rustfmt::skip]
+macro_rules! fg_role {
+    ($($name:ident => $color:ident $(+ $modifier:ident)?),+ $(,)?) => {
+        impl Theme { $(pub fn $name(&self) -> Style { self.fg(Color::$color)$(.add_modifier(Modifier::$modifier))? })+ }
+    };
+}
+fg_role! {
+    accent => Cyan,
+    heading => Cyan + BOLD,
+    muted => DarkGray,
+    read_only => DarkGray + DIM,
+    error => Red,
+    success => Green,
+    warning => Yellow,
+    axis => DarkGray + DIM,
+    key => Cyan + BOLD,
+    separator => DarkGray + DIM,
 }
 
 #[cfg(test)]

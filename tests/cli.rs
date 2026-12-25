@@ -777,6 +777,52 @@ fn list_eq_profiles_probes_device_in_test_mode_without_device_flag() {
 
 #[cfg(unix)]
 #[test]
+fn list_eq_profiles_test_mode_ignores_configured_real_device_and_prefers_mock() {
+    let status = r#"{
+      "devices": [
+        {
+          "status": "success",
+          "vendor": "Corsair",
+          "product": "CORSAIR HS70",
+          "id_vendor": "0x1b1c",
+          "id_product": "0x0a4f",
+          "capabilities_str": ["sidetone"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 39}
+        },
+        {
+          "status": "success",
+          "vendor": "HeadsetControl",
+          "product": "Test Device",
+          "id_vendor": "0xf00b",
+          "id_product": "0xa00c",
+          "capabilities_str": ["sidetone"],
+          "battery": {"status": "BATTERY_AVAILABLE", "level": 42}
+        }
+      ]
+    }"#;
+    let fake = FakeHeadset::new(status);
+    let home = temp_dir();
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/config.test.toml",
+        "device = \"1b1c:0a4f\"\n",
+    );
+    write_home_file(
+        home.path(),
+        ".config/headset-tui/profiles.test.toml",
+        CUSTOM_PROFILES,
+    );
+
+    let output = fake.run(home.path(), &["--list-eq-profiles", "--test"]);
+
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "Bass\tcustom\t3 bands\n");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(fake.invocations(), vec!["--test-device -o json"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn list_eq_profiles_does_not_probe_when_device_is_configured_or_given() {
     let fake = FakeHeadset::new(EQ_STATUS_JSON);
     let home = temp_dir();

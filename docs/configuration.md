@@ -48,7 +48,7 @@ quit = "q"
 </table>
 
 - **Key Help (`?`):** shows fixed shortcuts and active bindings; scrolls on short terminals. Close with `Esc`, `?`, or `Enter`.
-- **Headset Picker (`p`):** lists reported devices with `*` on the active headset, `[vid:pid]`, battery state, and `[mock]` in `--test` mode. Selecting a device updates `device` in `config.toml` while keeping other settings intact (`--device` still overrides for a single run). If the config is unreadable or invalid, it is left untouched and the switch applies for the current session only.
+- **Headset Picker (`p`):** lists reported devices with `*` on the active headset, `[vid:pid]`, battery state, and `[mock]` in `--test` mode. The cursor starts on the active device. Selecting a device updates `device` in `config.toml` while keeping other settings intact (`--device` still overrides for a single run; `--test` always starts on the mock device unless `--device` is passed). If the config is unreadable or invalid, it is left untouched and the switch applies for the current session only.
 
 ## Terminal Size, Dynamic Footer & Colors
 
@@ -115,4 +115,4 @@ Pass `--test` with any command to use HeadsetControl's simulated device (`--test
 | Device state | `~/.cache/headset-tui-device-state` | `~/.cache/headset-tui-device-state.test` |
 | Lights fallback | `~/.cache/headset-tui-lights-state` | `~/.cache/headset-tui-lights-state.test` |
 
-If real headsets are connected alongside the mock device, `--test` automatically selects the mock device ID (e.g. `f00b:a00c`) unless `--device` or `config.test.toml` overrides it. The mock device accepts writes without persisting them; `headset-tui` tracks them in the `.test` cache.
+If real headsets are connected alongside the mock device, `--test` automatically selects the mock device (e.g. `f00b:a00c`) and hides the connected devices from the device list and picker, even if `config.test.toml` names another device; pass `--device` explicitly to target a different device with the test files. The mock device accepts writes without persisting them and keeps reporting its initial sidetone reading, so `headset-tui` remembers the last level set in the `.test` cache instead of overwriting it from device reads.

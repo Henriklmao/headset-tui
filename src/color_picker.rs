@@ -1,359 +1,168 @@
 //! Light color picker palette, state and shared layout.
-//!
-//! The picker shows an 8-column by 5-row palette:
-//! row 0 is grayscale, rows 1-4 are light, vivid, dark and deep variants of
-//! red, orange, yellow, green, cyan, blue, violet and magenta. The layout
-//! helper is shared by rendering and mouse hit testing so the grid geometry
-//! cannot drift.
-
 use crate::device_editor::LIGHT_COLOR_ERROR;
 use crate::headset::Rgb;
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
-
-/// Number of palette rows (grayscale plus four hue brightness levels).
 pub(crate) const PICKER_ROWS: usize = 5;
-/// Number of palette columns (eight hues / grayscale steps).
 pub(crate) const PICKER_COLS: usize = 8;
-
-const PICKER_MODAL_MAX_WIDTH: u16 = 60;
-const PICKER_MODAL_HEIGHT: u16 = 13;
-const PICKER_GLYPH_WIDTH: u16 = 3;
-const PICKER_GAP_WIDTH: u16 = 1;
-const PICKER_GRID_WIDTH: u16 =
-    1 + PICKER_COLS as u16 * PICKER_GLYPH_WIDTH + (PICKER_COLS as u16 - 1) * PICKER_GAP_WIDTH;
-
+const PICKER_GRID_WIDTH: u16 = PICKER_COLS as u16 * 4;
+#[rustfmt::skip]
 const GRAYSCALE: [Rgb; PICKER_COLS] = [
-    Rgb::new(0x00, 0x00, 0x00),
-    Rgb::new(0x24, 0x24, 0x24),
-    Rgb::new(0x49, 0x49, 0x49),
-    Rgb::new(0x6d, 0x6d, 0x6d),
-    Rgb::new(0x92, 0x92, 0x92),
-    Rgb::new(0xb6, 0xb6, 0xb6),
-    Rgb::new(0xdb, 0xdb, 0xdb),
-    Rgb::new(0xff, 0xff, 0xff),
+    Rgb::new(0x00, 0x00, 0x00), Rgb::new(0x24, 0x24, 0x24), Rgb::new(0x49, 0x49, 0x49), Rgb::new(0x6d, 0x6d, 0x6d),
+    Rgb::new(0x92, 0x92, 0x92), Rgb::new(0xb6, 0xb6, 0xb6), Rgb::new(0xdb, 0xdb, 0xdb), Rgb::new(0xff, 0xff, 0xff),
 ];
-
+#[rustfmt::skip]
 const HUES: [Rgb; PICKER_COLS] = [
-    Rgb::new(255, 0, 0),
-    Rgb::new(255, 128, 0),
-    Rgb::new(255, 255, 0),
-    Rgb::new(0, 255, 0),
-    Rgb::new(0, 255, 255),
-    Rgb::new(0, 0, 255),
-    Rgb::new(128, 0, 255),
-    Rgb::new(255, 0, 255),
+    Rgb::new(255, 0, 0), Rgb::new(255, 128, 0), Rgb::new(255, 255, 0), Rgb::new(0, 255, 0),
+    Rgb::new(0, 255, 255), Rgb::new(0, 0, 255), Rgb::new(128, 0, 255), Rgb::new(255, 0, 255),
 ];
-
-const fn mix_channel(value: u8, target: u8, target_percent: u16) -> u8 {
-    ((value as u16 * (100 - target_percent) + target as u16 * target_percent + 50) / 100) as u8
+const fn mix(v: u8, t: u8, p: u16) -> u8 {
+    ((v as u16 * (100 - p) + t as u16 * p + 50) / 100) as u8
 }
-
-const fn mix_color(color: Rgb, target: u8, target_percent: u16) -> Rgb {
-    Rgb::new(
-        mix_channel(color.r, target, target_percent),
-        mix_channel(color.g, target, target_percent),
-        mix_channel(color.b, target, target_percent),
-    )
+const fn mix_color(c: Rgb, t: u8, p: u16) -> Rgb {
+    Rgb::new(mix(c.r, t, p), mix(c.g, t, p), mix(c.b, t, p))
 }
-
 const fn build_palette() -> [Rgb; PICKER_ROWS * PICKER_COLS] {
-    let mut palette = [Rgb::new(0, 0, 0); PICKER_ROWS * PICKER_COLS];
-    let mut column = 0;
-    while column < PICKER_COLS {
-        palette[column] = GRAYSCALE[column];
-        column += 1;
+    let mut p = [Rgb::new(0, 0, 0); PICKER_ROWS * PICKER_COLS];
+    let mut i = 0;
+    while i < PICKER_COLS {
+        let hue = HUES[i];
+        p[i] = GRAYSCALE[i];
+        p[PICKER_COLS + i] = mix_color(hue, 255, 50);
+        p[2 * PICKER_COLS + i] = hue;
+        p[3 * PICKER_COLS + i] = mix_color(hue, 0, 35);
+        p[4 * PICKER_COLS + i] = mix_color(hue, 0, 65);
+        i += 1;
     }
-
-    column = 0;
-    while column < PICKER_COLS {
-        let hue = HUES[column];
-        palette[PICKER_COLS + column] = mix_color(hue, 255, 50);
-        palette[2 * PICKER_COLS + column] = hue;
-        palette[3 * PICKER_COLS + column] = mix_color(hue, 0, 35);
-        palette[4 * PICKER_COLS + column] = mix_color(hue, 0, 65);
-        column += 1;
-    }
-    palette
+    p
 }
-
 static LIGHT_COLOR_PALETTE: [Rgb; PICKER_ROWS * PICKER_COLS] = build_palette();
-
-/// Palette color at `(row, column)`.
 pub(crate) fn palette_color(row: usize, column: usize) -> Rgb {
     LIGHT_COLOR_PALETTE[row * PICKER_COLS + column]
 }
-
-fn squared_distance(left: Rgb, right: Rgb) -> u32 {
-    let dr = u32::from(left.r.abs_diff(right.r));
-    let dg = u32::from(left.g.abs_diff(right.g));
-    let db = u32::from(left.b.abs_diff(right.b));
-    dr * dr + dg * dg + db * db
+fn squared_distance(a: Rgb, b: Rgb) -> u32 {
+    let d = |x: u8, y: u8| u32::from(x.abs_diff(y));
+    let (r, g, b) = (d(a.r, b.r), d(a.g, b.g), d(a.b, b.b));
+    r * r + g * g + b * b
 }
-
-/// Palette index closest to `color` using squared RGB distance.
-///
-/// Ties pick the first palette entry in row-major order.
 fn nearest_palette_index(color: Rgb) -> usize {
-    let mut best_index = 0;
-    let mut best_distance = u32::MAX;
-    for (index, candidate) in LIGHT_COLOR_PALETTE.iter().copied().enumerate() {
-        let distance = squared_distance(color, candidate);
-        if distance < best_distance {
-            best_index = index;
-            best_distance = distance;
-        }
+    let mut best = (u32::MAX, 0);
+    for (i, &c) in LIGHT_COLOR_PALETTE.iter().enumerate() {
+        best = best.min((squared_distance(color, c), i));
     }
-    best_index
+    best.1
 }
-
-/// Contrasting text color for a swatch background.
 pub(crate) fn contrast_color(color: Rgb) -> Rgb {
-    let luminance = 299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b);
-    if luminance >= 128_000 {
-        Rgb::new(0, 0, 0)
-    } else {
-        Rgb::new(255, 255, 255)
-    }
+    let lum = 299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b);
+    let v = if lum < 128_000 { 255 } else { 0 };
+    Rgb::new(v, v, v)
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PickerMode {
-    Grid,
-    Hex { buffer: String, fresh: bool },
-}
-
-/// Result of handling a picker key or mouse action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorPickerAction {
     Continue,
     Close,
     Apply(Rgb),
 }
-
-/// Keyboard state of the light color picker popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColorPicker {
     original: Rgb,
     row: usize,
     col: usize,
-    mode: PickerMode,
+    hex_buffer: Option<String>,
+    fresh: bool,
     error: Option<String>,
 }
-
+macro_rules! impl_methods { ($($tt:tt)*) => { $($tt)* }; }
 impl ColorPicker {
-    /// Open the picker for `current`, highlighting the nearest palette color.
-    pub(crate) fn new(current: Rgb) -> Self {
-        let index = nearest_palette_index(current);
-        Self {
-            original: current,
-            row: index / PICKER_COLS,
-            col: index % PICKER_COLS,
-            mode: PickerMode::Grid,
-            error: None,
+    impl_methods! {
+        pub(crate) fn new(current: Rgb) -> Self {
+            let i = nearest_palette_index(current);
+            Self { original: current, row: i / PICKER_COLS, col: i % PICKER_COLS, hex_buffer: None, fresh: false, error: None }
         }
-    }
-
-    pub(crate) fn row(&self) -> usize {
-        self.row
-    }
-
-    pub(crate) fn col(&self) -> usize {
-        self.col
-    }
-
-    pub(crate) fn highlighted_color(&self) -> Rgb {
-        palette_color(self.row, self.col)
-    }
-
-    pub(crate) fn is_hex_mode(&self) -> bool {
-        matches!(self.mode, PickerMode::Hex { .. })
-    }
-
-    /// Current hex input buffer (empty in grid mode).
-    pub(crate) fn hex_buffer(&self) -> &str {
-        match &self.mode {
-            PickerMode::Hex { buffer, .. } => buffer,
-            PickerMode::Grid => "",
-        }
-    }
-
-    /// Live preview color when the hex buffer is a complete valid color.
-    pub(crate) fn hex_preview(&self) -> Option<Rgb> {
-        match &self.mode {
-            PickerMode::Hex { buffer, .. } => Rgb::parse(buffer),
-            PickerMode::Grid => None,
-        }
-    }
-
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    fn apply(&mut self, color: Rgb) -> ColorPickerAction {
-        self.error = None;
-        if color == self.original {
-            ColorPickerAction::Close
-        } else {
-            ColorPickerAction::Apply(color)
-        }
-    }
-
-    fn apply_highlighted(&mut self) -> ColorPickerAction {
-        let color = self.highlighted_color();
-        self.apply(color)
-    }
-
-    fn toggle_mode(&mut self) {
-        if self.is_hex_mode() {
-            self.mode = PickerMode::Grid;
-        } else {
-            let prefill = self.highlighted_color().to_hex();
-            self.mode = PickerMode::Hex {
-                buffer: prefill,
-                fresh: true,
-            };
-        }
-        self.error = None;
-    }
-
-    fn handle_hex_char(&mut self, character: char) {
-        if !character.is_ascii_hexdigit() {
-            return;
-        }
-        let PickerMode::Hex { buffer, fresh } = &mut self.mode else {
-            return;
-        };
-        let mut next = if *fresh {
-            *fresh = false;
-            String::new()
-        } else {
-            buffer.clone()
-        };
-        if next.len() < 6 {
-            next.push(character.to_ascii_lowercase());
-            *buffer = next;
+        pub(crate) fn row(&self) -> usize { self.row }
+        pub(crate) fn col(&self) -> usize { self.col }
+        pub(crate) fn highlighted_color(&self) -> Rgb { palette_color(self.row, self.col) }
+        pub(crate) fn is_hex_mode(&self) -> bool { self.hex_buffer.is_some() }
+        pub(crate) fn hex_buffer(&self) -> &str { self.hex_buffer.as_deref().unwrap_or("") }
+        pub(crate) fn hex_preview(&self) -> Option<Rgb> { self.hex_buffer.as_deref().and_then(Rgb::parse) }
+        pub(crate) fn error(&self) -> Option<&str> { self.error.as_deref() }
+        fn apply(&mut self, color: Rgb) -> ColorPickerAction {
             self.error = None;
+            if color == self.original { ColorPickerAction::Close } else { ColorPickerAction::Apply(color) }
         }
-    }
-
-    fn handle_hex_backspace(&mut self) {
-        if let PickerMode::Hex { buffer, fresh } = &mut self.mode {
-            buffer.pop();
-            *fresh = false;
+        fn apply_highlighted(&mut self) -> ColorPickerAction { self.apply(self.highlighted_color()) }
+        fn toggle_mode(&mut self) -> ColorPickerAction {
+            self.hex_buffer = (!self.is_hex_mode()).then(|| self.highlighted_color().to_hex());
+            self.fresh = self.hex_buffer.is_some();
+            self.error = None;
+            ColorPickerAction::Continue
         }
-        self.error = None;
-    }
-
-    fn handle_hex_enter(&mut self) -> ColorPickerAction {
-        let parsed = match &self.mode {
-            PickerMode::Hex { buffer, .. } => Rgb::parse(buffer),
-            PickerMode::Grid => return self.apply_highlighted(),
-        };
-        match parsed {
-            Some(color) => self.apply(color),
-            None => {
+        fn handle_hex_char(&mut self, character: char) -> ColorPickerAction {
+            if !character.is_ascii_hexdigit() { return ColorPickerAction::Continue; }
+            let Some(buffer) = &mut self.hex_buffer else { return ColorPickerAction::Continue };
+            if std::mem::take(&mut self.fresh) { buffer.clear(); }
+            if buffer.len() < 6 {
+                buffer.push(character.to_ascii_lowercase());
+                self.error = None;
+            }
+            ColorPickerAction::Continue
+        }
+        fn handle_hex_backspace(&mut self) -> ColorPickerAction {
+            if let Some(buffer) = &mut self.hex_buffer { buffer.pop(); }
+            self.fresh = false;
+            self.error = None;
+            ColorPickerAction::Continue
+        }
+        fn handle_hex_enter(&mut self) -> ColorPickerAction {
+            let Some(buffer) = self.hex_buffer.as_deref() else { return self.apply_highlighted(); };
+            let Some(color) = Rgb::parse(buffer) else {
                 self.error = Some(LIGHT_COLOR_ERROR.to_string());
-                ColorPickerAction::Continue
+                return ColorPickerAction::Continue;
+            };
+            self.apply(color)
+        }
+        pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
+            if !self.is_hex_mode() && row < PICKER_ROWS && col < PICKER_COLS {
+                self.row = row;
+                self.col = col;
             }
         }
-    }
-
-    /// Update the highlighted swatch on grid-mode mouse hover without
-    /// applying it; hex mode ignores mouse events.
-    pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
-        if self.is_hex_mode() {
-            return;
-        }
-        if row < PICKER_ROWS && col < PICKER_COLS {
+        pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
+            if self.is_hex_mode() || row >= PICKER_ROWS || col >= PICKER_COLS { return ColorPickerAction::Continue; }
             self.row = row;
             self.col = col;
+            self.apply(palette_color(row, col))
         }
-    }
-
-    /// Select a grid palette cell and return the click apply action; hex mode
-    /// ignores mouse events.
-    pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
-        if self.is_hex_mode() || row >= PICKER_ROWS || col >= PICKER_COLS {
-            return ColorPickerAction::Continue;
-        }
-        self.row = row;
-        self.col = col;
-        self.error = None;
-        self.apply(palette_color(row, col))
-    }
-
-    fn move_selection(&mut self, code: KeyCode) -> bool {
-        match code {
-            KeyCode::Left => self.col = (self.col + PICKER_COLS - 1) % PICKER_COLS,
-            KeyCode::Right => self.col = (self.col + 1) % PICKER_COLS,
-            KeyCode::Up => self.row = (self.row + PICKER_ROWS - 1) % PICKER_ROWS,
-            KeyCode::Down => self.row = (self.row + 1) % PICKER_ROWS,
-            KeyCode::Home => {
-                self.row = 0;
-                self.col = 0;
+        fn move_selection(&mut self, code: KeyCode) -> ColorPickerAction {
+            match code {
+                KeyCode::Left => self.col = (self.col + PICKER_COLS - 1) % PICKER_COLS,
+                KeyCode::Right => self.col = (self.col + 1) % PICKER_COLS,
+                KeyCode::Up => self.row = (self.row + PICKER_ROWS - 1) % PICKER_ROWS,
+                KeyCode::Down => self.row = (self.row + 1) % PICKER_ROWS,
+                KeyCode::Home => (self.row, self.col) = (0, 0),
+                KeyCode::End => (self.row, self.col) = (PICKER_ROWS - 1, PICKER_COLS - 1),
+                _ => {}
             }
-            KeyCode::End => {
-                self.row = PICKER_ROWS - 1;
-                self.col = PICKER_COLS - 1;
-            }
-            _ => return false,
+            self.error = None;
+            ColorPickerAction::Continue
         }
-        true
-    }
-
-    /// Apply one key press to the picker. Shortcut modifiers are filtered by
-    /// the caller before this runs.
-    pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
-        match &mut self.mode {
-            PickerMode::Grid => match code {
-                KeyCode::Tab => {
-                    self.toggle_mode();
-                    ColorPickerAction::Continue
-                }
+        pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
+            match code {
+                KeyCode::Tab => self.toggle_mode(),
                 KeyCode::Esc => {
                     self.error = None;
                     ColorPickerAction::Close
                 }
-                KeyCode::Enter => self.apply_highlighted(),
-                KeyCode::Char(' ') => self.apply_highlighted(),
-                KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Home
-                | KeyCode::End => {
-                    self.move_selection(code);
-                    self.error = None;
-                    ColorPickerAction::Continue
-                }
+                KeyCode::Backspace if self.is_hex_mode() => self.handle_hex_backspace(),
+                KeyCode::Enter if self.is_hex_mode() => self.handle_hex_enter(),
+                KeyCode::Char(character) if self.is_hex_mode() => self.handle_hex_char(character),
+                KeyCode::Enter | KeyCode::Char(' ') => self.apply_highlighted(),
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End if !self.is_hex_mode() => self.move_selection(code),
                 _ => ColorPickerAction::Continue,
-            },
-            PickerMode::Hex { .. } => match code {
-                KeyCode::Tab => {
-                    self.toggle_mode();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Esc => {
-                    self.error = None;
-                    ColorPickerAction::Close
-                }
-                KeyCode::Backspace => {
-                    self.handle_hex_backspace();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Enter => self.handle_hex_enter(),
-                KeyCode::Char(character) => {
-                    self.handle_hex_char(character);
-                    ColorPickerAction::Continue
-                }
-                _ => ColorPickerAction::Continue,
-            },
+            }
         }
     }
 }
-
-/// Shared modal and grid geometry for rendering and pointer hit testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColorPickerLayout {
     pub(crate) modal: Rect,
@@ -365,75 +174,36 @@ pub(crate) struct ColorPickerLayout {
     pub(crate) grid_x: u16,
     pub(crate) grid_y: u16,
 }
-
 impl ColorPickerLayout {
-    pub(crate) fn new(area: Rect) -> Self {
-        let width = area.width.saturating_sub(4).min(PICKER_MODAL_MAX_WIDTH);
-        let height = PICKER_MODAL_HEIGHT.min(area.height);
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let y = area.y + area.height.saturating_sub(height) / 2;
-        let modal = Rect::new(x, y, width, height);
-        let inner = if width >= 2 && height >= 2 {
-            Rect::new(x + 1, y + 1, width - 2, height - 2)
-        } else {
-            Rect::new(x, y, 0, 0)
-        };
-        let extra_rows = inner.height.saturating_sub(7);
-        let top_padding = u16::from(extra_rows >= 2);
-        let preview_row = if inner.height == 0 { 0 } else { top_padding };
-        let mid_gap = u16::from(extra_rows >= 4);
-        let grid_row = preview_row.saturating_add(1).saturating_add(mid_gap);
-        let error_row = inner.height.saturating_sub(1);
-        let grid_pad = inner.width.saturating_sub(PICKER_GRID_WIDTH) / 2;
-        let grid_x = inner.x.saturating_add(grid_pad);
-        let grid_y = inner.y.saturating_add(grid_row);
-        Self {
-            modal,
-            inner,
-            preview_row,
-            grid_row,
-            error_row,
-            grid_pad,
-            grid_x,
-            grid_y,
+    impl_methods! {
+        pub(crate) fn new(area: Rect) -> Self {
+            let width = area.width.saturating_sub(4).min(60);
+            let height = 13.min(area.height);
+            let x = area.x + area.width.saturating_sub(width) / 2;
+            let y = area.y + area.height.saturating_sub(height) / 2;
+            let modal = Rect::new(x, y, width, height);
+            let b = u16::from(width >= 2 && height >= 2);
+            let inner = Rect::new(x + b, y + b, width.saturating_sub(2) * b, height.saturating_sub(2) * b);
+            let extra = inner.height.saturating_sub(7);
+            let preview_row = u16::from(extra >= 2);
+            let grid_row = preview_row + 1 + u16::from(extra >= 4);
+            let grid_pad = inner.width.saturating_sub(PICKER_GRID_WIDTH) / 2;
+            Self { modal, inner, preview_row, grid_row, error_row: inner.height.saturating_sub(1), grid_pad, grid_x: inner.x.saturating_add(grid_pad), grid_y: inner.y.saturating_add(grid_row) }
         }
-    }
-
-    /// Palette `(row, column)` under terminal cell `(column, row)`.
-    ///
-    /// Degenerate layouts with an empty inner area and pointers outside the
-    /// unwrapped inner rect are rejected before grid math.
-    pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
-        if self.inner.width == 0 || self.inner.height == 0 {
-            return None;
+        pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+            let inner = self.inner;
+            let fit = inner.width > 0 && inner.height > 0 && column >= inner.left() && column < inner.right() && row >= inner.top() && row < inner.bottom();
+            let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
+            let cells_start = self.grid_x.saturating_add(1);
+            let offset = column.checked_sub(cells_start)?;
+            let in_grid = row >= self.grid_y && row < grid_bottom && offset < PICKER_GRID_WIDTH.saturating_sub(1);
+            if !fit || !in_grid { return None; }
+            let grid_row = usize::from(row - self.grid_y);
+            let grid_col = (usize::from(offset) / 4).min(PICKER_COLS - 1);
+            Some((grid_row, grid_col))
         }
-        if column < self.inner.left()
-            || column >= self.inner.right()
-            || row < self.inner.top()
-            || row >= self.inner.bottom()
-        {
-            return None;
-        }
-        let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
-        if row < self.grid_y || row >= grid_bottom {
-            return None;
-        }
-        let cells_start = self.grid_x.saturating_add(1);
-        if column < cells_start {
-            return None;
-        }
-        let offset = column - cells_start;
-        let cells_width = PICKER_GRID_WIDTH.saturating_sub(1);
-        if offset >= cells_width {
-            return None;
-        }
-        let grid_row = usize::from(row - self.grid_y);
-        let column_step = PICKER_GLYPH_WIDTH + PICKER_GAP_WIDTH;
-        let grid_col = (usize::from(offset) / usize::from(column_step)).min(PICKER_COLS - 1);
-        Some((grid_row, grid_col))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

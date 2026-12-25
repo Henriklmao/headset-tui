@@ -1,18 +1,31 @@
-use crate::app::UiState;
-use crate::config::format_presets;
-use crate::config_editor::{ConfigEditor, Row};
-use ratatui::{
-    Frame,
-    style::Style,
-    text::{Line, Span},
-    widgets::Paragraph,
-};
-
 use super::Theme;
 use super::footer::FooterHint;
 use super::modal::{ModalFrame, ScrollWindow, wrap_message};
-
-/// Draw the configuration form centered over the main screen.
+use crate::app::UiState;
+use crate::config::format_presets;
+use crate::config_editor::{ConfigEditor, Row};
+use ratatui::Frame;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+#[rustfmt::skip]
+macro_rules! match_map { ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => { match $value { $($pat $(if $guard)? => $val),+ } }; }
+#[rustfmt::skip]
+macro_rules! hints { ($($kind:ident $text:expr),* $(,)?) => { vec![$(FooterHint::$kind($text)),*] }; }
+fn field_line(label: impl std::fmt::Display, value: String) -> String {
+    format!("{label:<38} {value}")
+}
+fn field_value(editing: bool, buffer: &str, value: impl FnOnce() -> String) -> String {
+    match_map! { editing; true => format!("[{buffer}_]"), false => format!("[{}]", value()) }
+}
+fn row_text(editor: &ConfigEditor, row: Row) -> String {
+    match_map! { row;
+    Row::DefaultSidetone => field_line("Default sidetone level (0-128):", field_value(editor.is_editing_sidetone(), editor.sidetone_buffer(), || editor.config.default_sidetone.to_string())),
+    Row::Presets => field_line("Sidetone presets (1-5):", field_value(editor.is_editing_presets(), editor.presets_buffer(), || format_presets(&editor.config.presets))),
+    Row::Key(field) => field_line(format!("{} ({}):", field.label(), field.name()), match_map! { editor.capturing_key(); Some(capturing) if capturing == field => "[Press key...]".to_string(), _ => format!("[{}]", field.get(&editor.config.keys)) }),
+    Row::Save => "Save changes".to_string(),
+    Row::Cancel => "Cancel".to_string(), }
+}
 pub(super) fn draw_config_modal(
     f: &mut Frame,
     area: ratatui::layout::Rect,
@@ -22,115 +35,38 @@ pub(super) fn draw_config_modal(
 ) {
     let rows = ConfigEditor::rows();
     let desired_height = (rows.len() as u16 + 5).min(area.height);
-    let title = if editor.is_dirty() {
-        " Configuration — unsaved changes "
-    } else {
-        " Configuration "
-    };
-    let modal = ModalFrame::new(area, 78, desired_height, title, theme);
-    let inner = modal.render(f);
+    let title = match_map! { editor.is_dirty(); true => " Configuration — unsaved changes ", false => " Configuration " };
+    let inner = ModalFrame::new(area, 78, desired_height, title, theme).render(f);
     let inner_width = usize::from(inner.width);
-
     let message = editor.message.as_ref().or(state.last_error.as_ref());
-    let message_lines = message
-        .map(|message| wrap_message(message, inner_width))
-        .unwrap_or_default();
+    let message_lines =
+        match_map! { message; Some(m) => wrap_message(m, inner_width), None => Vec::new() };
     let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
-    let total = rows.len();
-    let scroll = ScrollWindow::new(total, editor.selected(), list_height);
-
+    let scroll = ScrollWindow::new(rows.len(), editor.selected(), list_height);
     let mut lines = Vec::new();
     let indicator_style = theme.muted();
-
-    if let Some(indicator) = scroll.up_indicator(indicator_style) {
-        lines.push(indicator);
-    }
-
-    for (index, row) in rows
-        .iter()
-        .enumerate()
-        .skip(scroll.start)
-        .take(scroll.end - scroll.start)
-    {
-        let selected = index == editor.selected();
-        let line_style = if selected {
-            theme.selected()
-        } else {
-            Style::default()
-        };
-
-        let text = match row {
-            Row::DefaultSidetone => {
-                let value = if editor.is_editing_sidetone() {
-                    format!("[{}_]", editor.sidetone_buffer())
-                } else {
-                    format!("[{}]", editor.config.default_sidetone)
-                };
-                format!("{:<38} {value}", "Default sidetone level (0-128):")
-            }
-            Row::Presets => {
-                let value = if editor.is_editing_presets() {
-                    format!("[{}_]", editor.presets_buffer())
-                } else {
-                    format!("[{}]", format_presets(&editor.config.presets))
-                };
-                format!("{:<38} {value}", "Sidetone presets (1-5):")
-            }
-            Row::Key(field) => {
-                let label = format!("{} ({}):", field.label(), field.name());
-                if editor.capturing_key() == Some(*field) {
-                    format!("{label:<38} [Press key...]")
-                } else {
-                    format!("{label:<38} [{}]", field.get(&editor.config.keys))
-                }
-            }
-            Row::Save => "Save changes".to_string(),
-            Row::Cancel => "Cancel".to_string(),
-        };
-
-        // Pad the highlighted row to the full width so the selection reads as
-        // one continuous bar.
+    lines.extend(scroll.up_indicator(indicator_style));
+    for (index, row) in rows.iter().enumerate().take(scroll.end).skip(scroll.start) {
+        let line_style = match_map! { index == editor.selected(); true => theme.selected(), false => Style::default() };
+        let text = row_text(editor, *row);
         let padded = format!("{text:<width$}", width = inner.width as usize);
         lines.push(Line::from(Span::styled(padded, line_style)));
     }
-
-    if let Some(indicator) = scroll.down_indicator(indicator_style) {
-        lines.push(indicator);
+    lines.extend(scroll.down_indicator(indicator_style));
+    for message in message_lines {
+        lines.push(Line::from(Span::styled(message, theme.error())));
     }
-
-    for message in &message_lines {
-        lines.push(Line::from(Span::styled(message.clone(), theme.error())));
-    }
-
     f.render_widget(Paragraph::new(lines), inner);
 }
-
-/// Dynamic footer hints for the active configuration capture/edit state.
 pub(super) fn footer_hints(editor: &ConfigEditor) -> Vec<FooterHint> {
     if editor.capturing_key().is_some() {
-        vec![
-            FooterHint::essential("Press key"),
-            FooterHint::essential("Esc cancel"),
-            FooterHint::optional("Alt/Super unsupported"),
-        ]
+        hints![essential "Press key", essential "Esc cancel", optional "Alt/Super unsupported"]
     } else if editor.is_editing_sidetone() || editor.is_editing_presets() {
-        vec![
-            FooterHint::essential("Enter confirm"),
-            FooterHint::essential("Esc cancel edit"),
-            FooterHint::essential("F2 save"),
-        ]
+        hints![essential "Enter confirm", essential "Esc cancel edit", essential "F2 save"]
     } else {
-        vec![
-            FooterHint::optional("↑/↓ select"),
-            FooterHint::optional("type a key to bind"),
-            FooterHint::optional("Enter captures a key"),
-            FooterHint::essential("Enter confirm"),
-            FooterHint::essential("F2 save"),
-            FooterHint::essential("Esc cancel"),
-        ]
+        hints![optional "↑/↓ select", optional "type a key to bind", optional "Enter captures a key", essential "Enter confirm", essential "F2 save", essential "Esc cancel"]
     }
 }
-
 #[cfg(test)]
 mod tests {
     use crate::config::KeyConfig;

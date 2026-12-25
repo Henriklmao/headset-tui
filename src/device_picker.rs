@@ -1,131 +1,69 @@
-//! Headset picker modal for switching between connected devices.
-//!
-//! The picker owns the keyboard while open and only reports a device selection
-//! to the event loop; configuration and headset handle updates happen there.
-
 use crate::headset::{DeviceId, DeviceSummary};
 use crate::input::PAGE_STEP;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-
-/// State of the headset picker modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DevicePicker {
-    pub entries: Vec<DeviceSummary>,
-    pub selected: usize,
-    pub active: Option<DeviceId>,
-    pub message: Option<String>,
-}
-
-/// What the event loop should do after the picker handled a key.
+#[rustfmt::skip]
+pub struct DevicePicker { pub entries: Vec<DeviceSummary>, pub selected: usize, pub active: Option<DeviceId>, pub message: Option<String> }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickerOutcome {
-    Continue,
-    Cancel,
-    Select(DeviceId),
-}
-
+#[rustfmt::skip]
+pub enum PickerOutcome { Continue, Cancel, Select(DeviceId) }
 impl DevicePicker {
     pub fn new(entries: Vec<DeviceSummary>, active: Option<DeviceId>) -> Self {
+        let selected = active
+            .and_then(|active| {
+                entries
+                    .iter()
+                    .position(|entry| entry.device_id == Some(active))
+            })
+            .unwrap_or(0);
         Self {
             entries,
-            selected: 0,
+            selected,
             active,
             message: None,
         }
     }
-
-    /// The currently highlighted entry, if the list is not empty.
     pub fn selected_entry(&self) -> Option<&DeviceSummary> {
         self.entries.get(self.selected)
     }
-
-    fn next(&mut self) {
-        if self.entries.is_empty() {
-            self.selected = 0;
-            return;
-        }
-
-        let current = self.selected.min(self.entries.len() - 1);
-        self.selected = (current + 1) % self.entries.len();
+    fn move_selection(&mut self, step: isize, wrap: bool) {
+        let len = self.entries.len();
+        let last = len.saturating_sub(1);
+        let current = self.selected.min(last) as isize;
+        let target = current + step;
+        self.selected = if wrap {
+            target.rem_euclid(last as isize + 1) as usize
+        } else {
+            target.clamp(0, last as isize) as usize
+        };
     }
-
-    fn previous(&mut self) {
-        if self.entries.is_empty() {
-            self.selected = 0;
-            return;
-        }
-
-        let current = self.selected.min(self.entries.len() - 1);
-        self.selected = (current + self.entries.len() - 1) % self.entries.len();
-    }
-
-    fn page_down(&mut self) {
-        if self.entries.is_empty() {
-            self.selected = 0;
-            return;
-        }
-
-        let current = self.selected.min(self.entries.len() - 1);
-        self.selected = (current + PAGE_STEP).min(self.entries.len() - 1);
-    }
-
-    fn page_up(&mut self) {
-        if self.entries.is_empty() {
-            self.selected = 0;
-            return;
-        }
-
-        let current = self.selected.min(self.entries.len() - 1);
-        self.selected = current.saturating_sub(PAGE_STEP);
-    }
-
-    /// Apply one key press to the picker.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerOutcome {
         if key.kind == KeyEventKind::Release {
             return PickerOutcome::Continue;
         }
-
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
-                self.previous();
-                PickerOutcome::Continue
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                self.next();
-                PickerOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                self.page_up();
-                PickerOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                self.page_down();
-                PickerOutcome::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                PickerOutcome::Continue
-            }
-            KeyCode::End => {
-                self.selected = self.entries.len().saturating_sub(1);
-                PickerOutcome::Continue
-            }
-            KeyCode::Enter => match self.selected_entry() {
-                Some(entry) => match entry.device_id {
-                    Some(device_id) => {
-                        self.message = None;
-                        PickerOutcome::Select(device_id)
-                    }
-                    None => {
-                        self.message = Some("Device has no USB ID".to_string());
-                        PickerOutcome::Continue
-                    }
-                },
-                None => PickerOutcome::Continue,
-            },
-            KeyCode::Esc => PickerOutcome::Cancel,
-            _ => PickerOutcome::Continue,
+            KeyCode::Up | KeyCode::BackTab => self.move_selection(-1, true),
+            KeyCode::Down | KeyCode::Tab => self.move_selection(1, true),
+            KeyCode::PageUp => self.move_selection(-(PAGE_STEP as isize), false),
+            KeyCode::PageDown => self.move_selection(PAGE_STEP as isize, false),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = self.entries.len().saturating_sub(1),
+            KeyCode::Enter => return self.select_entry(),
+            KeyCode::Esc => return PickerOutcome::Cancel,
+            _ => {}
         }
+        PickerOutcome::Continue
+    }
+    fn select_entry(&mut self) -> PickerOutcome {
+        let Some(entry) = self.selected_entry() else {
+            return PickerOutcome::Continue;
+        };
+        let Some(device_id) = entry.device_id else {
+            self.message = Some("Device has no USB ID".to_string());
+            return PickerOutcome::Continue;
+        };
+        self.message = None;
+        PickerOutcome::Select(device_id)
     }
 }
 
@@ -181,6 +119,24 @@ mod tests {
             Some("Test Device")
         );
         assert_eq!(picker.message, None);
+    }
+
+    #[test]
+    fn new_selects_the_active_entry_when_it_is_not_first() {
+        let active = DeviceId::new(0x1038, 0x12ad);
+        let picker = DevicePicker::new(
+            vec![
+                summary(Some(DeviceId::new(0xf00b, 0xa00c)), "Test Device"),
+                summary(Some(active), "Arctis"),
+            ],
+            Some(active),
+        );
+
+        assert_eq!(picker.selected, 1);
+        assert_eq!(
+            picker.selected_entry().map(|entry| entry.product.as_str()),
+            Some("Arctis")
+        );
     }
 
     #[test]

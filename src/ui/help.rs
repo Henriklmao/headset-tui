@@ -1,153 +1,68 @@
-use crate::config::{KeyConfig, KeyField, format_presets};
-use crate::headset::SIDETONE_MAX;
-use ratatui::{
-    Frame,
-    layout::Rect,
-    text::{Line, Span},
-    widgets::Paragraph,
-};
-
 use super::Theme;
 use super::footer::FooterHint;
 use super::modal::{ModalFrame, wrap_message};
-
-/// Logical lines inside the key help overlay before width-aware wrapping.
-pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
-    let preset_values = format_presets(&presets.map(|value| value.min(SIDETONE_MAX)));
-    let mut lines = vec![
-        "Fixed shortcuts".to_string(),
-        "  ←/h/-   Decrease sidetone by 1".to_string(),
-        "  →/l/+   Increase sidetone by 1".to_string(),
-        "  ↓/j     Decrease sidetone by 10".to_string(),
-        "  ↑/k     Increase sidetone by 10".to_string(),
-        format!("  1-5     Sidetone presets: {preset_values}"),
-        "Configured bindings".to_string(),
-    ];
-
-    for field in KeyField::ALL {
-        lines.push(format!("  {:<8} {}", field.get(keys), field.label()));
+use crate::config::{KeyConfig, KeyField, format_presets};
+use crate::headset::SIDETONE_MAX;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+macro_rules! when { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
+macro_rules! struct_fields { ($(#[$m:meta])* $vis:vis struct $name:ident; $($fvis:vis $f:ident: $t:ty);+ $(;)?) => { $(#[$m])* $vis struct $name { $($fvis $f: $t),+ } }; }
+macro_rules! fn_table { ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => { $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )* }; }
+macro_rules! strings { ($($text:expr);+ $(;)?) => { vec![$($text.to_string()),+] }; }
+struct_fields!(struct HelpLayout; max_width: u16; entries: Vec<(String, bool)>);
+fn_table! {
+    pub(super) fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
+        let preset_values = format_presets(&presets.map(|value| value.min(SIDETONE_MAX)));
+        let mut lines = strings!(
+            "Fixed shortcuts"; "  ←/h/-   Decrease sidetone by 1"; "  →/l/+   Increase sidetone by 1"; "  ↓/j     Decrease sidetone by 10"; "  ↑/k     Increase sidetone by 10";
+            format!("  1-5     Sidetone presets: {preset_values}"); "Configured bindings"
+        );
+        lines.extend(KeyField::ALL.iter().map(|field| format!("  {:<8} {}", field.get(keys), field.label())));
+        lines.extend(strings!("Footer shows primary/configured keys only. Fixed aliases: h/j/k/l, -/+"; "Config: Enter captures a key, Esc cancels, duplicates swap."; "Esc quits main screen. Esc/?/Enter closes. Alt/Super unsupported."));
+        lines
     }
-
-    lines
-        .push("Footer shows primary/configured keys only. Fixed aliases: h/j/k/l, -/+".to_string());
-    lines.push("Config: Enter captures a key, Esc cancels, duplicates swap.".to_string());
-    lines.push("Esc quits main screen. Esc/?/Enter closes. Alt/Super unsupported.".to_string());
-
-    lines
-}
-
-fn is_help_heading(line: &str) -> bool {
-    line.starts_with("Fixed shortcuts") || line.starts_with("Configured bindings")
-}
-
-struct HelpLayout {
-    max_width: u16,
-    entries: Vec<(String, bool)>,
-}
-
-fn help_layout(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> HelpLayout {
-    let logical = super::help_overlay_lines(keys, presets);
-    let content_width = logical
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0);
-    let content_width = u16::try_from(content_width).unwrap_or(u16::MAX);
-    let max_width = content_width.saturating_add(4).max(44);
-    let modal_width = terminal_width.saturating_sub(4).min(max_width);
-    let inner_width = usize::from(modal_width.saturating_sub(2)).max(1);
-
-    let entries = logical
-        .into_iter()
-        .flat_map(|line| {
+    fn is_help_heading(line: &str) -> bool { line.starts_with("Fixed shortcuts") || line.starts_with("Configured bindings") }
+    fn help_layout(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> HelpLayout {
+        let logical = super::help_overlay_lines(keys, presets);
+        let content_width = logical.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+        let max_width = u16::try_from(content_width).unwrap_or(u16::MAX).saturating_add(4).max(44);
+        let inner_width = usize::from(terminal_width.saturating_sub(4).min(max_width).saturating_sub(2)).max(1);
+        let entries = logical.into_iter().flat_map(|line| {
             let heading = is_help_heading(&line);
-            wrap_message(&line, inner_width)
-                .into_iter()
-                .map(move |text| (text, heading))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    HelpLayout { max_width, entries }
-}
-
-pub(super) fn wrapped_help_line_count(
-    keys: &KeyConfig,
-    presets: &[u8; 5],
-    terminal_width: u16,
-) -> usize {
-    help_layout(keys, presets, terminal_width).entries.len()
-}
-
-/// Number of help lines visible at `terminal_height`.
-///
-/// When the overlay cannot show every line it fills the terminal, reserves
-/// one row for the position indicator, and scrolls the remaining rows.
-pub(super) fn visible_help_lines(total: usize, terminal_height: u16) -> usize {
-    let max_inner = usize::from(terminal_height.saturating_sub(2));
-    if total <= max_inner {
-        total
-    } else {
-        usize::from(terminal_height.saturating_sub(3))
+            wrap_message(&line, inner_width).into_iter().map(move |text| (text, heading))
+        }).collect();
+        HelpLayout { max_width, entries }
     }
-}
-
-/// Dynamic footer hints for the help overlay.
-pub(super) fn footer_hints(scrollable: bool) -> Vec<FooterHint> {
-    let mut hints = Vec::new();
-    if scrollable {
-        hints.push(FooterHint::optional("↑/↓ scroll"));
-        hints.push(FooterHint::optional("PgUp/PgDn page"));
+    pub(super) fn wrapped_help_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize { help_layout(keys, presets, terminal_width).entries.len() }
+    pub(super) fn visible_help_lines(total: usize, terminal_height: u16) -> usize {
+        let max_inner = usize::from(terminal_height.saturating_sub(2));
+        if total <= max_inner { total } else { usize::from(terminal_height.saturating_sub(3)) }
     }
-    hints.push(FooterHint::essential("Esc/?/Enter close"));
-    hints
-}
-
-/// Draw the key help overlay centered over the main screen.
-pub(super) fn draw_help_overlay(
-    f: &mut Frame,
-    area: Rect,
-    keys: &KeyConfig,
-    presets: &[u8; 5],
-    scroll: usize,
-    theme: &Theme,
-) {
-    let layout = help_layout(keys, presets, area.width);
-    let entries = layout.entries;
-    let total = entries.len();
-    let scrollable = total > usize::from(area.height.saturating_sub(2));
-    let desired_height = if scrollable {
-        area.height
-    } else {
-        (total as u16).saturating_add(2)
-    };
-    let modal = ModalFrame::new(area, layout.max_width, desired_height, " Key help ", theme);
-    let inner = modal.render(f);
-
-    let visible = visible_help_lines(total, area.height).max(1);
-    let max_scroll = total.saturating_sub(visible);
-    let scroll = scroll.min(max_scroll);
-    let end = (scroll + visible).min(total);
-
-    let heading = theme.heading();
-    let mut text: Vec<Line> = entries[scroll..end]
-        .iter()
-        .map(|(line, is_heading)| {
-            if *is_heading {
-                Line::from(Span::styled(line.clone(), heading))
-            } else {
-                Line::from(line.clone())
-            }
-        })
-        .collect();
-
-    if scrollable {
-        text.push(Line::from(Span::styled(
-            format!("{}–{}/{}", scroll + 1, end, total),
-            theme.muted(),
-        )));
+    pub(super) fn footer_hints(scrollable: bool) -> Vec<FooterHint> {
+        let mut hints = Vec::new();
+        if scrollable {
+            hints.push(FooterHint::optional("↑/↓ scroll"));
+            hints.push(FooterHint::optional("PgUp/PgDn page"));
+        }
+        hints.push(FooterHint::essential("Esc/?/Enter close"));
+        hints
     }
-
-    f.render_widget(Paragraph::new(text), inner);
+    pub(super) fn draw_help_overlay(f: &mut Frame, area: Rect, keys: &KeyConfig, presets: &[u8; 5], scroll: usize, theme: &Theme) {
+        let layout = help_layout(keys, presets, area.width);
+        let total = layout.entries.len();
+        let scrollable = total > usize::from(area.height.saturating_sub(2));
+        let desired_height = if scrollable { area.height } else { (total as u16).saturating_add(2) };
+        let inner = ModalFrame::new(area, layout.max_width, desired_height, " Key help ", theme).render(f);
+        let visible = visible_help_lines(total, area.height).max(1);
+        let scroll = scroll.min(total.saturating_sub(visible));
+        let end = (scroll + visible).min(total);
+        let heading = theme.heading();
+        let mut text: Vec<Line> = layout.entries[scroll..end].iter().map(|(line, is_heading)| if *is_heading { Line::from(Span::styled(line.clone(), heading)) } else { Line::from(line.clone()) }).collect();
+        when!(scrollable => text.push(Line::from(Span::styled(format!("{}–{}/{}", scroll + 1, end, total), theme.muted()))));
+        f.render_widget(Paragraph::new(text), inner);
+    }
 }
 
 #[cfg(test)]

@@ -4,13 +4,10 @@ use crate::config_editor::ConfigEditor;
 use crate::device_editor::{DeviceEditor, DeviceView};
 use crate::device_picker::DevicePicker;
 use crate::headset::{BatteryState, SIDETONE_MAX};
-use ratatui::{
-    Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
-    text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph},
-};
-
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
 mod config;
 mod device;
 mod equalizer;
@@ -19,120 +16,84 @@ mod help;
 mod modal;
 mod picker;
 mod theme;
-
-pub use theme::Theme;
-
 use modal::{push_wrapped, wrap_message};
-
-/// Smallest terminal supported by the full layout.
+pub use theme::Theme;
+macro_rules! match_map {
+    ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => { match $value { $($pat $(if $guard)? => $val),+ } };
+}
+macro_rules! styled_line {
+    ($style:expr; $($arg:tt)*) => { Line::from(Span::styled(format!($($arg)*), $style)) };
+}
+fn panel(title: &'static str, theme: &Theme) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(theme.accent())
+        .title_style(theme.heading())
+}
 pub const MIN_TERMINAL_WIDTH: u16 = 40;
 pub const MIN_TERMINAL_HEIGHT: u16 = 12;
-
 const TITLE_HEIGHT: u16 = 3;
 const STATUS_MIN_HEIGHT: u16 = 3;
 const MAIN_MIN_HEIGHT: u16 = 3;
-
-/// Message shown when the terminal is below the minimum supported size.
 pub const TOO_SMALL_MESSAGE: &str = "Terminal too small — need at least 40x12";
-
-/// Wrap the verbose capabilities summary to `width` terminal columns.
-///
-/// An empty capability list yields no lines. Every returned line fits within
-/// `width`, splitting individual capability names if they are too long.
 fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
     if capabilities.is_empty() {
         return Vec::new();
     }
-
     let width = width.max(1);
     let indent = "    ";
     let mut lines: Vec<String> = Vec::new();
     let mut current = format!("  Capabilities ({}):", capabilities.len());
-    let mut first_line = true;
-    let mut has_item = false;
-
     for (index, capability) in capabilities.iter().enumerate() {
-        let mut item = capability.trim().to_string();
-        if index + 1 < capabilities.len() {
-            item.push(',');
-        }
+        let suffix = match_map! { index + 1 < capabilities.len(); true => ",", false => "" };
+        let item = format!("{}{suffix}", capability.trim());
         let item_chars: Vec<char> = item.chars().collect();
-
-        let separator = if has_item || first_line { " " } else { "" };
-        let available = width.saturating_sub(current.chars().count() + separator.chars().count());
+        let available = width.saturating_sub(current.chars().count() + 1);
         if item_chars.len() <= available {
-            current.push_str(separator);
+            current.push(' ');
             current.push_str(&item);
-            has_item = true;
             continue;
         }
-
-        if has_item || first_line {
-            lines.push(std::mem::take(&mut current));
-            current = indent.to_string();
-            first_line = false;
-        }
-
+        lines.push(std::mem::take(&mut current));
+        current = indent.to_string();
         let available = width.saturating_sub(current.chars().count());
         if item_chars.len() <= available {
             current.push_str(&item);
-            has_item = true;
             continue;
         }
-
         let mut position = 0;
         while position < item_chars.len() {
             if current.chars().count() >= width {
                 lines.push(std::mem::take(&mut current));
-                current = indent.to_string();
-                if current.chars().count() >= width {
-                    current.clear();
-                }
+                current = match_map! { width > 4; true => indent, false => "" }.to_string();
             }
             let available = width.saturating_sub(current.chars().count());
-            if available == 0 {
-                lines.push(std::mem::take(&mut current));
-                continue;
-            }
             let end = (position + available).min(item_chars.len());
-            let chunk: String = item_chars[position..end].iter().collect();
-            current.push_str(&chunk);
+            current.extend(item_chars[position..end].iter().copied());
             position = end;
             if position < item_chars.len() {
                 lines.push(std::mem::take(&mut current));
-                current = indent.to_string();
-                if current.chars().count() >= width {
-                    current.clear();
-                }
+                current = match_map! { width > 4; true => indent, false => "" }.to_string();
             }
         }
-        has_item = true;
     }
-
-    if has_item || !current.trim().is_empty() {
-        lines.push(current.trim_end().to_string());
-    }
-
-    let mut clamped = Vec::new();
-    for line in lines {
-        clamped.extend(wrap_message(&line, width));
-    }
-    clamped
+    lines.push(current.trim_end().to_string());
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_message(&line, width))
+        .collect()
 }
-
-fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect, theme: &Theme) {
-    let width = usize::from(area.width.max(1));
-    let wrapped = wrap_message(TOO_SMALL_MESSAGE, width);
+fn draw_too_small(f: &mut Frame, area: Rect, theme: &Theme) {
+    let wrapped = wrap_message(TOO_SMALL_MESSAGE, usize::from(area.width.max(1)));
     let height = (wrapped.len() as u16).min(area.height);
     let y = area.y + area.height.saturating_sub(height) / 2;
-    let rect = ratatui::layout::Rect::new(area.x, y, area.width, height);
     let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
     let paragraph = Paragraph::new(text)
         .alignment(Alignment::Center)
         .style(theme.warning());
-    f.render_widget(paragraph, rect);
+    f.render_widget(paragraph, Rect::new(area.x, y, area.width, height));
 }
-
 struct Overlays<'a> {
     editor: Option<&'a ConfigEditor>,
     help_scroll: Option<usize>,
@@ -140,189 +101,37 @@ struct Overlays<'a> {
     picker: Option<&'a DevicePicker>,
     theme: &'a Theme,
 }
-
-pub fn draw_with_modal(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: None,
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
+macro_rules! draw_wrapper {
+    ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),*) => $($field:ident: $value:expr),* $(,)?) => {
+        $(#[$meta])*
+        pub fn $name(f: &mut Frame, state: &UiState, keys: &KeyConfig, $($arg: $ty,)* theme: &Theme) {
+            draw_with_overlays(f, state, keys, Overlays { $($field: $value,)* theme });
+        }
+    };
 }
-
-/// Draw the main screen with the optional configuration modal and help
-/// overlay.
-#[allow(dead_code)]
-pub fn draw_with_help(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    show_help: bool,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: show_help.then_some(0),
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the help overlay at a saved scroll offset.
-pub fn draw_with_help_scroll(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    scroll: usize,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: Some(scroll),
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the optional device controls modal.
-pub fn draw_with_device(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    device: Option<&DeviceEditor>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: None,
-            device,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the headset picker modal.
-pub fn draw_with_picker(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    picker: Option<&DevicePicker>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor: None,
-            help_scroll: None,
-            device: None,
-            picker,
-            theme,
-        },
-    );
-}
-
+draw_wrapper!(fn draw_with_modal(editor: Option<&ConfigEditor>) => editor: editor, help_scroll: None, device: None, picker: None,);
+draw_wrapper!(#[allow(dead_code)] fn draw_with_help(editor: Option<&ConfigEditor>, show_help: bool) => editor: editor, help_scroll: show_help.then_some(0), device: None, picker: None,);
+draw_wrapper!(fn draw_with_help_scroll(editor: Option<&ConfigEditor>, scroll: usize) => editor: editor, help_scroll: Some(scroll), device: None, picker: None,);
+draw_wrapper!(fn draw_with_device(editor: Option<&ConfigEditor>, device: Option<&DeviceEditor>) => editor: editor, help_scroll: None, device: device, picker: None,);
+draw_wrapper!(fn draw_with_picker(picker: Option<&DevicePicker>) => editor: None, help_scroll: None, device: None, picker: picker,);
 fn overlay_footer_budget(area_height: u16, picker_open: bool) -> usize {
-    let inner_height = area_height.saturating_sub(2);
-    let budget = inner_height
-        .saturating_sub(TITLE_HEIGHT + MAIN_MIN_HEIGHT + 1)
+    let budget = area_height
+        .saturating_sub(2 + TITLE_HEIGHT + MAIN_MIN_HEIGHT + 1)
         .clamp(1, footer::MAX_FOOTER_LINES as u16) as usize;
     if picker_open {
-        // Keep enough rows above the footer for the compact picker popup
-        // (preview, five grid rows and an error row plus borders).
-        budget.min(usize::from(area_height.saturating_sub(10)).max(1))
-    } else {
-        budget
+        return budget.min(usize::from(area_height.saturating_sub(10)).max(1));
     }
+    budget
 }
-
-fn dynamic_footer_hints(
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    help_scroll: Option<usize>,
-    device: Option<&DeviceEditor>,
-    picker: Option<&DevicePicker>,
-    area: Rect,
-) -> Vec<footer::FooterHint> {
-    if picker.is_some() {
-        return picker::footer_hints();
-    }
-    if let Some(device) = device {
-        return device::footer_hints(device);
-    }
-    if let Some(editor) = editor {
-        return config::footer_hints(editor);
-    }
-    if help_scroll.is_some() {
-        let total = help_overlay_line_count(keys, &state.presets, area.width);
-        let scrollable = total > usize::from(area.height.saturating_sub(4));
-        return help::footer_hints(scrollable);
-    }
-    Vec::new()
-}
-
 fn device_equalizer_error(editor: &DeviceEditor, state_error: bool) -> bool {
-    if editor.message.is_none() && !state_error {
-        return false;
-    }
-    match editor.view() {
-        DeviceView::EqualizerCurve(custom) => custom.profile_overlay().is_none(),
-        DeviceView::Parametric(param) => param.profile_overlay().is_none(),
-        _ => false,
-    }
+    (state_error || editor.message.is_some())
+        && (matches!(editor.view(), DeviceView::EqualizerCurve(c) if c.profile_overlay().is_none())
+            || matches!(editor.view(), DeviceView::Parametric(p) if p.profile_overlay().is_none()))
 }
-
 fn device_footer_budget(editor: &DeviceEditor, state_error: bool, area_height: u16) -> usize {
-    // Long equalizer errors need the modal's full height at the minimum
-    // terminal sizes; their essential editor hints still fit one footer row.
-    if device_equalizer_error(editor, state_error) && area_height <= 13 {
-        1
-    } else {
-        overlay_footer_budget(area_height, editor.is_color_picker_open())
-    }
+    match_map! { device_equalizer_error(editor, state_error) && area_height <= 13;
+    true => 1, false => overlay_footer_budget(area_height, editor.is_color_picker_open()), }
 }
-
-/// Area above the dynamic footer for a device modal or its light color
-/// picker.
-///
-/// Uses the same hint and budget layout as [`draw_with_overlays`], including
-/// picker grid/hex/error modes and the compact equalizer-error footer
-/// override, so pointer hit testing shares the rendering geometry for every
-/// device modal state.
 pub(crate) fn device_overlay_area(
     editor: &DeviceEditor,
     state: &UiState,
@@ -335,17 +144,9 @@ pub(crate) fn device_overlay_area(
     let footer_width = usize::from(width.saturating_sub(2));
     let budget = device_footer_budget(editor, state.last_error.is_some(), height);
     let hints = device::footer_hints(editor);
-    let footer_height =
-        footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
-    Rect::new(
-        0,
-        0,
-        width,
-        height.saturating_sub(1).saturating_sub(footer_height),
-    )
+    let rows = footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
+    Rect::new(0, 0, width, height.saturating_sub(1).saturating_sub(rows))
 }
-
-/// Visible help overlay lines when the main footer reserves its rows.
 pub(crate) fn help_overlay_visible_lines(
     state: &UiState,
     keys: &KeyConfig,
@@ -353,16 +154,51 @@ pub(crate) fn help_overlay_visible_lines(
     height: u16,
 ) -> usize {
     let total = help_overlay_line_count(keys, &state.presets, width);
-    let scrollable_hint = total > usize::from(height.saturating_sub(4));
-    let hints = help::footer_hints(scrollable_hint);
+    let hints = help::footer_hints(total > usize::from(height.saturating_sub(4)));
     let footer_width = usize::from(width.saturating_sub(2));
     let budget = overlay_footer_budget(height, false);
-    let footer_height =
-        footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
-    let overlay_height = height.saturating_sub(1).saturating_sub(footer_height);
-    help_visible_lines(total, overlay_height)
+    let rows = footer::build_dynamic_footer_lines(&hints, footer_width, budget).len() as u16;
+    help_visible_lines(total, height.saturating_sub(1).saturating_sub(rows))
 }
-
+fn verbose_status_lines(
+    state: &UiState,
+    keys: &KeyConfig,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let style = theme.muted();
+    let mode = match_map! { state.mode.is_test(); true => "Test", false => "Normal" };
+    let side = match_map! { state.has_sidetone; true => "supported", false => "unavailable" };
+    let src = match_map! { state.sidetone_reported; true => "read from device", _ => "remembered by this app" };
+    let key = match_map! { *keys == KeyConfig::default(); true => "default", _ => "customized" };
+    let mut out = Vec::new();
+    out.push(styled_line!(style; "  State: {}   Mode: {mode}", state.battery_state.label()));
+    if let Some(voltage) = state.battery_voltage_mv {
+        out.push(styled_line!(style; "  Voltage: {voltage} mV"));
+    }
+    out.push(
+        styled_line!(style; "  Sidetone: {side}   Level: {}/{}", state.sidetone, SIDETONE_MAX),
+    );
+    out.push(styled_line!(style; "  Level source: {src}"));
+    out.push(styled_line!(style; "  Keys: {key}"));
+    let mut timing_parts = Vec::new();
+    if let Some(minutes) = state.time_to_empty_min {
+        timing_parts.push(format!("Remaining: {} left", format_minutes(minutes)));
+    }
+    if let Some(minutes) = state.time_to_full_min {
+        timing_parts.push(format!("Full in: {}", format_minutes(minutes)));
+    }
+    if !timing_parts.is_empty() {
+        out.push(styled_line!(style; "  {}", timing_parts.join("   ")));
+    }
+    if let Some(mix) = state.chatmix {
+        out.push(styled_line!(style; "  Chatmix: {}/{}", mix.min(SIDETONE_MAX), SIDETONE_MAX));
+    }
+    for line in wrap_capabilities(&state.capabilities, width) {
+        out.push(Line::from(Span::styled(line, style)));
+    }
+    out
+}
 fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays: Overlays<'_>) {
     let Overlays {
         editor,
@@ -377,139 +213,37 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         return;
     }
     let status_inner_width = area.width.saturating_sub(4) as usize;
-
-    // Title
-    let title_text = if state.mode.is_test() {
-        "Headset TUI — simulated device"
-    } else {
-        "Headset TUI"
-    };
+    let title_text = match_map! { state.mode.is_test(); true => "Headset TUI — simulated device", false => "Headset TUI" };
     let title = Paragraph::new(title_text)
         .alignment(Alignment::Center)
         .style(theme.heading());
-
-    // Battery status
-    let battery_style = if state.battery_state == BatteryState::Charging {
-        theme.accent()
-    } else if state.battery.unwrap_or_default() > 50 {
-        theme.success()
-    } else if state.battery.unwrap_or_default() >= 15 {
-        theme.warning()
-    } else {
-        theme.error()
-    };
-
-    let remaining = state
-        .time_to_empty_min
-        .map(|minutes| format!(" ({} left)", format_minutes(minutes)))
-        .unwrap_or_default();
-    let mut battery_text = vec![match state.battery {
-        Some(level) if level >= 0 => Line::from(vec![Span::styled(
-            format!("󰋎 Battery: {level}% - {}{remaining}", state.device_name),
-            battery_style,
-        )]),
-        _ => Line::from(vec![Span::styled("󰋎 Battery: Error", theme.error())]),
-    }];
-
+    let level = state.battery.unwrap_or_default();
+    let battery_style = match_map! { state.battery_state;
+    BatteryState::Charging => theme.accent(),
+    _ => match_map! { level; 51.. => theme.success(), 15..=50 => theme.warning(), _ => theme.error() }, };
+    let remaining = match_map! { state.time_to_empty_min; Some(minutes) => format!(" ({} left)", format_minutes(minutes)), None => String::new() };
+    let battery_line = match_map! { state.battery;
+    Some(level) if level >= 0 => styled_line!(battery_style; "󰋎 Battery: {level}% - {}{remaining}", state.device_name),
+    _ => styled_line!(theme.error(); "󰋎 Battery: Error"), };
+    let mut battery_text = vec![battery_line];
     if state.verbose_mode {
-        let detail = theme.muted();
-
-        battery_text.push(Line::from(Span::styled(
-            format!(
-                "  State: {}   Mode: {}",
-                state.battery_state.label(),
-                if state.mode.is_test() {
-                    "Test"
-                } else {
-                    "Normal"
-                }
-            ),
-            detail,
-        )));
-        if let Some(voltage) = state.battery_voltage_mv {
-            battery_text.push(Line::from(Span::styled(
-                format!("  Voltage: {voltage} mV"),
-                detail,
-            )));
-        }
-        battery_text.push(Line::from(Span::styled(
-            format!(
-                "  Sidetone: {}   Level: {}/{}",
-                if state.has_sidetone {
-                    "supported"
-                } else {
-                    "unavailable"
-                },
-                state.sidetone,
-                SIDETONE_MAX
-            ),
-            detail,
-        )));
-        battery_text.push(Line::from(Span::styled(
-            format!(
-                "  Level source: {}",
-                if state.sidetone_reported {
-                    "read from device"
-                } else {
-                    "remembered by this app"
-                }
-            ),
-            detail,
-        )));
-        battery_text.push(Line::from(Span::styled(
-            format!(
-                "  Keys: {}",
-                if *keys == KeyConfig::default() {
-                    "default"
-                } else {
-                    "customized"
-                }
-            ),
-            detail,
-        )));
-        let mut timing_parts = Vec::new();
-        if let Some(minutes) = state.time_to_empty_min {
-            timing_parts.push(format!("Remaining: {} left", format_minutes(minutes)));
-        }
-        if let Some(minutes) = state.time_to_full_min {
-            timing_parts.push(format!("Full in: {}", format_minutes(minutes)));
-        }
-        if !timing_parts.is_empty() {
-            battery_text.push(Line::from(Span::styled(
-                format!("  {}", timing_parts.join("   ")),
-                detail,
-            )));
-        }
-        if let Some(chatmix) = state.chatmix {
-            battery_text.push(Line::from(Span::styled(
-                format!("  Chatmix: {}/{}", chatmix.min(SIDETONE_MAX), SIDETONE_MAX),
-                detail,
-            )));
-        }
-        for line in wrap_capabilities(&state.capabilities, status_inner_width) {
-            battery_text.push(Line::from(Span::styled(line, detail)));
-        }
+        battery_text.extend(verbose_status_lines(state, keys, status_inner_width, theme));
     }
-
     if let Some(error) = &state.last_error {
-        push_wrapped(
-            &mut battery_text,
-            &format!("󰅚 {error}"),
-            status_inner_width,
-            theme.error(),
-        );
+        let text = format!("󰅚 {error}");
+        push_wrapped(&mut battery_text, &text, status_inner_width, theme.error());
     }
-
     let inner_height = area.height.saturating_sub(2);
     let footer_width = area.width.saturating_sub(2) as usize;
-    let overlay_active =
-        editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
-    let footer_lines = if overlay_active {
-        let budget = match device {
-            Some(device) => device_footer_budget(device, state.last_error.is_some(), area.height),
-            None => overlay_footer_budget(area.height, false),
-        };
-        let hints = dynamic_footer_hints(state, keys, editor, help_scroll, device, picker, area);
+    let overlay = editor.is_some() || help_scroll.is_some() || device.is_some() || picker.is_some();
+    let footer_lines = if overlay {
+        let budget = match_map! { device; Some(device) => device_footer_budget(device, state.last_error.is_some(), area.height), None => overlay_footer_budget(area.height, false) };
+        let hints = match_map! { (picker, device, editor, help_scroll);
+        (Some(_), _, _, _) => picker::footer_hints(),
+        (_, Some(device), _, _) => device::footer_hints(device),
+        (_, _, Some(editor), _) => config::footer_hints(editor),
+        (_, _, _, Some(_)) => help::footer_hints(help_overlay_line_count(keys, &state.presets, area.width) > usize::from(area.height.saturating_sub(4))),
+        _ => Vec::new(), };
         footer::build_dynamic_footer_lines(&hints, footer_width, budget)
     } else {
         let budget = inner_height
@@ -518,117 +252,56 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
         footer::build_footer_lines(state, keys, footer_width, budget)
     };
     let footer_height = footer_lines.len() as u16;
-
-    let status_available = inner_height.saturating_sub(
-        TITLE_HEIGHT
-            .saturating_add(MAIN_MIN_HEIGHT)
-            .saturating_add(footer_height),
-    );
-    let minimum_status_height = if state.verbose_mode {
-        STATUS_MIN_HEIGHT
-    } else {
-        5
-    };
-    let desired_status_height = (battery_text.len() as u16)
-        .saturating_add(2)
-        .max(minimum_status_height);
-    let status_height = desired_status_height.min(status_available);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints(
-            [
-                Constraint::Length(TITLE_HEIGHT),
-                Constraint::Length(status_height),
-                Constraint::Min(MAIN_MIN_HEIGHT),
-                Constraint::Length(footer_height),
-            ]
-            .as_ref(),
-        )
-        .split(area);
-
+    let available = inner_height.saturating_sub(TITLE_HEIGHT + MAIN_MIN_HEIGHT + footer_height);
+    let min_status = match_map! { state.verbose_mode; true => STATUS_MIN_HEIGHT, false => 5 };
+    let desired = battery_text.len() as u16;
+    let desired = desired.saturating_add(2).max(min_status);
+    let status_height = desired.min(available);
+    let chunks = Layout::vertical([
+        Constraint::Length(TITLE_HEIGHT),
+        Constraint::Length(status_height),
+        Constraint::Min(MAIN_MIN_HEIGHT),
+        Constraint::Length(footer_height),
+    ])
+    .margin(1)
+    .split(area);
     f.render_widget(title, chunks[0]);
-
-    let status_title = if state.verbose_mode {
-        "Status — verbose"
-    } else {
-        "Status"
-    };
-    let battery = Paragraph::new(battery_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(status_title)
-            .border_style(theme.accent())
-            .title_style(theme.heading()),
-    );
+    let status = match_map! { state.verbose_mode; true => "Status — verbose", false => "Status" };
+    let battery = Paragraph::new(battery_text).block(panel(status, theme));
     f.render_widget(battery, chunks[1]);
-
-    // Sidetone slider
     if state.has_sidetone {
         let gauge = Gauge::default()
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Sidetone Level")
-                    .border_style(theme.accent())
-                    .title_style(theme.heading()),
-            )
+            .block(panel("Sidetone Level", theme))
             .gauge_style(theme.accent())
             .percent((f64::from(state.sidetone) / f64::from(SIDETONE_MAX) * 100.0) as u16)
             .label(format!("{}/{}", state.sidetone, SIDETONE_MAX));
         f.render_widget(gauge, chunks[2]);
     } else {
-        let text = Paragraph::new("Sidetone: not available").block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Sidetone")
-                .border_style(theme.accent())
-                .title_style(theme.heading()),
-        );
+        let text = Paragraph::new("Sidetone: not available").block(panel("Sidetone", theme));
         f.render_widget(text, chunks[2]);
     }
-
-    let overlay_area = Rect::new(
-        area.x,
-        area.y,
-        area.width,
-        chunks[3].y.saturating_sub(area.y),
-    );
-
-    if let Some(scroll) = help_scroll {
-        help::draw_help_overlay(f, overlay_area, keys, &state.presets, scroll, theme);
-    }
-
-    if let Some(editor) = editor {
-        config::draw_config_modal(f, overlay_area, state, editor, theme);
-    }
-
-    if let Some(device) = device {
-        device::draw_device_modal(f, overlay_area, state, device, theme);
-    }
-
-    if let Some(picker) = picker {
-        picker::draw_device_picker(f, overlay_area, state, picker, theme);
-    }
-
+    let overlay_height = chunks[3].y.saturating_sub(area.y);
+    let overlay_area = Rect::new(area.x, area.y, area.width, overlay_height);
+    match_map! { help_scroll; Some(scroll) => help::draw_help_overlay(f, overlay_area, keys, &state.presets, scroll, theme), None => () }
+    match_map! { editor; Some(editor) => config::draw_config_modal(f, overlay_area, state, editor, theme), None => () }
+    match_map! { device; Some(device) => device::draw_device_modal(f, overlay_area, state, device, theme), None => () }
+    match_map! { picker; Some(picker) => picker::draw_device_picker(f, overlay_area, state, picker, theme), None => () }
     footer::draw_footer(f, chunks[3], &footer_lines, theme);
 }
-
-/// Logical lines of the key help overlay before width-aware wrapping.
-pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
-    help::help_overlay_lines(keys, presets)
+macro_rules! delegate_help {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $path:path;)*) => {
+        $(
+            pub fn $name($($arg: $ty),*) -> $ret {
+                $path($($arg),*)
+            }
+        )*
+    };
 }
-
-/// Number of wrapped help overlay lines at `terminal_width`.
-pub fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize {
-    help::wrapped_help_line_count(keys, presets, terminal_width)
+delegate_help! {
+    fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> => help::help_overlay_lines;
+    fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize => help::wrapped_help_line_count;
+    fn help_visible_lines(total: usize, terminal_height: u16) -> usize => help::visible_help_lines;
 }
-
-/// Number of help overlay lines visible at `terminal_height`.
-pub fn help_visible_lines(total: usize, terminal_height: u16) -> usize {
-    help::visible_help_lines(total, terminal_height)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

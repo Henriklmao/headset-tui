@@ -1,128 +1,73 @@
 //! Safe, user-level Waybar configuration installer.
-//!
-//! The package installation hook runs as root and therefore must never touch
-//! a user's Waybar configuration. Instead, this module implements
-//! `headset-tui --install-waybar-config`, which is run by the user, edits the
-//! user's own config file atomically, keeps a `.bak` copy, and never kills or
-//! restarts Waybar processes.
-
-use std::env;
-use std::fmt;
-use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-/// Waybar module name used in `modules-*` arrays and the root config object.
+use std::{env, fmt, fs, io};
 pub const MODULE_NAME: &str = "custom/headsetcontrol";
-
 const BINARY_PATH: &str = "/usr/bin/headset-tui";
-
-/// Result of an installation run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// The module definition and `modules-right` entry already exist.
-    AlreadyConfigured,
-    /// The configuration file was changed.
-    Updated {
-        added_definition: bool,
-        added_to_modules_right: bool,
-        has_modules_right: bool,
-    },
+const NO_TERMINAL: &str = "neither alacritty nor kitty was found and $TERMINAL is not set";
+macro_rules! match_map { ($v:expr; $($p:pat $(if $g:expr)? => $e:expr),+ $(,)?) => { match $v { $($p $(if $g)? => $e),+ } }; }
+macro_rules! decl { ($($item:item)*) => { $($item)* }; }
+macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
+decl! {
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum Outcome { AlreadyConfigured, Updated { added_definition: bool, added_to_modules_right: bool, has_modules_right: bool } }
+    impl Outcome { fn updated((added_definition, added_to_modules_right, has_modules_right): (bool, bool, bool)) -> Self { Self::Updated { added_definition, added_to_modules_right, has_modules_right } } }
+    #[derive(Debug)] pub enum Error { Io(io::Error), InvalidJsonc(String), InvalidTerminal, NoHome, NoTerminal }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, String, Other }
+    #[derive(Debug, Clone, Copy)] struct Token { kind: Kind, start: usize, end: usize }
+    #[derive(Default)] struct Analysis { root_open: usize, root_close: usize, has_definition: bool, modules_right: Option<usize>, contains_module: bool }
+    impl Analysis { fn new(root_close: usize) -> Self { Self { root_close, ..Default::default() } } }
+    type Parsed = (Vec<Token>, Vec<Option<usize>>, Analysis);
+    struct Member { key: String, value_index: usize }
+    struct Parser<'a> { input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>] }
+    impl<'a> Parser<'a> { fn new(input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>]) -> Self { Self { input, tokens, matching } } }
 }
-
-/// Errors that can happen while installing the Waybar configuration.
-#[derive(Debug)]
-pub enum Error {
-    Io(io::Error),
-    InvalidJsonc(String),
-    InvalidTerminal,
-    NoHome,
-    NoTerminal,
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(err) => write!(f, "{err}"),
-            Error::InvalidJsonc(message) => write!(f, "invalid Waybar config: {message}"),
-            Error::InvalidTerminal => write!(f, "the terminal command contains unsafe characters"),
-            Error::NoHome => write!(f, "could not determine the configuration directory"),
-            Error::NoTerminal => write!(
-                f,
-                "neither alacritty nor kitty was found and $TERMINAL is not set"
-            ),
-        }
+        match_map! { self;
+        Self::Io(err) => write!(f, "{err}"), Self::InvalidJsonc(message) => write!(f, "invalid Waybar config: {message}"),
+        Self::InvalidTerminal => write!(f, "the terminal command contains unsafe characters"), Self::NoHome => write!(f, "could not determine the configuration directory"),
+        Self::NoTerminal => write!(f, "{NO_TERMINAL}"), }
     }
 }
-
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(err) => Some(err),
-            _ => None,
-        }
+        match_map! { self; Self::Io(err) => Some(err), _ => None }
     }
 }
-
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
-        Error::Io(err)
+        Self::Io(err)
     }
 }
-
-/// Find the Waybar config and install the module into it.
-///
-/// Returns `Ok(None)` when no Waybar config exists. In that case nothing is
-/// created or changed.
 pub fn install_default() -> Result<Option<(Outcome, PathBuf)>, Error> {
     let Some(path) = find_config()? else {
         return Ok(None);
     };
     let terminal = detect_terminal()?;
-    let outcome = install_in_file(&path, &terminal)?;
-    Ok(Some((outcome, path)))
+    Ok(Some((install_in_file(&path, &terminal)?, path)))
 }
-
 fn find_config() -> Result<Option<PathBuf>, Error> {
-    let base = dirs::config_dir().ok_or(Error::NoHome)?;
-    let waybar = base.join("waybar");
-    for name in ["config.jsonc", "config.json", "config"] {
-        let candidate = waybar.join(name);
-        if candidate.is_file() {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
+    let waybar = dirs::config_dir().ok_or(Error::NoHome)?.join("waybar");
+    let candidates = ["config.jsonc", "config.json", "config"].map(|name| waybar.join(name));
+    Ok(candidates.into_iter().find(|path| path.is_file()))
 }
-
 fn has_executable(name: &str) -> bool {
-    let Some(paths) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&paths).any(|directory| {
-        let candidate = directory.join(name);
-        fs::metadata(&candidate)
-            .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
+    env::var_os("PATH").is_some_and(|paths| {
+        env::split_paths(&paths)
+            .any(|dir| fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && is_executable(&m)))
     })
 }
-
 #[cfg(unix)]
 fn is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
-
 #[cfg(not(unix))]
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
-
 fn detect_terminal() -> Result<String, Error> {
-    if has_executable("alacritty") {
-        return Ok("alacritty -e".to_string());
-    }
-    if has_executable("kitty") {
-        return Ok("kitty".to_string());
+    for (name, command) in [("alacritty", "alacritty -e"), ("kitty", "kitty")] {
+        skip_if!(has_executable(name) => return Ok(command.to_string()));
     }
     if let Some(terminal) = env::var_os("TERMINAL") {
         let terminal = terminal.to_string_lossy().trim().to_string();
@@ -133,506 +78,238 @@ fn detect_terminal() -> Result<String, Error> {
     }
     Err(Error::NoTerminal)
 }
-
 fn validate_terminal(terminal: &str) -> Result<(), Error> {
-    if terminal
-        .chars()
-        .any(|character| character.is_control() || matches!(character, '"' | '\\'))
-    {
-        Err(Error::InvalidTerminal)
-    } else {
-        Ok(())
-    }
+    let safe_punctuation = |c: char| {
+        matches!(
+            c,
+            ' ' | '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',' | '=' | '%' | '~'
+        )
+    };
+    let safe = !terminal.is_empty()
+        && terminal == terminal.trim()
+        && terminal
+            .chars()
+            .all(|c| c.is_alphanumeric() || safe_punctuation(c));
+    safe.then_some(()).ok_or(Error::InvalidTerminal)
 }
-
 fn module_definition(terminal: &str) -> String {
     format!(
-        "  \"{MODULE_NAME}\": {{
-    \"exec\": \"{BINARY_PATH} --waybar-status\",
-    \"return-type\": \"json\",
-    \"interval\": 10,
-    \"format\": \"{{text}}\",
-    \"tooltip\": true,
-    \"on-click\": \"{terminal} {BINARY_PATH}\",
-    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",
-    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",
-    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\"
-  }}"
+        "  \"{MODULE_NAME}\": {{\n    \"exec\": \"{BINARY_PATH} --waybar-status\",\n    \"return-type\": \"json\",\n    \"interval\": 10,\n    \"format\": \"{{text}}\",\n    \"tooltip\": true,\n    \"on-click\": \"{terminal} {BINARY_PATH}\",\n    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",\n    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",\n    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\"\n  }}"
     )
 }
-
-/// Edit `path` in place with the module definition for `terminal`.
+fn line_indent(gap: &str) -> Option<String> {
+    let tail = gap.rsplit_once('\n')?.1;
+    let end = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+    Some(tail[..end].to_string())
+}
 pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     validate_terminal(terminal)?;
-
     // Follow symlinks so a dotfiles-managed config keeps its symlink.
     let canonical = fs::canonicalize(path)?;
     let input = fs::read_to_string(&canonical)?;
-    let document = parse_document(&input)?;
-    let root_has_members = document.analysis.root_close > document.analysis.root_open + 1;
-
-    let mut edits: Vec<Edit> = Vec::new();
-    let mut added_definition = false;
-    let mut added_to_modules_right = false;
-
-    if !document.analysis.has_definition {
+    let (tokens, matching, analysis) = parse_document(&input)?;
+    let root_has_members = analysis.root_close > analysis.root_open + 1;
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    let (mut added_definition, mut added_to_modules_right) = (false, false);
+    if !analysis.has_definition {
         added_definition = true;
         let block = module_definition(terminal);
-        let text = if root_has_members {
-            format!("\n{block},")
-        } else {
-            format!("\n{block}\n")
-        };
-        edits.push(Edit {
-            position: document.tokens[document.analysis.root_open].end,
-            text,
-        });
+        let sep = if root_has_members { "," } else { "\n" };
+        let text = format!("\n{block}{sep}");
+        edits.push((tokens[analysis.root_open].end, text));
     }
-
-    if let Some(open_index) = document.analysis.modules_right
-        && !document.analysis.modules_right_contains_module
+    if let Some(open_index) = analysis.modules_right
+        && !analysis.contains_module
     {
         added_to_modules_right = true;
-        let open = document.tokens[open_index];
-        let close_index = document
-            .matching
-            .get(open_index)
-            .and_then(|value| *value)
-            .ok_or_else(|| Error::InvalidJsonc("unclosed modules-right array".to_string()))?;
-        let empty = open_index + 1 >= close_index;
-        let next_start = document
-            .tokens
-            .get(open_index + 1)
-            .map_or(open.end, |token| token.start);
+        let open = tokens[open_index];
+        let close = close_for(&matching, open_index, "unclosed modules-right array")?;
+        let empty = open_index + 1 >= close;
+        let next = tokens.get(open_index + 1);
+        let next_start = next.map_or(open.end, |t| t.start);
         let gap = input.get(open.end..next_start.max(open.end)).unwrap_or("");
-        let indent = gap.rfind('\n').map(|newline| {
-            gap[newline + 1..]
-                .chars()
-                .take_while(|character| matches!(character, ' ' | '\t'))
-                .collect::<String>()
-        });
-
-        let text = match (empty, indent) {
-            (true, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\""),
-            (true, None) => format!("\"{MODULE_NAME}\""),
-            (false, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\","),
-            (false, None) => format!("\"{MODULE_NAME}\", "),
-        };
-        edits.push(Edit {
-            position: open.end,
-            text,
-        });
+        let indent = line_indent(gap);
+        let text = match_map! { (empty, indent);
+        (true, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\""), (true, None) => format!("\"{MODULE_NAME}\""),
+        (false, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\","), (false, None) => format!("\"{MODULE_NAME}\", ") };
+        edits.push((open.end, text));
     }
-
-    if edits.is_empty() {
-        return Ok(Outcome::AlreadyConfigured);
+    skip_if!(edits.is_empty() => return Ok(Outcome::AlreadyConfigured));
+    let mut updated = input.clone();
+    edits.sort_by_key(|(position, _)| std::cmp::Reverse(*position));
+    for (position, text) in edits {
+        updated.insert_str(position, &text);
     }
-
-    let mut updated = input;
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.position));
-    for edit in edits {
-        updated.insert_str(edit.position, &edit.text);
-    }
-
-    // Refuse to write a config that our own scanner cannot read back.
     parse_document(&updated)?;
-    write_atomic(&canonical, &updated)?;
-
-    Ok(Outcome::Updated {
-        added_definition,
-        added_to_modules_right,
-        has_modules_right: document.analysis.modules_right.is_some(),
-    })
+    write_atomic(&canonical, &input, &updated)?;
+    let has_modules_right = analysis.modules_right.is_some();
+    let flags = (added_definition, added_to_modules_right, has_modules_right);
+    Ok(Outcome::updated(flags))
 }
-
-struct Edit {
-    position: usize,
-    text: String,
-}
-
-fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
+fn write_atomic(path: &Path, original: &str, content: &str) -> Result<(), Error> {
     let metadata = fs::metadata(path)?;
     let backup = with_suffix(path, ".bak");
-    fs::copy(path, &backup)?;
-
-    let temporary = with_suffix(path, &format!(".tmp.{}", std::process::id()));
-    let result = (|| -> Result<(), io::Error> {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::set_permissions(&temporary, metadata.permissions())?;
-        fs::rename(&temporary, path)
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(Error::Io)
+    crate::atomic_file::write_atomic_with_permissions(
+        &backup,
+        original.as_bytes(),
+        Some(metadata.permissions()),
+    )?;
+    crate::atomic_file::write_atomic(path, content.as_bytes())?;
+    Ok(())
 }
-
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    LeftBrace,
-    RightBrace,
-    LeftBracket,
-    RightBracket,
-    Colon,
-    Comma,
-    String,
-    Other,
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidJsonc(message.into())
 }
-
-#[derive(Debug, Clone, Copy)]
-struct Token {
-    kind: Kind,
-    start: usize,
-    end: usize,
+fn at_byte(message: &str, byte: usize) -> Error {
+    invalid(format!("{message} at byte {byte}"))
 }
-
-struct Analysis {
-    root_open: usize,
-    root_close: usize,
-    has_definition: bool,
-    modules_right: Option<usize>,
-    modules_right_contains_module: bool,
+fn close_for(matching: &[Option<usize>], index: usize, message: &str) -> Result<usize, Error> {
+    match_map! { matching.get(index); Some(&Some(close)) => Ok(close), _ => Err(invalid(message)) }
 }
-
-struct Document {
-    tokens: Vec<Token>,
-    matching: Vec<Option<usize>>,
-    analysis: Analysis,
+fn json_string(input: &str, token: Token, label: &str) -> Result<String, Error> {
+    serde_json::from_str(&input[token.start..token.end])
+        .map_err(|error| invalid(format!("invalid {label}: {error}")))
 }
-
-struct Member {
-    key: String,
-    value_index: usize,
-}
-
-fn parse_document(input: &str) -> Result<Document, Error> {
+fn parse_document(input: &str) -> Result<Parsed, Error> {
     let tokens = tokenize(input)?;
     let matching = matching_brackets(&tokens)?;
-    let analysis = analyze(input, &tokens, &matching)?;
-    Ok(Document {
-        tokens,
-        matching,
-        analysis,
-    })
+    let parser = Parser::new(input, &tokens, &matching);
+    let analysis = parser.analyze()?;
+    Ok((tokens, matching, analysis))
 }
-
+impl Parser<'_> {
+    fn token_at(&self, index: usize, message: &str) -> Result<&Token, Error> {
+        self.tokens.get(index).ok_or_else(|| invalid(message))
+    }
+    fn after_comma(&self, index: usize, close: usize) -> Result<usize, Error> {
+        if index >= close || self.tokens[index].kind == Kind::Comma {
+            return Ok(index + usize::from(index < close));
+        }
+        let start = self.tokens[index].start;
+        Err(invalid(format!("expected ',' before byte {start}")))
+    }
+    fn value_end(&self, index: usize) -> Result<usize, Error> {
+        let token = self.token_at(index, "unexpected end of value")?;
+        match_map! { token.kind;
+        Kind::LeftBrace | Kind::LeftBracket => Ok(close_for(self.matching, index, "unclosed value")? + 1),
+        Kind::String | Kind::Other => Ok(index + 1),
+        _ => Err(at_byte("unexpected token", token.start)) }
+    }
+    fn analyze(&self) -> Result<Analysis, Error> {
+        let first = self.token_at(0, "config is empty")?;
+        skip_if!(first.kind != Kind::LeftBrace => return Err(invalid("top-level value is not an object")));
+        let root_close = close_for(self.matching, 0, "unclosed root object")?;
+        let mut analysis = Analysis::new(root_close);
+        for member in self.object_members(0, root_close)? {
+            analysis.has_definition |= member.key == MODULE_NAME;
+            if member.key == "modules-right" {
+                let value = self.token_at(member.value_index, "missing modules-right value")?;
+                skip_if!(value.kind != Kind::LeftBracket => return Err(invalid("modules-right is not an array")));
+                analysis.modules_right = Some(member.value_index);
+                analysis.contains_module = self.array_contains_module(member.value_index)?;
+            }
+        }
+        Ok(analysis)
+    }
+    fn object_members(&self, open: usize, close: usize) -> Result<Vec<Member>, Error> {
+        let mut members = Vec::new();
+        let mut index = open + 1;
+        while index < close {
+            let key_token = self.token_at(index, "unexpected end of object")?;
+            skip_if!(key_token.kind != Kind::String => return Err(at_byte("expected object key", key_token.start)));
+            let key = json_string(self.input, *key_token, "object key")?;
+            let colon_index = index + 1;
+            let colon = self.tokens.get(colon_index);
+            skip_if!(colon_index >= close || colon.map(|t| t.kind) != Some(Kind::Colon) => return Err(at_byte("expected ':' after key", key_token.start)));
+            let value_index = colon_index + 1;
+            skip_if!(value_index >= close => return Err(at_byte("missing value for key", key_token.start)));
+            members.push(Member { key, value_index });
+            index = self.after_comma(self.value_end(value_index)?, close)?;
+        }
+        Ok(members)
+    }
+    fn array_contains_module(&self, open: usize) -> Result<bool, Error> {
+        let close = close_for(self.matching, open, "unclosed modules-right array")?;
+        let mut index = open + 1;
+        while index < close {
+            let token = self.tokens[index];
+            if token.kind == Kind::Comma {
+                index += 1;
+                continue;
+            }
+            skip_if!(token.kind == Kind::String && json_string(self.input, token, "string")? == MODULE_NAME => return Ok(true));
+            index = self.after_comma(self.value_end(index)?, close)?;
+        }
+        Ok(false)
+    }
+}
 fn tokenize(input: &str) -> Result<Vec<Token>, Error> {
     let bytes = input.as_bytes();
     let mut tokens = Vec::new();
-    let mut index = 0;
-
+    let mut index = 3 * usize::from(input.starts_with('\u{feff}'));
     while index < bytes.len() {
-        let byte = bytes[index];
-        match byte {
-            b' ' | b'\t' | b'\r' | b'\n' => index += 1,
-            0xEF if index == 0 && bytes.get(1) == Some(&0xBB) && bytes.get(2) == Some(&0xBF) => {
-                index += 3;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                let mut closed = false;
-                while index + 1 < bytes.len() {
-                    if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                        index += 2;
-                        closed = true;
-                        break;
-                    }
-                    index += 1;
-                }
-                if !closed {
-                    return Err(Error::InvalidJsonc(
-                        "unterminated block comment".to_string(),
-                    ));
-                }
-            }
-            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
-                let kind = match byte {
-                    b'{' => Kind::LeftBrace,
-                    b'}' => Kind::RightBrace,
-                    b'[' => Kind::LeftBracket,
-                    b']' => Kind::RightBracket,
-                    b':' => Kind::Colon,
-                    _ => Kind::Comma,
-                };
-                tokens.push(Token {
-                    kind,
-                    start: index,
-                    end: index + 1,
-                });
-                index += 1;
-            }
-            b'"' => {
-                let start = index;
-                index += 1;
-                let mut closed = false;
-                while index < bytes.len() {
-                    match bytes[index] {
-                        b'\\' => index += 2,
-                        b'"' => {
-                            index += 1;
-                            closed = true;
-                            break;
-                        }
-                        _ => index += 1,
-                    }
-                }
-                if !closed {
-                    return Err(Error::InvalidJsonc("unterminated string".to_string()));
-                }
-                tokens.push(Token {
-                    kind: Kind::String,
-                    start,
-                    end: index,
-                });
-            }
-            _ => {
-                let start = index;
-                while index < bytes.len() {
-                    let current = bytes[index];
-                    if current.is_ascii_whitespace()
-                        || matches!(current, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
-                        || (current == b'/'
-                            && matches!(bytes.get(index + 1), Some(b'/') | Some(b'*')))
-                    {
-                        break;
-                    }
-                    index += 1;
-                }
-                if index == start {
-                    index += 1;
-                } else {
-                    tokens.push(Token {
-                        kind: Kind::Other,
-                        start,
-                        end: index,
-                    });
-                }
-            }
-        }
+        let start = index;
+        let (kind, end) = match bytes[index] {
+            b' ' | b'\t' | b'\r' | b'\n' => (None, index + 1),
+            b'/' if bytes.get(index + 1) == Some(&b'/') => (None, line_end(input, index)),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => (None, block_end(bytes, index)?),
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => (Some(punct_kind(bytes[index])), index + 1),
+            b'"' => (Some(Kind::String), string_end(bytes, index + 1)?),
+            _ => other(bytes, index),
+        };
+        tokens.extend(kind.map(|kind| Token { kind, start, end }));
+        index = end;
     }
-
     Ok(tokens)
 }
-
+fn line_end(input: &str, index: usize) -> usize {
+    let tail = &input[index..];
+    tail.find('\n').map_or(input.len(), |offset| index + offset)
+}
+fn block_end(bytes: &[u8], index: usize) -> Result<usize, Error> {
+    let offset = bytes[index + 2..].windows(2).position(|w| w == b"*/");
+    Ok(index + offset.ok_or_else(|| invalid("unterminated block comment"))? + 4)
+}
+fn string_end(bytes: &[u8], mut index: usize) -> Result<usize, Error> {
+    while index < bytes.len() {
+        match_map! { bytes[index]; b'\\' => index += 2, b'"' => return Ok(index + 1), _ => index += 1 }
+    }
+    Err(invalid("unterminated string"))
+}
+fn other(bytes: &[u8], index: usize) -> (Option<Kind>, usize) {
+    let mut end = index;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
+        && !(bytes[end] == b'/' && matches!(bytes.get(end + 1), Some(b'/') | Some(b'*')))
+    {
+        end += 1;
+    }
+    ((end > index).then_some(Kind::Other), end.max(index + 1))
+}
+fn punct_kind(byte: u8) -> Kind {
+    match_map! { byte; b'{' => Kind::LeftBrace, b'}' => Kind::RightBrace, b'[' => Kind::LeftBracket, b']' => Kind::RightBracket, b':' => Kind::Colon, _ => Kind::Comma }
+}
 fn matching_brackets(tokens: &[Token]) -> Result<Vec<Option<usize>>, Error> {
     let mut matching = vec![None; tokens.len()];
     let mut stack: Vec<(usize, Kind)> = Vec::new();
-
     for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            Kind::LeftBrace => stack.push((index, Kind::RightBrace)),
-            Kind::LeftBracket => stack.push((index, Kind::RightBracket)),
-            Kind::RightBrace | Kind::RightBracket => {
-                let Some((open, expected)) = stack.pop() else {
-                    return Err(Error::InvalidJsonc(format!(
-                        "unmatched closing bracket at byte {}",
-                        token.start
-                    )));
-                };
-                if token.kind != expected {
-                    return Err(Error::InvalidJsonc(format!(
-                        "mismatched closing bracket at byte {}",
-                        token.start
-                    )));
-                }
-                matching[open] = Some(index);
-            }
-            _ => {}
-        }
+        match_map! { token.kind;
+        Kind::LeftBrace => stack.push((index, Kind::RightBrace)), Kind::LeftBracket => stack.push((index, Kind::RightBracket)),
+        Kind::RightBrace | Kind::RightBracket => {
+            let Some((open, expected)) = stack.pop() else { return Err(at_byte("unmatched closing bracket", token.start)); };
+            if token.kind != expected { return Err(at_byte("mismatched closing bracket", token.start)); }
+            matching[open] = Some(index);
+        }, _ => {} }
     }
-
-    if let Some((open, _)) = stack.pop() {
-        return Err(Error::InvalidJsonc(format!(
-            "unclosed bracket at byte {}",
-            tokens[open].start
-        )));
-    }
-
+    match_map! { stack.pop(); Some((open, _)) => return Err(at_byte("unclosed bracket", tokens[open].start)), None => {} }
     Ok(matching)
 }
-
-fn analyze(input: &str, tokens: &[Token], matching: &[Option<usize>]) -> Result<Analysis, Error> {
-    let Some(first) = tokens.first() else {
-        return Err(Error::InvalidJsonc("config is empty".to_string()));
-    };
-    if first.kind != Kind::LeftBrace {
-        return Err(Error::InvalidJsonc(
-            "top-level value is not an object".to_string(),
-        ));
-    }
-    let root_open = 0;
-    let root_close = matching
-        .first()
-        .and_then(|value| *value)
-        .ok_or_else(|| Error::InvalidJsonc("unclosed root object".to_string()))?;
-
-    let mut has_definition = false;
-    let mut modules_right = None;
-    let mut modules_right_contains_module = false;
-
-    for member in object_members(input, tokens, matching, root_open, root_close)? {
-        if member.key == MODULE_NAME {
-            has_definition = true;
-        }
-        if member.key == "modules-right" {
-            let value = tokens
-                .get(member.value_index)
-                .ok_or_else(|| Error::InvalidJsonc("missing modules-right value".to_string()))?;
-            if value.kind != Kind::LeftBracket {
-                return Err(Error::InvalidJsonc(
-                    "modules-right is not an array".to_string(),
-                ));
-            }
-            modules_right = Some(member.value_index);
-            modules_right_contains_module =
-                array_contains_module(input, tokens, matching, member.value_index)?;
-        }
-    }
-
-    Ok(Analysis {
-        root_open,
-        root_close,
-        has_definition,
-        modules_right,
-        modules_right_contains_module,
-    })
-}
-
-fn object_members(
-    input: &str,
-    tokens: &[Token],
-    matching: &[Option<usize>],
-    open: usize,
-    close: usize,
-) -> Result<Vec<Member>, Error> {
-    let mut members = Vec::new();
-    let mut index = open + 1;
-
-    while index < close {
-        let key_token = tokens
-            .get(index)
-            .ok_or_else(|| Error::InvalidJsonc("unexpected end of object".to_string()))?;
-        if key_token.kind != Kind::String {
-            return Err(Error::InvalidJsonc(format!(
-                "expected object key at byte {}",
-                key_token.start
-            )));
-        }
-        let key: String = serde_json::from_str(&input[key_token.start..key_token.end])
-            .map_err(|error| Error::InvalidJsonc(format!("invalid object key: {error}")))?;
-
-        let colon_index = index + 1;
-        if colon_index >= close
-            || tokens.get(colon_index).map(|token| token.kind) != Some(Kind::Colon)
-        {
-            return Err(Error::InvalidJsonc(format!(
-                "expected ':' after key at byte {}",
-                key_token.start
-            )));
-        }
-        let value_index = colon_index + 1;
-        if value_index >= close {
-            return Err(Error::InvalidJsonc(format!(
-                "missing value for key at byte {}",
-                key_token.start
-            )));
-        }
-
-        let after_value = value_end(tokens, matching, value_index)?;
-        members.push(Member { key, value_index });
-        index = after_value;
-
-        if index < close {
-            if tokens[index].kind == Kind::Comma {
-                index += 1;
-            } else {
-                return Err(Error::InvalidJsonc(format!(
-                    "expected ',' before byte {}",
-                    tokens[index].start
-                )));
-            }
-        }
-    }
-
-    Ok(members)
-}
-
-fn value_end(tokens: &[Token], matching: &[Option<usize>], index: usize) -> Result<usize, Error> {
-    let token = tokens
-        .get(index)
-        .ok_or_else(|| Error::InvalidJsonc("unexpected end of value".to_string()))?;
-    match token.kind {
-        Kind::LeftBrace | Kind::LeftBracket => {
-            let close = matching
-                .get(index)
-                .and_then(|value| *value)
-                .ok_or_else(|| Error::InvalidJsonc("unclosed value".to_string()))?;
-            Ok(close + 1)
-        }
-        Kind::RightBrace | Kind::RightBracket | Kind::Colon | Kind::Comma => Err(
-            Error::InvalidJsonc(format!("unexpected token at byte {}", token.start)),
-        ),
-        Kind::String | Kind::Other => Ok(index + 1),
-    }
-}
-
-fn array_contains_module(
-    input: &str,
-    tokens: &[Token],
-    matching: &[Option<usize>],
-    open: usize,
-) -> Result<bool, Error> {
-    let close = matching
-        .get(open)
-        .and_then(|value| *value)
-        .ok_or_else(|| Error::InvalidJsonc("unclosed modules-right array".to_string()))?;
-    let mut index = open + 1;
-
-    while index < close {
-        let token = tokens[index];
-        if token.kind == Kind::Comma {
-            index += 1;
-            continue;
-        }
-        if token.kind == Kind::String {
-            let value: String = serde_json::from_str(&input[token.start..token.end])
-                .map_err(|error| Error::InvalidJsonc(format!("invalid string: {error}")))?;
-            if value == MODULE_NAME {
-                return Ok(true);
-            }
-        }
-        index = value_end(tokens, matching, index)?;
-        if index < close {
-            if tokens[index].kind == Kind::Comma {
-                index += 1;
-            } else {
-                return Err(Error::InvalidJsonc(format!(
-                    "expected ',' before byte {}",
-                    tokens[index].start
-                )));
-            }
-        }
-    }
-
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +465,67 @@ mod tests {
 
         assert!(matches!(error, Error::InvalidTerminal));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn shell_metacharacters_in_terminal_are_rejected() {
+        for terminal in [
+            "kitty; rm -rf /",
+            "kitty && id",
+            "kitty | cat",
+            "kitty $(id)",
+            "kitty `id`",
+            "kitty > out",
+            "kitty < in",
+            "kitty 'x'",
+            "kitty \\ x",
+            "kitty $HOME",
+            "kitty\nid",
+            " kitty",
+        ] {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("config.jsonc");
+            fs::write(&path, "{}").unwrap();
+
+            let error = install_in_file(&path, terminal).unwrap_err();
+
+            assert!(
+                matches!(error, Error::InvalidTerminal),
+                "{terminal:?} must be rejected"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn safe_terminal_commands_are_accepted() {
+        for terminal in [
+            "kitty",
+            "alacritty -e",
+            "/usr/bin/kitty --single-instance",
+            "footclient --server=/run/user/1000/foot.sock",
+        ] {
+            validate_terminal(terminal).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_backup_is_replaced_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.jsonc");
+        let backup = directory.path().join("config.jsonc.bak");
+        let victim = directory.path().join("victim");
+        fs::write(&path, "{}").unwrap();
+        fs::write(&victim, "victim").unwrap();
+        symlink(&victim, &backup).unwrap();
+
+        install_in_file(&path, "kitty").unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{}");
+        assert!(!fs::symlink_metadata(&backup).unwrap().file_type().is_symlink());
     }
 }
