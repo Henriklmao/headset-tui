@@ -16,6 +16,63 @@ pub const TEST_DEVICE_FLAG: &str = "--test-device";
 /// Highest sidetone level HeadsetControl accepts.
 pub const SIDETONE_MAX: u8 = 128;
 
+macro_rules! indexed_enum {
+    (
+        $name:ident, error = $error:literal, modulo = $modulo:literal,
+        [ $( $(#[$variant_meta:meta])* $variant:ident = $index:literal => $label:literal ),+ $(,)? ]
+    ) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub enum $name {
+            $( $(#[$variant_meta])* $variant, )+
+        }
+
+        impl $name {
+            pub const fn index(self) -> u8 {
+                match self { $( Self::$variant => $index, )+ }
+            }
+
+            pub const fn from_index(index: u8) -> Option<Self> {
+                match index { $( $index => Some(Self::$variant), )+ _ => None }
+            }
+
+            pub const fn next(self) -> Self {
+                match Self::from_index((self.index() + 1) % $modulo) {
+                    Some(next) => next,
+                    None => unreachable!(),
+                }
+            }
+
+            pub const fn as_arg(self) -> &'static str {
+                match self { $( Self::$variant => stringify!($index), )+ }
+            }
+
+            pub const fn label(self) -> &'static str {
+                match self { $( Self::$variant => $label, )+ }
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_u8(self.index())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let index = u8::deserialize(deserializer)?;
+                Self::from_index(index)
+                    .ok_or_else(|| serde::de::Error::custom(format!("{} {index}", $error)))
+            }
+        }
+    };
+}
+
 /// USB vendor/product pair identifying a headset.
 ///
 /// Textual form is the `vid:pid` hex pair HeadsetControl expects, e.g.
@@ -143,159 +200,27 @@ impl BatteryState {
     }
 }
 
-/// Active noise cancelling mode passed to `headsetcontrol --anc`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AncMode {
-    #[default]
-    Off,
-    NoiseCancelling,
-    Ambient,
-}
+indexed_enum!(
+    AncMode,
+    error = "invalid ANC mode",
+    modulo = 3,
+    [
+        #[default] Off = 0 => "Off",
+        NoiseCancelling = 1 => "Noise cancelling",
+        Ambient = 2 => "Ambient",
+    ]
+);
 
-impl AncMode {
-    /// Numeric mode index, also used in the device state cache.
-    pub const fn index(self) -> u8 {
-        match self {
-            AncMode::Off => 0,
-            AncMode::NoiseCancelling => 1,
-            AncMode::Ambient => 2,
-        }
-    }
-
-    /// Parse a numeric mode index; invalid values yield `None`.
-    pub const fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(AncMode::Off),
-            1 => Some(AncMode::NoiseCancelling),
-            2 => Some(AncMode::Ambient),
-            _ => None,
-        }
-    }
-
-    /// The next mode in the `Off -> Noise cancelling -> Ambient` cycle.
-    pub const fn next(self) -> Self {
-        match self {
-            AncMode::Off => AncMode::NoiseCancelling,
-            AncMode::NoiseCancelling => AncMode::Ambient,
-            AncMode::Ambient => AncMode::Off,
-        }
-    }
-
-    /// Numeric argument accepted by `headsetcontrol --anc`.
-    pub const fn as_arg(self) -> &'static str {
-        match self {
-            AncMode::Off => "0",
-            AncMode::NoiseCancelling => "1",
-            AncMode::Ambient => "2",
-        }
-    }
-
-    /// Short human readable label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            AncMode::Off => "Off",
-            AncMode::NoiseCancelling => "Noise cancelling",
-            AncMode::Ambient => "Ambient",
-        }
-    }
-}
-
-impl serde::Serialize for AncMode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u8(self.index())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for AncMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let index = u8::deserialize(deserializer)?;
-        Self::from_index(index)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid ANC mode {index}")))
-    }
-}
-
-/// Microphone noise filter passed to `headsetcontrol --noise-filter`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NoiseFilter {
-    #[default]
-    Off,
-    Low,
-    High,
-}
-
-impl NoiseFilter {
-    /// Numeric filter index, also used in the device state cache.
-    pub const fn index(self) -> u8 {
-        match self {
-            NoiseFilter::Off => 0,
-            NoiseFilter::Low => 1,
-            NoiseFilter::High => 2,
-        }
-    }
-
-    /// Parse a numeric filter index; invalid values yield `None`.
-    pub const fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(NoiseFilter::Off),
-            1 => Some(NoiseFilter::Low),
-            2 => Some(NoiseFilter::High),
-            _ => None,
-        }
-    }
-
-    /// The next filter in the `Off -> Low -> High` cycle.
-    pub const fn next(self) -> Self {
-        match self {
-            NoiseFilter::Off => NoiseFilter::Low,
-            NoiseFilter::Low => NoiseFilter::High,
-            NoiseFilter::High => NoiseFilter::Off,
-        }
-    }
-
-    /// Numeric argument accepted by `headsetcontrol --noise-filter`.
-    pub const fn as_arg(self) -> &'static str {
-        match self {
-            NoiseFilter::Off => "0",
-            NoiseFilter::Low => "1",
-            NoiseFilter::High => "2",
-        }
-    }
-
-    /// Short human readable label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            NoiseFilter::Off => "Off",
-            NoiseFilter::Low => "Low",
-            NoiseFilter::High => "High",
-        }
-    }
-}
-
-impl serde::Serialize for NoiseFilter {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u8(self.index())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for NoiseFilter {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let index = u8::deserialize(deserializer)?;
-        Self::from_index(index)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid noise filter {index}")))
-    }
-}
+indexed_enum!(
+    NoiseFilter,
+    error = "invalid noise filter",
+    modulo = 3,
+    [
+        #[default] Off = 0 => "Off",
+        Low = 1 => "Low",
+        High = 2 => "High",
+    ]
+);
 
 /// An 8-bit RGB color as passed to `headsetcontrol --light-color`.
 ///
@@ -361,88 +286,17 @@ impl<'de> serde::Deserialize<'de> for Rgb {
     }
 }
 
-/// ANC mode the headset starts in when powered on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AncStartupMode {
-    #[default]
-    Off,
-    NoiseCancelling,
-    Ambient,
-    ModeAtPowerOff,
-}
-
-impl AncStartupMode {
-    /// Numeric mode index, also used in the device state cache.
-    pub const fn index(self) -> u8 {
-        match self {
-            AncStartupMode::Off => 0,
-            AncStartupMode::NoiseCancelling => 1,
-            AncStartupMode::Ambient => 2,
-            AncStartupMode::ModeAtPowerOff => 3,
-        }
-    }
-
-    /// Parse a numeric mode index; invalid values yield `None`.
-    pub const fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(AncStartupMode::Off),
-            1 => Some(AncStartupMode::NoiseCancelling),
-            2 => Some(AncStartupMode::Ambient),
-            3 => Some(AncStartupMode::ModeAtPowerOff),
-            _ => None,
-        }
-    }
-
-    /// The next mode in the `0 -> 1 -> 2 -> 3 -> 0` cycle.
-    pub const fn next(self) -> Self {
-        match self {
-            AncStartupMode::Off => AncStartupMode::NoiseCancelling,
-            AncStartupMode::NoiseCancelling => AncStartupMode::Ambient,
-            AncStartupMode::Ambient => AncStartupMode::ModeAtPowerOff,
-            AncStartupMode::ModeAtPowerOff => AncStartupMode::Off,
-        }
-    }
-
-    /// Numeric argument accepted by `headsetcontrol --anc-startup-mode`.
-    pub const fn as_arg(self) -> &'static str {
-        match self {
-            AncStartupMode::Off => "0",
-            AncStartupMode::NoiseCancelling => "1",
-            AncStartupMode::Ambient => "2",
-            AncStartupMode::ModeAtPowerOff => "3",
-        }
-    }
-
-    /// Short human readable label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            AncStartupMode::Off => "Off",
-            AncStartupMode::NoiseCancelling => "Noise cancelling",
-            AncStartupMode::Ambient => "Ambient",
-            AncStartupMode::ModeAtPowerOff => "Mode at power off",
-        }
-    }
-}
-
-impl serde::Serialize for AncStartupMode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u8(self.index())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for AncStartupMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let index = u8::deserialize(deserializer)?;
-        Self::from_index(index)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid ANC startup mode {index}")))
-    }
-}
+indexed_enum!(
+    AncStartupMode,
+    error = "invalid ANC startup mode",
+    modulo = 4,
+    [
+        #[default] Off = 0 => "Off",
+        NoiseCancelling = 1 => "Noise cancelling",
+        Ambient = 2 => "Ambient",
+        ModeAtPowerOff = 3 => "Mode at power off",
+    ]
+);
 
 /// Which ANC modes the headset's ANC button cycles through.
 ///
