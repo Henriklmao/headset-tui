@@ -988,6 +988,36 @@ pub fn apply_legacy_lights(
     state.lights_on.unwrap_or(false)
 }
 
+fn write_setting<T: Copy>(
+    headset: &dyn Headset,
+    value: T,
+    states: &mut DeviceStates,
+    device: Option<DeviceId>,
+    path: &Path,
+    set: impl FnOnce(&dyn Headset, T) -> Result<(), HeadsetError>,
+    update: impl FnOnce(&mut DeviceState, T),
+) -> Result<(), String> {
+    set(headset, value).map_err(|err| err.to_string())?;
+
+    let previous = states.get(device).cloned();
+    update(states.entry(device), value);
+    commit_device_states(path, states, device, previous)
+}
+
+macro_rules! write_setters {
+    ($($name:ident($arg:ident: $ty:ty), $set:expr, $update:expr;)*) => {
+        $(pub fn $name(
+            headset: &dyn Headset,
+            $arg: $ty,
+            states: &mut DeviceStates,
+            device: Option<DeviceId>,
+            path: &Path,
+        ) -> Result<(), String> {
+            write_setting(headset, $arg, states, device, path, $set, $update)
+        })*
+    };
+}
+
 /// Write the lights state from the device modal and persist it on success.
 ///
 /// On a backend failure the cache file is left untouched. The returned error
@@ -999,11 +1029,15 @@ pub fn write_lights(
     device: Option<DeviceId>,
     path: &Path,
 ) -> Result<(), String> {
-    headset.set_lights(on).map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).lights_on = Some(on);
-    commit_device_states(path, states, device, previous)
+    write_setting(
+        headset,
+        on,
+        states,
+        device,
+        path,
+        |headset, on| headset.set_lights(on),
+        |entry, on| entry.lights_on = Some(on),
+    )
 }
 
 fn sanitize_device_state(state: &mut DeviceState) {
@@ -1122,147 +1156,15 @@ fn commit_device_states(
     }
 }
 
-/// Write a volume level from the device modal and persist it on success.
-pub fn write_volume(
-    headset: &dyn Headset,
-    level: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    let level = level.min(SIDETONE_MAX);
-    headset.set_volume(level).map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).volume = Some(level);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write a microphone volume level from the device modal and persist it on
-/// success.
-pub fn write_mic_volume(
-    headset: &dyn Headset,
-    level: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    let level = level.min(MIC_VOLUME_MAX);
-    headset
-        .set_mic_volume(level)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).mic_volume = Some(level);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write a microphone noise filter from the device modal and persist it on
-/// success.
-pub fn write_noise_filter(
-    headset: &dyn Headset,
-    filter: NoiseFilter,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_noise_filter(filter)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).noise_filter = Some(filter);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the rotate-to-mute setting from the device modal and persist it on
-/// success.
-pub fn write_rotate_to_mute(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_rotate_to_mute(on)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).rotate_to_mute = Some(on);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the microphone mute LED brightness from the device modal and persist
-/// it on success.
-pub fn write_mic_mute_led_brightness(
-    headset: &dyn Headset,
-    brightness: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    let brightness = brightness.min(MIC_MUTE_LED_MAX);
-    headset
-        .set_mic_mute_led_brightness(brightness)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).mic_mute_led_brightness = Some(brightness);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write an ANC mode from the device modal and persist it on success.
-pub fn write_anc(
-    headset: &dyn Headset,
-    mode: AncMode,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset.set_anc(mode).map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).anc = Some(mode);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write an equalizer preset index from the device modal and persist it on
-/// success.
-pub fn write_equalizer_preset(
-    headset: &dyn Headset,
-    preset: u8,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_equalizer_preset(preset)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    let entry = states.entry(device);
-    entry.equalizer_preset = Some(preset);
-    entry.equalizer_mode = Some(EqualizerMode::Preset);
-    commit_device_states(path, states, device, previous)
-}
-
-/// Write the volume limiter state from the device modal and persist it on
-/// success.
-pub fn write_volume_limiter(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    headset
-        .set_volume_limiter(on)
-        .map_err(|err| err.to_string())?;
-
-    let previous = states.get(device).cloned();
-    states.entry(device).volume_limiter = Some(on);
-    commit_device_states(path, states, device, previous)
+write_setters! {
+    write_volume(level: u8), |h, v| h.set_volume(v.min(SIDETONE_MAX)), |e, v| e.volume = Some(v.min(SIDETONE_MAX));
+    write_mic_volume(level: u8), |h, v| h.set_mic_volume(v.min(MIC_VOLUME_MAX)), |e, v| e.mic_volume = Some(v.min(MIC_VOLUME_MAX));
+    write_noise_filter(filter: NoiseFilter), |h, v| h.set_noise_filter(v), |e, v| e.noise_filter = Some(v);
+    write_rotate_to_mute(on: bool), |h, v| h.set_rotate_to_mute(v), |e, v| e.rotate_to_mute = Some(v);
+    write_mic_mute_led_brightness(brightness: u8), |h, v| h.set_mic_mute_led_brightness(v.min(MIC_MUTE_LED_MAX)), |e, v| e.mic_mute_led_brightness = Some(v.min(MIC_MUTE_LED_MAX));
+    write_anc(mode: AncMode), |h, v| h.set_anc(v), |e, v| e.anc = Some(v);
+    write_equalizer_preset(preset: u8), |h, v| h.set_equalizer_preset(v), |e, v| { e.equalizer_preset = Some(v); e.equalizer_mode = Some(EqualizerMode::Preset) };
+    write_volume_limiter(on: bool), |h, v| h.set_volume_limiter(v), |e, v| e.volume_limiter = Some(v);
 }
 
 /// Write a custom equalizer curve from the device modal and persist it on
