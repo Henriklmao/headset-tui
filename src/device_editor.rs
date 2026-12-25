@@ -60,6 +60,12 @@ fn cycle_index(selected: &mut usize, total: usize, forward: bool) {
         };
     }
 }
+fn push_history<T>(history: &mut Vec<T>, snapshot: T) {
+    if history.len() == UNDO_HISTORY_LIMIT {
+        history.remove(0);
+    }
+    history.push(snapshot);
+}
 macro_rules! inline_input_key {
     ($self:ident, $editor:ident, $code:expr) => {
         match $code {
@@ -96,28 +102,77 @@ macro_rules! clear_key_actions {
         }
     }};
 }
+macro_rules! equalizer_key_body {
+    (
+        $self:ident, $key:ident, $editor:ident, $variant:ident, $outcome:ident, $keep:ident,
+        $prompt_fn:ident, $overlay_fn:ident,
+        f2 { $($f2:tt)* }
+        extra { $($extra:tt)* }
+        actions { $($pat:pat => $body:expr),* $(,)? }
+    ) => {{
+        if $key.code != KeyCode::Esc && $editor.discard_warned {
+            $editor.discard_warned = false;
+            if $self.message.as_deref() == Some(UNSAVED_CHANGES_WARNING) {
+                $self.message = None;
+            }
+        }
+        if $editor.input.is_some() {
+            inline_input_key!($self, $editor, $key.code);
+            $self.view = DeviceView::$variant($editor);
+            return DeviceOutcome::Continue;
+        }
+        if $editor.profile_prompt.is_some() {
+            if !has_shortcut_modifier($key.modifiers) {
+                $self.$prompt_fn(&mut $editor, $key.code);
+            }
+            $self.view = DeviceView::$variant($editor);
+            return DeviceOutcome::Continue;
+        }
+        if $editor.profile_overlay.is_some() {
+            if !has_shortcut_modifier($key.modifiers) {
+                $self.$overlay_fn(&mut $editor, $key.code);
+            }
+            $self.view = DeviceView::$variant($editor);
+            return DeviceOutcome::Continue;
+        }
+        let mut $outcome = DeviceOutcome::Continue;
+        let mut $keep = true;
+        match $key.code {
+            KeyCode::Esc => {
+                if !$editor.is_dirty() || $editor.discard_warned {
+                    $editor.discard_warned = false;
+                    $self.message = None;
+                    $keep = false;
+                } else {
+                    $editor.discard_warned = true;
+                    $self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+                }
+            }
+            $($f2)*
+            $($extra)*
+            code => clear_key_actions!($self, code, $($pat => $body),*),
+        }
+        if $keep {
+            $self.view = DeviceView::$variant($editor);
+        }
+        $outcome
+    }};
+}
+macro_rules! impl_methods {
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )*
+    };
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProfilePrompt {
     Name { buffer: String },
     ConfirmOverwrite { name: String },
 }
 impl ProfilePrompt {
-    fn name() -> Self {
-        Self::Name {
-            buffer: String::new(),
-        }
-    }
-    pub(crate) fn text(&self) -> String {
-        match self {
-            Self::Name { buffer } => format!("Profile name: [{buffer}_]"),
-            Self::ConfirmOverwrite { name } => format!("Overwrite profile \"{name}\"?"),
-        }
-    }
-    pub(crate) fn footer_hint(&self) -> &'static str {
-        match self {
-            Self::Name { .. } => "Enter save • Esc cancel",
-            Self::ConfirmOverwrite { .. } => "Enter/y overwrite • Esc/n cancel",
-        }
+    impl_methods! {
+        fn name() -> Self { Self::Name { buffer: String::new() } }
+        pub(crate) fn text(&self) -> String { match self { Self::Name { buffer } => format!("Profile name: [{buffer}_]"), Self::ConfirmOverwrite { name } => format!("Overwrite profile \"{name}\"?") } }
+        pub(crate) fn footer_hint(&self) -> &'static str { match self { Self::Name { .. } => "Enter save • Esc cancel", Self::ConfirmOverwrite { .. } => "Enter/y overwrite • Esc/n cancel" } }
     }
     fn handle_key<F>(&mut self, code: KeyCode, exists: F) -> Result<ProfilePromptOutcome, String>
     where
@@ -174,24 +229,11 @@ pub(crate) struct ProfileOverlay {
     delete_confirm: Option<String>,
 }
 impl ProfileOverlay {
-    fn new() -> Self {
-        Self {
-            selected: 0,
-            delete_confirm: None,
-        }
-    }
-    pub(crate) fn selected(&self) -> usize {
-        self.selected
-    }
-    pub(crate) fn delete_confirm(&self) -> Option<&str> {
-        self.delete_confirm.as_deref()
-    }
-    fn clamp(&mut self, total: usize) {
-        self.selected = if total == 0 {
-            0
-        } else {
-            self.selected.min(total - 1)
-        };
+    impl_methods! {
+        fn new() -> Self { Self { selected: 0, delete_confirm: None } }
+        pub(crate) fn selected(&self) -> usize { self.selected }
+        pub(crate) fn delete_confirm(&self) -> Option<&str> { self.delete_confirm.as_deref() }
+        fn clamp(&mut self, total: usize) { self.selected = if total == 0 { 0 } else { self.selected.min(total - 1) }; }
     }
     fn handle_key(&mut self, code: KeyCode, names: &[String]) -> ProfileOverlayAction {
         let total = names.len();
@@ -281,23 +323,9 @@ pub enum DeviceRow {
     MicAttached,
 }
 impl DeviceRow {
-    fn numeric_label(self) -> Option<&'static str> {
-        match self {
-            DeviceRow::Volume => Some("Volume"),
-            DeviceRow::MicVolume => Some("Mic volume"),
-            DeviceRow::InactiveTime => Some("Inactive time"),
-            DeviceRow::BtCallVolume => Some("BT call volume"),
-            _ => None,
-        }
-    }
-    fn numeric_max(self) -> Option<u8> {
-        match self {
-            DeviceRow::Volume => Some(SIDETONE_MAX),
-            DeviceRow::MicVolume => Some(MIC_VOLUME_MAX),
-            DeviceRow::InactiveTime => Some(INACTIVE_TIME_MAX),
-            DeviceRow::BtCallVolume => Some(BT_CALL_VOLUME_MAX),
-            _ => None,
-        }
+    impl_methods! {
+        fn numeric_label(self) -> Option<&'static str> { match self { DeviceRow::Volume => Some("Volume"), DeviceRow::MicVolume => Some("Mic volume"), DeviceRow::InactiveTime => Some("Inactive time"), DeviceRow::BtCallVolume => Some("BT call volume"), _ => None } }
+        fn numeric_max(self) -> Option<u8> { match self { DeviceRow::Volume => Some(SIDETONE_MAX), DeviceRow::MicVolume => Some(MIC_VOLUME_MAX), DeviceRow::InactiveTime => Some(INACTIVE_TIME_MAX), DeviceRow::BtCallVolume => Some(BT_CALL_VOLUME_MAX), _ => None } }
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -331,37 +359,19 @@ pub struct ButtonModesEditor {
 }
 impl ButtonModesEditor {
     pub const LABELS: [&'static str; 3] = ["Off", "Noise cancelling", "Ambient"];
-    pub fn selected(&self) -> usize {
-        self.selected
+    impl_methods! {
+        pub fn selected(&self) -> usize { self.selected }
+        pub fn is_checked(&self, index: usize) -> bool { [self.modes.off, self.modes.anc, self.modes.ambient].get(index).copied().unwrap_or(false) }
+        fn next(&mut self, total: usize) { cycle_index(&mut self.selected, total, true) }
+        fn previous(&mut self, total: usize) { cycle_index(&mut self.selected, total, false) }
+        fn toggle_selected(&mut self) {
+            let slot = match self.selected { 0 => &mut self.modes.off, 1 => &mut self.modes.anc, 2 => &mut self.modes.ambient, _ => return };
+            *slot = !*slot;
+        }
     }
     #[cfg(test)]
     pub fn modes(&self) -> AncButtonModes {
         self.modes
-    }
-    pub fn is_checked(&self, index: usize) -> bool {
-        [self.modes.off, self.modes.anc, self.modes.ambient]
-            .get(index)
-            .copied()
-            .unwrap_or(false)
-    }
-    fn toggle_selected(&mut self) {
-        let slot = match self.selected {
-            0 => &mut self.modes.off,
-            1 => &mut self.modes.anc,
-            2 => &mut self.modes.ambient,
-            _ => return,
-        };
-        *slot = !*slot;
-    }
-    fn next(&mut self, total: usize) {
-        if total > 0 {
-            self.selected = (self.selected + 1) % total;
-        }
-    }
-    fn previous(&mut self, total: usize) {
-        if total > 0 {
-            self.selected = (self.selected + total - 1) % total;
-        }
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -378,30 +388,14 @@ pub struct EqualizerHub {
     selected: usize,
 }
 impl EqualizerHub {
-    pub fn modes(&self) -> &[EqualizerMode] {
-        &self.modes
-    }
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-    pub fn selected_mode(&self) -> Option<EqualizerMode> {
-        self.modes.get(self.selected).copied()
-    }
-    fn next(&mut self) {
-        navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + 1) % t);
-    }
-    fn previous(&mut self) {
-        navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + t - 1) % t);
-    }
-    fn page_down(&mut self) {
-        navigate_index(&mut self.selected, self.modes.len(), |c, t| {
-            (c + PAGE_STEP).min(t - 1)
-        });
-    }
-    fn page_up(&mut self) {
-        navigate_index(&mut self.selected, self.modes.len(), |c, _| {
-            c.saturating_sub(PAGE_STEP)
-        });
+    impl_methods! {
+        pub fn modes(&self) -> &[EqualizerMode] { &self.modes }
+        pub fn selected(&self) -> usize { self.selected }
+        pub fn selected_mode(&self) -> Option<EqualizerMode> { self.modes.get(self.selected).copied() }
+        fn next(&mut self) { navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + 1) % t) }
+        fn previous(&mut self) { navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + t - 1) % t) }
+        fn page_down(&mut self) { navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + PAGE_STEP).min(t - 1)) }
+        fn page_up(&mut self) { navigate_index(&mut self.selected, self.modes.len(), |c, _| c.saturating_sub(PAGE_STEP)) }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,121 +416,69 @@ pub struct CustomEqEditor {
     profile_overlay: Option<ProfileOverlay>,
 }
 impl CustomEqEditor {
-    fn new(info: EqualizerInfo, bands: Vec<f64>) -> Self {
-        Self {
-            info,
-            original: bands.clone().into_boxed_slice(),
-            bands,
-            selected: 0,
-            input: None,
-            history: Vec::new(),
-            discard_warned: false,
-            profile_prompt: None,
-            profile_overlay: None,
+    impl_methods! {
+        fn new(info: EqualizerInfo, bands: Vec<f64>) -> Self { Self { info, original: bands.clone().into_boxed_slice(), bands, selected: 0, input: None, history: Vec::new(), discard_warned: false, profile_prompt: None, profile_overlay: None } }
+        pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> { self.profile_prompt.as_ref() }
+        pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> { self.profile_overlay.as_ref() }
+        pub fn selected(&self) -> usize { self.selected }
+        pub fn is_dirty(&self) -> bool { self.bands.as_slice() != self.original.as_ref() }
+        pub fn is_editing(&self) -> bool { self.input.is_some() }
+        pub fn edit_buffer(&self) -> Option<&str> { self.input.as_ref().map(|input| input.value.buffer()) }
+        fn load_profile(&mut self, bands: Vec<f64>) {
+            self.input = None;
+            self.discard_warned = false;
+            if self.bands != bands {
+                let snapshot = self.bands.clone();
+                self.bands = bands;
+                push_history(&mut self.history, snapshot);
+            }
+            self.selected = self.selected.min(self.bands.len().saturating_sub(1));
         }
-    }
-    pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> {
-        self.profile_prompt.as_ref()
-    }
-    pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> {
-        self.profile_overlay.as_ref()
-    }
-    fn load_profile(&mut self, bands: Vec<f64>) {
-        self.input = None;
-        self.discard_warned = false;
-        if self.bands != bands {
+        fn set_band(&mut self, index: usize, value: f64) {
+            if self.bands.get(index).is_some_and(|current| *current != value) {
+                let snapshot = self.bands.clone();
+                self.bands[index] = value;
+                push_history(&mut self.history, snapshot);
+            }
+        }
+        fn adjust_selected(&mut self, steps: f64) {
+            if let Some(value) = self.bands.get(self.selected).copied() {
+                let next = self.info.snap_gain(value + steps * self.info.step);
+                self.set_band(self.selected, next);
+            }
+        }
+        fn start_input(&mut self) {
+            if let Some(value) = self.bands.get(self.selected).copied() {
+                self.input = Some(CustomGainInput { band: self.selected, value: DecimalInput::new(format_number(value)) });
+            }
+        }
+        fn edit_char(&mut self, character: char) -> Result<(), String> { self.input.as_mut().map_or(Ok(()), |input| input.value.push(character)) }
+        fn backspace(&mut self) { if let Some(input) = self.input.as_mut() { input.value.backspace(); } }
+        fn confirm_input(&mut self) -> Result<(), String> {
+            let Some(input) = self.input.as_ref() else { return Ok(()); };
+            let value = input.value.parse("Gain")?;
+            let band_index = input.band;
+            self.input = None;
+            self.set_band(band_index, self.info.snap_gain(value));
+            Ok(())
+        }
+        fn reset_selected(&mut self) {
+            let baseline = self.info.clamp_gain(self.info.baseline);
+            self.set_band(self.selected, baseline);
+        }
+        fn reset_all(&mut self) {
+            let baseline = self.info.clamp_gain(self.info.baseline);
+            if self.bands.iter().all(|value| *value == baseline) { return; }
             let snapshot = self.bands.clone();
-            self.bands = bands;
-            self.push_history(snapshot);
+            self.bands.fill(baseline);
+            push_history(&mut self.history, snapshot);
         }
-        self.selected = self.selected.min(self.bands.len().saturating_sub(1));
-    }
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-    pub fn is_dirty(&self) -> bool {
-        self.bands.as_slice() != self.original.as_ref()
-    }
-    pub fn is_editing(&self) -> bool {
-        self.input.is_some()
-    }
-    pub fn edit_buffer(&self) -> Option<&str> {
-        self.input.as_ref().map(|input| input.value.buffer())
-    }
-    fn push_history(&mut self, snapshot: Vec<f64>) {
-        if self.history.len() == UNDO_HISTORY_LIMIT {
-            self.history.remove(0);
+        fn undo(&mut self) -> bool {
+            let Some(snapshot) = self.history.pop() else { return false; };
+            self.bands = snapshot;
+            self.selected = self.selected.min(self.bands.len().saturating_sub(1));
+            true
         }
-        self.history.push(snapshot);
-    }
-    fn set_band(&mut self, index: usize, value: f64) {
-        let Some(current) = self.bands.get(index).copied() else {
-            return;
-        };
-        if current == value {
-            return;
-        }
-        let snapshot = self.bands.clone();
-        self.bands[index] = value;
-        self.push_history(snapshot);
-    }
-    fn adjust_selected(&mut self, steps: f64) {
-        let Some(value) = self.bands.get(self.selected).copied() else {
-            return;
-        };
-        let next = self.info.snap_gain(value + steps * self.info.step);
-        self.set_band(self.selected, next);
-    }
-    fn start_input(&mut self) {
-        let Some(value) = self.bands.get(self.selected).copied() else {
-            return;
-        };
-        self.input = Some(CustomGainInput {
-            band: self.selected,
-            value: DecimalInput::new(format_number(value)),
-        });
-    }
-    fn edit_char(&mut self, character: char) -> Result<(), String> {
-        let Some(input) = self.input.as_mut() else {
-            return Ok(());
-        };
-        input.value.push(character)
-    }
-    fn backspace(&mut self) {
-        if let Some(input) = self.input.as_mut() {
-            input.value.backspace();
-        }
-    }
-    fn confirm_input(&mut self) -> Result<(), String> {
-        let Some(input) = self.input.as_ref() else {
-            return Ok(());
-        };
-        let value = input.value.parse("Gain")?;
-        let band_index = input.band;
-        self.input = None;
-        self.set_band(band_index, self.info.snap_gain(value));
-        Ok(())
-    }
-    fn reset_selected(&mut self) {
-        let baseline = self.info.clamp_gain(self.info.baseline);
-        self.set_band(self.selected, baseline);
-    }
-    fn reset_all(&mut self) {
-        let baseline = self.info.clamp_gain(self.info.baseline);
-        if self.bands.iter().all(|value| *value == baseline) {
-            return;
-        }
-        let snapshot = self.bands.clone();
-        self.bands.fill(baseline);
-        self.push_history(snapshot);
-    }
-    fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.history.pop() else {
-            return false;
-        };
-        self.bands = snapshot;
-        self.selected = self.selected.min(self.bands.len().saturating_sub(1));
-        true
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,256 +593,121 @@ pub struct ParametricEditor {
     profile_overlay: Option<ProfileOverlay>,
 }
 impl ParametricEditor {
-    fn new(info: Option<EqualizerInfo>, bands: Vec<ParametricBand>) -> Self {
-        Self {
-            info,
-            original: bands.clone().into_boxed_slice(),
-            bands,
-            selected_band: 0,
-            selected_field: 0,
-            input: None,
-            history: Vec::new(),
-            discard_warned: false,
-            profile_prompt: None,
-            profile_overlay: None,
+    impl_methods! {
+        fn new(info: Option<EqualizerInfo>, bands: Vec<ParametricBand>) -> Self { Self { info, original: bands.clone().into_boxed_slice(), bands, selected_band: 0, selected_field: 0, input: None, history: Vec::new(), discard_warned: false, profile_prompt: None, profile_overlay: None } }
+        pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> { self.profile_prompt.as_ref() }
+        pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> { self.profile_overlay.as_ref() }
+        pub fn selected_band(&self) -> usize { self.selected_band }
+        pub fn is_dirty(&self) -> bool { self.bands.as_slice() != self.original.as_ref() }
+        pub fn selected_field(&self) -> ParametricField { ParametricField::ALL[self.selected_field] }
+        pub fn is_editing(&self) -> bool { self.input.is_some() }
+        pub fn edit_buffer(&self) -> Option<&str> { self.input.as_ref().map(|input| input.value.buffer()) }
+        fn gain_info(&self) -> EqualizerInfo { self.info.unwrap_or(PARAMETRIC_FALLBACK_GAIN_INFO) }
+        fn snapshot(&self) -> ParametricSnapshot { ParametricSnapshot { bands: self.bands.clone(), selected_band: self.selected_band } }
+        fn next_band(&mut self) { navigate_index(&mut self.selected_band, self.bands.len(), |c, t| (c + 1) % t) }
+        fn previous_band(&mut self) { navigate_index(&mut self.selected_band, self.bands.len(), |c, t| (c + t - 1) % t) }
+        fn next_field(&mut self) { self.selected_field = (self.selected_field + 1) % ParametricField::ALL.len(); }
+        fn previous_field(&mut self) { self.selected_field = (self.selected_field + ParametricField::ALL.len() - 1) % ParametricField::ALL.len(); }
+        fn load_profile(&mut self, bands: Vec<ParametricBand>) {
+            self.input = None;
+            self.discard_warned = false;
+            if self.bands != bands {
+                let snapshot = self.snapshot();
+                self.bands = bands;
+                push_history(&mut self.history, snapshot);
+            }
+            self.selected_band = self.selected_band.min(self.bands.len().saturating_sub(1));
         }
-    }
-    pub(crate) fn profile_prompt(&self) -> Option<&ProfilePrompt> {
-        self.profile_prompt.as_ref()
-    }
-    pub(crate) fn profile_overlay(&self) -> Option<&ProfileOverlay> {
-        self.profile_overlay.as_ref()
-    }
-    fn load_profile(&mut self, bands: Vec<ParametricBand>) {
-        self.input = None;
-        self.discard_warned = false;
-        if self.bands != bands {
+        fn undo(&mut self) -> bool {
+            let Some(snapshot) = self.history.pop() else { return false; };
+            self.bands = snapshot.bands;
+            self.selected_band = snapshot.selected_band.min(self.bands.len().saturating_sub(1));
+            true
+        }
+        fn adjust_selected(&mut self, direction: i8, coarse: bool) {
+            let field = self.selected_field();
+            let gain_info = self.gain_info();
+            let before = self.snapshot();
+            let Some(band) = self.bands.get_mut(self.selected_band) else { return; };
+            match field {
+                ParametricField::Freq => band.freq = if coarse { coarse_frequency(band.freq, direction) } else { step_frequency(band.freq, direction) },
+                ParametricField::Gain => { let steps = if coarse { 5.0 } else { 1.0 }; band.gain = gain_info.snap_gain(band.gain + f64::from(direction) * steps * gain_info.step); }
+                ParametricField::Q => band.q = adjust_q(band.q, direction, coarse),
+                ParametricField::Kind => if !coarse { band.kind = if direction > 0 { band.kind.next() } else { band.kind.previous() }; },
+            }
+            if self.bands != before.bands { push_history(&mut self.history, before); }
+        }
+        fn cycle_selected_kind(&mut self) {
+            let before = self.snapshot();
+            if let Some(band) = self.bands.get_mut(self.selected_band) { band.kind = band.kind.next(); }
+            if self.bands != before.bands { push_history(&mut self.history, before); }
+        }
+        fn start_input(&mut self) {
+            let Some(band) = self.bands.get(self.selected_band) else { return; };
+            let field = self.selected_field();
+            let buffer = match field {
+                ParametricField::Freq => band.freq.to_string(),
+                ParametricField::Gain => format_number(band.gain),
+                ParametricField::Q => format_number(band.q),
+                ParametricField::Kind => return,
+            };
+            self.input = Some(NumericInput { band: self.selected_band, field, value: DecimalInput::new(buffer) });
+        }
+        fn edit_char(&mut self, character: char) -> Result<(), String> { self.input.as_mut().map_or(Ok(()), |input| input.value.push(character)) }
+        fn backspace(&mut self) { if let Some(input) = self.input.as_mut() { input.value.backspace(); } }
+        fn confirm_input(&mut self) -> Result<(), String> {
+            let Some(input) = self.input.as_ref() else { return Ok(()); };
+            let value = input.value.parse(input.field.label())?;
+            let field = input.field;
+            let band_index = input.band;
+            let gain_info = self.gain_info();
+            self.input = None;
+            let before = self.snapshot();
+            let Some(band) = self.bands.get_mut(band_index) else { return Ok(()); };
+            match field {
+                ParametricField::Freq => { let clamped = value.clamp(f64::from(PARAMETRIC_FREQ_MIN), f64::from(PARAMETRIC_FREQ_MAX)).round(); band.freq = clamped as u16; }
+                ParametricField::Gain => band.gain = gain_info.snap_gain(value),
+                ParametricField::Q => band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX)),
+                ParametricField::Kind => {}
+            }
+            if self.bands != before.bands { push_history(&mut self.history, before); }
+            Ok(())
+        }
+        fn add_band(&mut self) -> Option<String> {
+            if self.bands.len() >= MAX_PARAMETRIC_BANDS { return Some(format!("Parametric EQ supports at most {MAX_PARAMETRIC_BANDS} bands")); }
+            let selected = self.selected_band.min(self.bands.len().saturating_sub(1));
+            let frequency = new_band_frequency(&self.bands, selected);
+            let mut band = default_parametric_band(self.info.as_ref());
+            band.freq = frequency;
             let snapshot = self.snapshot();
-            self.bands = bands;
-            self.push_history(snapshot);
+            let insert_at = self.bands.len().min(selected + 1);
+            self.bands.insert(insert_at, band);
+            self.selected_band = insert_at;
+            push_history(&mut self.history, snapshot);
+            None
         }
-        self.selected_band = self.selected_band.min(self.bands.len().saturating_sub(1));
-    }
-    pub fn selected_band(&self) -> usize {
-        self.selected_band
-    }
-    pub fn is_dirty(&self) -> bool {
-        self.bands.as_slice() != self.original.as_ref()
-    }
-    fn snapshot(&self) -> ParametricSnapshot {
-        ParametricSnapshot {
-            bands: self.bands.clone(),
-            selected_band: self.selected_band,
+        fn delete_selected(&mut self) -> Option<String> {
+            if self.bands.len() <= 1 { return Some("Parametric EQ needs at least one band".to_string()); }
+            let snapshot = self.snapshot();
+            let selected = self.selected_band.min(self.bands.len() - 1);
+            self.bands.remove(selected);
+            self.selected_band = selected.min(self.bands.len() - 1);
+            push_history(&mut self.history, snapshot);
+            None
         }
-    }
-    fn push_history(&mut self, snapshot: ParametricSnapshot) {
-        if self.history.len() == UNDO_HISTORY_LIMIT {
-            self.history.remove(0);
+        fn sort_bands(&mut self) {
+            if self.bands.len() <= 1 { return; }
+            let selected = self.selected_band.min(self.bands.len() - 1);
+            let before = self.bands.clone();
+            let mut order: Vec<usize> = (0..self.bands.len()).collect();
+            order.sort_by_key(|&index| self.bands[index].freq);
+            let sorted: Vec<ParametricBand> = order.iter().map(|&index| self.bands[index].clone()).collect();
+            if sorted == self.bands { return; }
+            let selected_index = order.iter().position(|&index| index == selected).unwrap_or(0);
+            self.bands = sorted;
+            self.selected_band = selected_index;
+            push_history(&mut self.history, ParametricSnapshot { bands: before, selected_band: selected });
         }
-        self.history.push(snapshot);
-    }
-    fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.history.pop() else {
-            return false;
-        };
-        self.bands = snapshot.bands;
-        self.selected_band = snapshot
-            .selected_band
-            .min(self.bands.len().saturating_sub(1));
-        true
-    }
-    pub fn selected_field(&self) -> ParametricField {
-        ParametricField::ALL[self.selected_field]
-    }
-    pub fn is_editing(&self) -> bool {
-        self.input.is_some()
-    }
-    pub fn edit_buffer(&self) -> Option<&str> {
-        self.input.as_ref().map(|input| input.value.buffer())
-    }
-    fn gain_info(&self) -> EqualizerInfo {
-        self.info.unwrap_or(PARAMETRIC_FALLBACK_GAIN_INFO)
-    }
-    fn next_band(&mut self) {
-        navigate_index(&mut self.selected_band, self.bands.len(), |c, t| {
-            (c + 1) % t
-        });
-    }
-    fn previous_band(&mut self) {
-        navigate_index(&mut self.selected_band, self.bands.len(), |c, t| {
-            (c + t - 1) % t
-        });
-    }
-    fn next_field(&mut self) {
-        self.selected_field = (self.selected_field + 1) % ParametricField::ALL.len();
-    }
-    fn previous_field(&mut self) {
-        self.selected_field =
-            (self.selected_field + ParametricField::ALL.len() - 1) % ParametricField::ALL.len();
-    }
-    fn adjust_selected(&mut self, direction: i8, coarse: bool) {
-        let field = self.selected_field();
-        let gain_info = self.gain_info();
-        let before = self.snapshot();
-        let Some(band) = self.bands.get_mut(self.selected_band) else {
-            return;
-        };
-        match field {
-            ParametricField::Freq => {
-                band.freq = if coarse {
-                    coarse_frequency(band.freq, direction)
-                } else {
-                    step_frequency(band.freq, direction)
-                };
-            }
-            ParametricField::Gain => {
-                let steps = if coarse { 5.0 } else { 1.0 };
-                band.gain =
-                    gain_info.snap_gain(band.gain + f64::from(direction) * steps * gain_info.step);
-            }
-            ParametricField::Q => {
-                band.q = adjust_q(band.q, direction, coarse);
-            }
-            ParametricField::Kind => {
-                if !coarse {
-                    band.kind = if direction > 0 {
-                        band.kind.next()
-                    } else {
-                        band.kind.previous()
-                    };
-                }
-            }
-        }
-        if self.bands != before.bands {
-            self.push_history(before);
-        }
-    }
-    fn cycle_selected_kind(&mut self) {
-        let before = self.snapshot();
-        if let Some(band) = self.bands.get_mut(self.selected_band) {
-            band.kind = band.kind.next();
-        }
-        if self.bands != before.bands {
-            self.push_history(before);
-        }
-    }
-    fn start_input(&mut self) {
-        let Some(band) = self.bands.get(self.selected_band) else {
-            return;
-        };
-        let field = self.selected_field();
-        let buffer = match field {
-            ParametricField::Freq => band.freq.to_string(),
-            ParametricField::Gain => format_number(band.gain),
-            ParametricField::Q => format_number(band.q),
-            ParametricField::Kind => return,
-        };
-        self.input = Some(NumericInput {
-            band: self.selected_band,
-            field,
-            value: DecimalInput::new(buffer),
-        });
-    }
-    fn edit_char(&mut self, character: char) -> Result<(), String> {
-        let Some(input) = self.input.as_mut() else {
-            return Ok(());
-        };
-        input.value.push(character)
-    }
-    fn backspace(&mut self) {
-        if let Some(input) = self.input.as_mut() {
-            input.value.backspace();
-        }
-    }
-    fn confirm_input(&mut self) -> Result<(), String> {
-        let Some(input) = self.input.as_ref() else {
-            return Ok(());
-        };
-        let value = input.value.parse(input.field.label())?;
-        let field = input.field;
-        let band_index = input.band;
-        let gain_info = self.gain_info();
-        self.input = None;
-        let before = self.snapshot();
-        let Some(band) = self.bands.get_mut(band_index) else {
-            return Ok(());
-        };
-        match field {
-            ParametricField::Freq => {
-                let clamped = value
-                    .clamp(
-                        f64::from(PARAMETRIC_FREQ_MIN),
-                        f64::from(PARAMETRIC_FREQ_MAX),
-                    )
-                    .round();
-                band.freq = clamped as u16;
-            }
-            ParametricField::Gain => {
-                band.gain = gain_info.snap_gain(value);
-            }
-            ParametricField::Q => {
-                band.q = normalize_f64(value.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX));
-            }
-            ParametricField::Kind => {}
-        }
-        if self.bands != before.bands {
-            self.push_history(before);
-        }
-        Ok(())
-    }
-    fn add_band(&mut self) -> Option<String> {
-        if self.bands.len() >= MAX_PARAMETRIC_BANDS {
-            return Some(format!(
-                "Parametric EQ supports at most {MAX_PARAMETRIC_BANDS} bands"
-            ));
-        }
-        let selected = self.selected_band.min(self.bands.len().saturating_sub(1));
-        let frequency = new_band_frequency(&self.bands, selected);
-        let mut band = default_parametric_band(self.info.as_ref());
-        band.freq = frequency;
-        let snapshot = self.snapshot();
-        let insert_at = self.bands.len().min(selected + 1);
-        self.bands.insert(insert_at, band);
-        self.selected_band = insert_at;
-        self.push_history(snapshot);
-        None
-    }
-    fn delete_selected(&mut self) -> Option<String> {
-        if self.bands.len() <= 1 {
-            return Some("Parametric EQ needs at least one band".to_string());
-        }
-        let snapshot = self.snapshot();
-        let selected = self.selected_band.min(self.bands.len() - 1);
-        self.bands.remove(selected);
-        self.selected_band = selected.min(self.bands.len() - 1);
-        self.push_history(snapshot);
-        None
-    }
-    fn sort_bands(&mut self) {
-        if self.bands.len() <= 1 {
-            return;
-        }
-        let selected = self.selected_band.min(self.bands.len() - 1);
-        let before = self.bands.clone();
-        let mut order: Vec<usize> = (0..self.bands.len()).collect();
-        order.sort_by_key(|&index| self.bands[index].freq);
-        let sorted: Vec<ParametricBand> = order
-            .iter()
-            .map(|&index| self.bands[index].clone())
-            .collect();
-        if sorted == self.bands {
-            return;
-        }
-        let selected_index = order
-            .iter()
-            .position(|&index| index == selected)
-            .unwrap_or(0);
-        self.bands = sorted;
-        self.selected_band = selected_index;
-        self.push_history(ParametricSnapshot {
-            bands: before,
-            selected_band: selected,
-        });
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -1127,35 +934,14 @@ impl DeviceEditor {
         self.profile_context.device_key = device_key.into();
         self.profile_context.profiles = profiles;
     }
-    pub fn profile_count(&self) -> usize {
-        self.profile_context
-            .profiles
-            .count_for(&self.profile_context.device_key)
-    }
-    pub(crate) fn device_profiles(&self) -> Vec<(&str, &EqProfile)> {
-        self.profile_context
-            .profiles
-            .profiles_for(&self.profile_context.device_key)
-            .map(|profiles| {
-                profiles
-                    .iter()
-                    .map(|(name, profile)| (name.as_str(), profile))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    fn profile_names(&self) -> Vec<String> {
-        self.profile_context
-            .profiles
-            .profiles_for(&self.profile_context.device_key)
-            .map(|profiles| profiles.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-    fn profile_exists(&self, name: &str) -> bool {
-        self.profile_context
-            .profiles
-            .get(&self.profile_context.device_key, name)
-            .is_some()
+    impl_methods! {
+        pub fn profile_count(&self) -> usize { self.profile_context.profiles.count_for(&self.profile_context.device_key) }
+        pub(crate) fn device_profiles(&self) -> Vec<(&str, &EqProfile)> {
+            self.profile_context.profiles.profiles_for(&self.profile_context.device_key)
+                .map(|profiles| profiles.iter().map(|(name, profile)| (name.as_str(), profile)).collect()).unwrap_or_default()
+        }
+        fn profile_names(&self) -> Vec<String> { self.profile_context.profiles.profiles_for(&self.profile_context.device_key).map(|profiles| profiles.keys().cloned().collect()).unwrap_or_default() }
+        fn profile_exists(&self, name: &str) -> bool { self.profile_context.profiles.get(&self.profile_context.device_key, name).is_some() }
     }
     fn save_profile(&mut self, name: &str, profile: EqProfile) {
         let Some(path) = self.profile_context.path.clone() else {
@@ -1250,21 +1036,17 @@ impl DeviceEditor {
             editor.info.as_ref()
         );
     }
-    pub fn view(&self) -> &DeviceView {
-        &self.view
-    }
-    pub fn finish_write(&mut self) {
-        self.view = DeviceView::List;
+    impl_methods! {
+        pub fn view(&self) -> &DeviceView { &self.view }
+        pub fn finish_write(&mut self) { self.view = DeviceView::List; }
     }
     /// Mutable view access for tests.
     #[cfg(test)]
     pub fn view_mut(&mut self) -> &mut DeviceView {
         &mut self.view
     }
-    fn has_capability(&self, capability: &str) -> bool {
-        self.capabilities
-            .iter()
-            .any(|reported| reported == capability)
+    impl_methods! {
+        fn has_capability(&self, capability: &str) -> bool { self.capabilities.iter().any(|reported| reported == capability) }
     }
     pub fn rows(&self) -> Vec<DeviceRow> {
         let mut rows = Vec::new();
@@ -1296,11 +1078,9 @@ impl DeviceEditor {
         }
         rows
     }
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-    pub fn selected_row(&self) -> Option<DeviceRow> {
-        self.rows().get(self.selected).copied()
+    impl_methods! {
+        pub fn selected(&self) -> usize { self.selected }
+        pub fn selected_row(&self) -> Option<DeviceRow> { self.rows().get(self.selected).copied() }
     }
     /// Draft editor for the ANC button modes subview, when active.
     #[cfg(test)]
@@ -1310,174 +1090,63 @@ impl DeviceEditor {
             _ => None,
         }
     }
-    pub fn is_editing_numeric(&self) -> bool {
-        self.numeric_edit.is_some()
-    }
-    pub fn editing_row(&self) -> Option<DeviceRow> {
-        self.numeric_edit.as_ref().map(|edit| edit.row)
-    }
-    pub fn numeric_edit_row(&self) -> Option<DeviceRow> {
-        self.editing_row()
-    }
-    pub fn edit_buffer(&self) -> &str {
-        self.numeric_edit
-            .as_ref()
-            .map(|edit| edit.buffer.as_str())
-            .unwrap_or("")
-    }
-    pub fn is_editing_row(&self, row: DeviceRow) -> bool {
-        self.editing_row() == Some(row)
-    }
-    fn row_edit_buffer(&self, row: DeviceRow) -> &str {
-        self.numeric_edit
-            .as_ref()
-            .filter(|edit| edit.row == row)
-            .map(|edit| edit.buffer.as_str())
-            .unwrap_or("")
-    }
-    pub fn is_editing_volume(&self) -> bool {
-        self.is_editing_row(DeviceRow::Volume)
-    }
-    pub fn volume_buffer(&self) -> &str {
-        self.row_edit_buffer(DeviceRow::Volume)
-    }
-    pub fn is_editing_mic_volume(&self) -> bool {
-        self.is_editing_row(DeviceRow::MicVolume)
-    }
-    pub fn mic_volume_buffer(&self) -> &str {
-        self.row_edit_buffer(DeviceRow::MicVolume)
-    }
-    pub fn inactive_time_label(&self) -> String {
-        if self.inactive_time == 0 {
-            "Never".to_string()
-        } else {
-            format!("{} min", self.inactive_time)
+    impl_methods! {
+        pub fn is_editing_numeric(&self) -> bool { self.numeric_edit.is_some() }
+        pub fn editing_row(&self) -> Option<DeviceRow> { self.numeric_edit.as_ref().map(|edit| edit.row) }
+        pub fn numeric_edit_row(&self) -> Option<DeviceRow> { self.editing_row() }
+        pub fn edit_buffer(&self) -> &str { self.numeric_edit.as_ref().map(|edit| edit.buffer.as_str()).unwrap_or("") }
+        pub fn is_editing_row(&self, row: DeviceRow) -> bool { self.editing_row() == Some(row) }
+        fn row_edit_buffer(&self, row: DeviceRow) -> &str { self.numeric_edit.as_ref().filter(|edit| edit.row == row).map(|edit| edit.buffer.as_str()).unwrap_or("") }
+        pub fn is_editing_volume(&self) -> bool { self.is_editing_row(DeviceRow::Volume) }
+        pub fn volume_buffer(&self) -> &str { self.row_edit_buffer(DeviceRow::Volume) }
+        pub fn is_editing_mic_volume(&self) -> bool { self.is_editing_row(DeviceRow::MicVolume) }
+        pub fn mic_volume_buffer(&self) -> &str { self.row_edit_buffer(DeviceRow::MicVolume) }
+        pub fn inactive_time_label(&self) -> String { if self.inactive_time == 0 { "Never".to_string() } else { format!("{} min", self.inactive_time) } }
+        pub fn bt_call_volume_label(&self) -> String { format!("{}/{}", self.bt_call_volume, BT_CALL_VOLUME_MAX) }
+        pub fn anc_button_modes_label(&self) -> String {
+            let labels: Vec<&str> = ButtonModesEditor::LABELS.into_iter().zip([self.anc_button_modes.off, self.anc_button_modes.anc, self.anc_button_modes.ambient]).filter_map(|(label, on)| on.then_some(label)).collect();
+            if labels.is_empty() { "Not configured".to_string() } else { labels.join(", ") }
         }
-    }
-    pub fn bt_call_volume_label(&self) -> String {
-        format!("{}/{}", self.bt_call_volume, BT_CALL_VOLUME_MAX)
-    }
-    pub fn anc_button_modes_label(&self) -> String {
-        let enabled = [
-            self.anc_button_modes.off,
-            self.anc_button_modes.anc,
-            self.anc_button_modes.ambient,
-        ];
-        let labels: Vec<&str> = ButtonModesEditor::LABELS
-            .into_iter()
-            .zip(enabled)
-            .filter_map(|(label, on)| on.then_some(label))
-            .collect();
-        if labels.is_empty() {
-            "Not configured".to_string()
-        } else {
-            labels.join(", ")
+        pub(crate) fn color_picker(&self) -> Option<&ColorPicker> { self.color_picker.as_ref() }
+        pub(crate) fn is_color_picker_open(&self) -> bool { self.color_picker.is_some() }
+        pub fn current_light_color(&self) -> Rgb { self.light_color.unwrap_or(DEFAULT_LIGHT_COLOR) }
+        pub fn equalizer_preset_count(&self) -> usize { if self.equalizer_presets.is_empty() { usize::from(self.equalizer_presets_count.unwrap_or(0)).max(1) } else { self.equalizer_presets.len() } }
+        pub fn equalizer_preset_index(&self) -> usize { usize::from(self.equalizer_preset) % self.equalizer_preset_count() }
+        pub fn equalizer_preset_name(&self, index: usize) -> String { self.equalizer_presets.get(index).cloned().unwrap_or_else(|| format!("Preset {}", index + 1)) }
+        pub fn equalizer_preset_label(&self) -> String {
+            let index = self.equalizer_preset_index();
+            format!("{} ({}/{})", self.equalizer_preset_name(index), index + 1, self.equalizer_preset_count())
         }
-    }
-    pub(crate) fn color_picker(&self) -> Option<&ColorPicker> {
-        self.color_picker.as_ref()
-    }
-    pub(crate) fn is_color_picker_open(&self) -> bool {
-        self.color_picker.is_some()
-    }
-    pub fn current_light_color(&self) -> Rgb {
-        self.light_color.unwrap_or(DEFAULT_LIGHT_COLOR)
-    }
-    pub fn equalizer_preset_count(&self) -> usize {
-        if self.equalizer_presets.is_empty() {
-            usize::from(self.equalizer_presets_count.unwrap_or(0)).max(1)
-        } else {
-            self.equalizer_presets.len()
+        pub fn available_equalizer_modes(&self) -> Vec<EqualizerMode> {
+            [("equalizer preset", EqualizerMode::Preset), ("equalizer", EqualizerMode::Custom), ("parametric equalizer", EqualizerMode::Parametric)]
+                .into_iter().filter(|(cap, _)| self.has_capability(cap)).map(|(_, mode)| mode).collect()
         }
-    }
-    pub fn equalizer_preset_index(&self) -> usize {
-        usize::from(self.equalizer_preset) % self.equalizer_preset_count()
-    }
-    pub fn equalizer_preset_name(&self, index: usize) -> String {
-        self.equalizer_presets
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| format!("Preset {}", index + 1))
-    }
-    pub fn equalizer_preset_label(&self) -> String {
-        let index = self.equalizer_preset_index();
-        format!(
-            "{} ({}/{})",
-            self.equalizer_preset_name(index),
-            index + 1,
-            self.equalizer_preset_count()
-        )
-    }
-    pub fn available_equalizer_modes(&self) -> Vec<EqualizerMode> {
-        let mut modes = Vec::new();
-        if self.has_capability("equalizer preset") {
-            modes.push(EqualizerMode::Preset);
+        pub fn active_equalizer_mode(&self) -> EqualizerMode {
+            let modes = self.available_equalizer_modes();
+            if let Some(cached) = self.equalizer_mode && modes.contains(&cached) { return cached; }
+            if modes.contains(&EqualizerMode::Preset) { return EqualizerMode::Preset; }
+            modes.first().copied().unwrap_or(EqualizerMode::Preset)
         }
-        if self.has_capability("equalizer") {
-            modes.push(EqualizerMode::Custom);
-        }
-        if self.has_capability("parametric equalizer") {
-            modes.push(EqualizerMode::Parametric);
-        }
-        modes
-    }
-    pub fn active_equalizer_mode(&self) -> EqualizerMode {
-        let modes = self.available_equalizer_modes();
-        if let Some(cached) = self.equalizer_mode
-            && modes.contains(&cached)
-        {
-            return cached;
-        }
-        if modes.contains(&EqualizerMode::Preset) {
-            return EqualizerMode::Preset;
-        }
-        modes.first().copied().unwrap_or(EqualizerMode::Preset)
-    }
-    fn custom_equalizer_band_count(&self) -> usize {
-        self.equalizer_curve
-            .as_ref()
-            .map(Vec::len)
-            .or_else(|| self.equalizer_info.map(|info| usize::from(info.bands)))
-            .unwrap_or(0)
-    }
-    pub fn equalizer_mode_detail(&self, mode: EqualizerMode) -> String {
-        match mode {
-            EqualizerMode::Preset => self.equalizer_preset_label(),
-            EqualizerMode::Custom => format!("{} bands", self.custom_equalizer_band_count()),
-            EqualizerMode::Parametric => match &self.parametric_equalizer {
-                Some(bands) => format!("{} bands", bands.len()),
-                None => "not configured".to_string(),
-            },
-        }
-    }
-    pub fn equalizer_label(&self) -> String {
-        match self.active_equalizer_mode() {
-            EqualizerMode::Preset => format!("preset · {}", self.equalizer_preset_label()),
-            EqualizerMode::Custom => {
-                format!("custom ({} bands)", self.custom_equalizer_band_count())
+        fn custom_equalizer_band_count(&self) -> usize { self.equalizer_curve.as_ref().map(Vec::len).or_else(|| self.equalizer_info.map(|info| usize::from(info.bands))).unwrap_or(0) }
+        pub fn equalizer_mode_detail(&self, mode: EqualizerMode) -> String {
+            match mode {
+                EqualizerMode::Preset => self.equalizer_preset_label(),
+                EqualizerMode::Custom => format!("{} bands", self.custom_equalizer_band_count()),
+                EqualizerMode::Parametric => self.parametric_equalizer.as_ref().map_or_else(|| "not configured".to_string(), |bands| format!("{} bands", bands.len())),
             }
-            EqualizerMode::Parametric => match &self.parametric_equalizer {
-                Some(bands) => format!("parametric ({} bands)", bands.len()),
-                None => "parametric (not configured)".to_string(),
-            },
         }
-    }
-    fn initial_curve_source(&self) -> Vec<f64> {
-        if let Some(curve) = self
-            .equalizer_curve
-            .as_ref()
-            .filter(|curve| !curve.is_empty())
-        {
-            return curve.clone();
+        pub fn equalizer_label(&self) -> String {
+            match self.active_equalizer_mode() {
+                EqualizerMode::Preset => format!("preset · {}", self.equalizer_preset_label()),
+                EqualizerMode::Custom => format!("custom ({} bands)", self.custom_equalizer_band_count()),
+                EqualizerMode::Parametric => self.parametric_equalizer.as_ref().map_or_else(|| "parametric (not configured)".to_string(), |bands| format!("parametric ({} bands)", bands.len())),
+            }
         }
-        if let Some(curve) = self
-            .equalizer_preset_curves
-            .get(self.equalizer_preset_index())
-            .filter(|curve| !curve.is_empty())
-        {
-            return curve.clone();
+        fn initial_curve_source(&self) -> Vec<f64> {
+            let curve = self.equalizer_curve.as_ref().filter(|curve| !curve.is_empty())
+                .or_else(|| self.equalizer_preset_curves.get(self.equalizer_preset_index()).filter(|curve| !curve.is_empty()));
+            curve.cloned().unwrap_or_default()
         }
-        Vec::new()
     }
     fn open_equalizer_hub(&mut self) {
         let modes = self.available_equalizer_modes();
@@ -1515,19 +1184,11 @@ impl DeviceEditor {
         self.view = DeviceView::Parametric(ParametricEditor::new(self.equalizer_info, bands));
         self.message = None;
     }
-    fn next(&mut self, total: usize) {
-        navigate_index(&mut self.selected, total, |c, t| (c + 1) % t);
-    }
-    fn previous(&mut self, total: usize) {
-        navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t);
-    }
-    fn page_down(&mut self, total: usize) {
-        navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1));
-    }
-    fn page_up(&mut self, total: usize) {
-        navigate_index(&mut self.selected, total, |c, _| {
-            c.saturating_sub(PAGE_STEP)
-        });
+    impl_methods! {
+        fn next(&mut self, total: usize) { navigate_index(&mut self.selected, total, |c, t| (c + 1) % t) }
+        fn previous(&mut self, total: usize) { navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t) }
+        fn page_down(&mut self, total: usize) { navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1)) }
+        fn page_up(&mut self, total: usize) { navigate_index(&mut self.selected, total, |c, _| c.saturating_sub(PAGE_STEP)) }
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> DeviceOutcome {
         if key.kind == KeyEventKind::Release {
@@ -1823,163 +1484,72 @@ impl DeviceEditor {
             _ => DeviceOutcome::Continue,
         }
     }
-    fn handle_custom_equalizer_key(&mut self, key: KeyEvent) -> DeviceOutcome {
-        let view = std::mem::replace(&mut self.view, DeviceView::List);
-        let DeviceView::EqualizerCurve(mut editor) = view else {
-            return DeviceOutcome::Continue;
-        };
-        if key.code != KeyCode::Esc && editor.discard_warned {
-            editor.discard_warned = false;
-            if self.message.as_deref() == Some(UNSAVED_CHANGES_WARNING) {
-                self.message = None;
-            }
-        }
-        if editor.input.is_some() {
-            inline_input_key!(self, editor, key.code);
-            self.view = DeviceView::EqualizerCurve(editor);
-            return DeviceOutcome::Continue;
-        }
-        if editor.profile_prompt.is_some() {
-            if !has_shortcut_modifier(key.modifiers) {
-                self.handle_custom_profile_prompt_key(&mut editor, key.code);
-            }
-            self.view = DeviceView::EqualizerCurve(editor);
-            return DeviceOutcome::Continue;
-        }
-        if editor.profile_overlay.is_some() {
-            if !has_shortcut_modifier(key.modifiers) {
-                self.handle_custom_profile_overlay_key(&mut editor, key.code);
-            }
-            self.view = DeviceView::EqualizerCurve(editor);
-            return DeviceOutcome::Continue;
-        }
-        let mut outcome = DeviceOutcome::Continue;
-        let mut keep_view = true;
-        match key.code {
-            KeyCode::Esc => {
-                if !editor.is_dirty() || editor.discard_warned {
-                    editor.discard_warned = false;
-                    self.message = None;
-                    keep_view = false;
-                } else {
-                    editor.discard_warned = true;
-                    self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+    impl_methods! {
+        fn handle_custom_equalizer_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+            let view = std::mem::replace(&mut self.view, DeviceView::List);
+            let DeviceView::EqualizerCurve(mut editor) = view else { return DeviceOutcome::Continue; };
+            equalizer_key_body!(
+                self, key, editor, EqualizerCurve, outcome, keep_view, handle_custom_profile_prompt_key, handle_custom_profile_overlay_key,
+                f2 {
+                    KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
+                        Ok(bands) => { self.message = None; outcome = DeviceOutcome::SetEqualizerCurve(bands); }
+                        Err(error) => self.message = Some(error),
+                    },
                 }
-            }
-            KeyCode::F(2) => match validate_equalizer_curve(&editor.bands, &editor.info) {
-                Ok(bands) => {
-                    self.message = None;
-                    outcome = DeviceOutcome::SetEqualizerCurve(bands);
+                extra {}
+                actions {
+                    KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
+                    KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
+                    KeyCode::Left => cycle_index(&mut editor.selected, editor.bands.len(), false),
+                    KeyCode::Right => cycle_index(&mut editor.selected, editor.bands.len(), true),
+                    KeyCode::Home => editor.selected = 0,
+                    KeyCode::End => editor.selected = editor.bands.len().saturating_sub(1),
+                    KeyCode::Up => editor.adjust_selected(1.0),
+                    KeyCode::Down => editor.adjust_selected(-1.0),
+                    KeyCode::PageUp => editor.adjust_selected(5.0),
+                    KeyCode::PageDown => editor.adjust_selected(-5.0),
+                    KeyCode::Enter => editor.start_input(),
+                    KeyCode::Char('r') => editor.reset_selected(),
+                    KeyCode::Char('R') => editor.reset_all(),
+                    KeyCode::Char('u') => editor.undo(),
                 }
-                Err(error) => self.message = Some(error),
-            },
-            code => clear_key_actions!(
-                self,
-                code,
-                KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
-                KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
-                KeyCode::Left => cycle_index(&mut editor.selected, editor.bands.len(), false),
-                KeyCode::Right => cycle_index(&mut editor.selected, editor.bands.len(), true),
-                KeyCode::Home => editor.selected = 0,
-                KeyCode::End => editor.selected = editor.bands.len().saturating_sub(1),
-                KeyCode::Up => editor.adjust_selected(1.0),
-                KeyCode::Down => editor.adjust_selected(-1.0),
-                KeyCode::PageUp => editor.adjust_selected(5.0),
-                KeyCode::PageDown => editor.adjust_selected(-5.0),
-                KeyCode::Enter => editor.start_input(),
-                KeyCode::Char('r') => editor.reset_selected(),
-                KeyCode::Char('R') => editor.reset_all(),
-                KeyCode::Char('u') => editor.undo(),
-            ),
+            )
         }
-        if keep_view {
-            self.view = DeviceView::EqualizerCurve(editor);
-        }
-        outcome
-    }
-    fn handle_parametric_key(&mut self, key: KeyEvent) -> DeviceOutcome {
-        let view = std::mem::replace(&mut self.view, DeviceView::List);
-        let DeviceView::Parametric(mut editor) = view else {
-            return DeviceOutcome::Continue;
-        };
-        if key.code != KeyCode::Esc && editor.discard_warned {
-            editor.discard_warned = false;
-            if self.message.as_deref() == Some(UNSAVED_CHANGES_WARNING) {
-                self.message = None;
-            }
-        }
-        if editor.input.is_some() {
-            inline_input_key!(self, editor, key.code);
-            self.view = DeviceView::Parametric(editor);
-            return DeviceOutcome::Continue;
-        }
-        if editor.profile_prompt.is_some() {
-            if !has_shortcut_modifier(key.modifiers) {
-                self.handle_parametric_profile_prompt_key(&mut editor, key.code);
-            }
-            self.view = DeviceView::Parametric(editor);
-            return DeviceOutcome::Continue;
-        }
-        if editor.profile_overlay.is_some() {
-            if !has_shortcut_modifier(key.modifiers) {
-                self.handle_parametric_profile_overlay_key(&mut editor, key.code);
-            }
-            self.view = DeviceView::Parametric(editor);
-            return DeviceOutcome::Continue;
-        }
-        let mut outcome = DeviceOutcome::Continue;
-        let mut keep_view = true;
-        match key.code {
-            KeyCode::Esc => {
-                if !editor.is_dirty() || editor.discard_warned {
-                    editor.discard_warned = false;
-                    self.message = None;
-                    keep_view = false;
-                } else {
-                    editor.discard_warned = true;
-                    self.message = Some(UNSAVED_CHANGES_WARNING.to_string());
+        fn handle_parametric_key(&mut self, key: KeyEvent) -> DeviceOutcome {
+            let view = std::mem::replace(&mut self.view, DeviceView::List);
+            let DeviceView::Parametric(mut editor) = view else { return DeviceOutcome::Continue; };
+            equalizer_key_body!(
+                self, key, editor, Parametric, outcome, keep_view, handle_parametric_profile_prompt_key, handle_parametric_profile_overlay_key,
+                f2 {
+                    KeyCode::F(2) => match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
+                        Ok(()) => { self.message = None; outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone()); }
+                        Err(error) => self.message = Some(error),
+                    },
                 }
-            }
-            KeyCode::F(2) => match validate_parametric_bands(&editor.bands, editor.info.as_ref()) {
-                Ok(()) => {
-                    self.message = None;
-                    outcome = DeviceOutcome::SetParametricEqualizer(editor.bands.clone());
+                extra {
+                    KeyCode::Char('a') | KeyCode::Char('A') => self.message = editor.add_band(),
+                    KeyCode::Char('d') | KeyCode::Delete => self.message = editor.delete_selected(),
                 }
-                Err(error) => self.message = Some(error),
-            },
-            KeyCode::Char('a') | KeyCode::Char('A') => self.message = editor.add_band(),
-            KeyCode::Char('d') | KeyCode::Delete => self.message = editor.delete_selected(),
-            code => clear_key_actions!(
-                self,
-                code,
-                KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
-                KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
-                KeyCode::Left => editor.previous_band(),
-                KeyCode::Right => editor.next_band(),
-                KeyCode::Tab => editor.next_field(),
-                KeyCode::BackTab => editor.previous_field(),
-                KeyCode::Home => editor.selected_band = 0,
-                KeyCode::End => editor.selected_band = editor.bands.len().saturating_sub(1),
-                KeyCode::Up => editor.adjust_selected(1, false),
-                KeyCode::Down => editor.adjust_selected(-1, false),
-                KeyCode::PageUp => editor.adjust_selected(1, true),
-                KeyCode::PageDown => editor.adjust_selected(-1, true),
-                KeyCode::Enter => if editor.selected_field() == ParametricField::Kind {
-                    editor.cycle_selected_kind();
-                } else {
-                    editor.start_input();
-                },
-                KeyCode::Char(' ') => if editor.selected_field() == ParametricField::Kind {
-                    editor.cycle_selected_kind();
-                },
-                KeyCode::Char('s') => editor.sort_bands(),
-                KeyCode::Char('u') => editor.undo(),
-            ),
+                actions {
+                    KeyCode::F(5) => editor.profile_prompt = Some(ProfilePrompt::name()),
+                    KeyCode::F(6) => editor.profile_overlay = Some(ProfileOverlay::new()),
+                    KeyCode::Left => editor.previous_band(),
+                    KeyCode::Right => editor.next_band(),
+                    KeyCode::Tab => editor.next_field(),
+                    KeyCode::BackTab => editor.previous_field(),
+                    KeyCode::Home => editor.selected_band = 0,
+                    KeyCode::End => editor.selected_band = editor.bands.len().saturating_sub(1),
+                    KeyCode::Up => editor.adjust_selected(1, false),
+                    KeyCode::Down => editor.adjust_selected(-1, false),
+                    KeyCode::PageUp => editor.adjust_selected(1, true),
+                    KeyCode::PageDown => editor.adjust_selected(-1, true),
+                    KeyCode::Enter => if editor.selected_field() == ParametricField::Kind { editor.cycle_selected_kind(); } else { editor.start_input(); },
+                    KeyCode::Char(' ') => if editor.selected_field() == ParametricField::Kind { editor.cycle_selected_kind(); },
+                    KeyCode::Char('s') => editor.sort_bands(),
+                    KeyCode::Char('u') => editor.undo(),
+                }
+            )
         }
-        if keep_view {
-            self.view = DeviceView::Parametric(editor);
-        }
-        outcome
     }
     fn begin_numeric_edit(&mut self, row: DeviceRow) -> DeviceOutcome {
         let Some(value) = self.numeric_value(row) else {
