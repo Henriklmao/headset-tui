@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 macro_rules! fn_table { ($($(#[$meta:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => { $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )* }; }
+macro_rules! bail { ($($cond:expr => $msg:expr);+ $(;)?) => { $(if $cond { return Err($msg); })+ }; }
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const MAX_PROFILE_NAME_CHARS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,104 +52,50 @@ impl EqProfiles {
         removed
     }
 }
-/// Trim and validate a profile name.
-///
-/// Names must be non-empty, at most 32 characters after trimming, and contain
-/// no control characters.
-pub fn validate_profile_name(input: &str) -> Result<String, String> {
-    if input.chars().any(char::is_control) {
-        return Err("Profile name cannot contain control characters".to_string());
+fn_table! {
+    fn named(name: &str, reason: impl std::fmt::Display) -> String { format!("Profile \"{name}\": {reason}") }
+    pub fn validate_profile_name(input: &str) -> Result<String, String> {
+        let name = input.trim();
+        bail!(input.chars().any(char::is_control) => "Profile name cannot contain control characters".to_string());
+        bail!(name.is_empty() => "Profile name cannot be empty".to_string());
+        bail!(name.chars().count() > MAX_PROFILE_NAME_CHARS => format!("Profile name must be at most {MAX_PROFILE_NAME_CHARS} characters"));
+        Ok(name.to_owned())
     }
-    let name = input.trim();
-    if name.is_empty() {
-        return Err("Profile name cannot be empty".to_string());
+    pub fn validate_custom_profile(name: &str, profile: &EqProfile, info: &EqualizerInfo) -> Result<Vec<f64>, String> {
+        match profile {
+            EqProfile::Custom(b) => eq::validate_equalizer_curve(b, info).map_err(|r| named(name, r)),
+            EqProfile::Parametric(_) => Err(named(name, "saved as parametric, not custom")),
+        }
     }
-    if name.chars().count() > MAX_PROFILE_NAME_CHARS {
-        return Err(format!(
-            "Profile name must be at most {MAX_PROFILE_NAME_CHARS} characters"
-        ));
-    }
-    Ok(name.to_string())
-}
-
-/// Validate and normalize a custom profile for `info`.
-///
-/// The curve must match the device band count and is snapped/clamped via
-/// [`validate_equalizer_curve`]. Errors name the profile and reason.
-pub fn validate_custom_profile(
-    name: &str,
-    profile: &EqProfile,
-    info: &EqualizerInfo,
-) -> Result<Vec<f64>, String> {
-    match profile {
-        EqProfile::Custom(bands) => eq::validate_equalizer_curve(bands, info)
-            .map_err(|reason| format!("Profile \"{name}\": {reason}")),
-        EqProfile::Parametric(_) => Err(format!(
-            "Profile \"{name}\": saved as parametric, not custom"
-        )),
+    pub fn validate_parametric_profile(name: &str, profile: &EqProfile, info: Option<&EqualizerInfo>) -> Result<Vec<ParametricBand>, String> {
+        let EqProfile::Parametric(bands) = profile else {
+            return Err(named(name, "saved as custom, not parametric"));
+        };
+        eq::validate_parametric_bands(bands, info).map_err(|r| named(name, r))?;
+        Ok(bands.clone())
     }
 }
-
-/// Validate a parametric profile against the device limits.
-///
-/// Errors name the profile and reason.
-pub fn validate_parametric_profile(
-    name: &str,
-    profile: &EqProfile,
-    info: Option<&EqualizerInfo>,
-) -> Result<Vec<ParametricBand>, String> {
-    match profile {
-        EqProfile::Parametric(bands) => eq::validate_parametric_bands(bands, info)
-            .map(|()| bands.clone())
-            .map_err(|reason| format!("Profile \"{name}\": {reason}")),
-        EqProfile::Custom(_) => Err(format!(
-            "Profile \"{name}\": saved as custom, not parametric"
-        )),
-    }
+fn validate_band((index, band): (usize, &ParametricBand)) -> Result<(), String> {
+    let n = index + 1;
+    bail!(!band.gain.is_finite() => format!("Band {n}: gain must be a finite number"));
+    bail!(!(20..=20_000).contains(&band.freq) => format!("Band {n}: frequency must be between 20 and 20000 Hz"));
+    bail!(!band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 => format!("Band {n}: Q must be greater than 0 and at most 20"));
+    Ok(())
 }
-
 fn validate_profile_shape(profile: &EqProfile) -> Result<(), String> {
     match profile {
         EqProfile::Custom(bands) => {
-            if bands.is_empty() {
-                return Err("custom profile needs at least one band".to_string());
-            }
-            if bands.iter().any(|value| !value.is_finite()) {
-                return Err("equalizer gains must be finite numbers".to_string());
-            }
-            Ok(())
+            bail!(bands.is_empty() => "custom profile needs at least one band".to_string());
+            bail!(bands.iter().any(|v| !v.is_finite()) => "equalizer gains must be finite numbers".to_string());
         }
         EqProfile::Parametric(bands) => {
-            if bands.is_empty() {
-                return Err("parametric profile needs at least one band".to_string());
-            }
-            if bands.len() > 16 {
-                return Err(format!(
-                    "parametric profile supports at most 16 bands, got {}",
-                    bands.len()
-                ));
-            }
-            for (index, band) in bands.iter().enumerate() {
-                let number = index + 1;
-                if !band.gain.is_finite() {
-                    return Err(format!("Band {number}: gain must be a finite number"));
-                }
-                if !(20..=20_000).contains(&band.freq) {
-                    return Err(format!(
-                        "Band {number}: frequency must be between 20 and 20000 Hz"
-                    ));
-                }
-                if !band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 {
-                    return Err(format!(
-                        "Band {number}: Q must be greater than 0 and at most 20"
-                    ));
-                }
-            }
-            Ok(())
+            bail!(bands.is_empty() => "parametric profile needs at least one band".to_string());
+            bail!(bands.len() > 16 => format!("parametric profile supports at most 16 bands, got {}", bands.len()));
+            bands.iter().enumerate().try_for_each(validate_band)?;
         }
     }
+    Ok(())
 }
-
 /// Result of loading the profiles file, including whether it is safe to write.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProfiles {
