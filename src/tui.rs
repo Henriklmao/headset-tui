@@ -198,6 +198,7 @@ fn apply_device_write<F>(
 /// Handle a device modal outcome, writing to the headset when requested.
 ///
 /// Returns `true` when the modal should close.
+#[rustfmt::skip]
 fn handle_device_outcome(
     outcome: DeviceOutcome,
     editor: &mut DeviceEditor,
@@ -206,265 +207,35 @@ fn handle_device_outcome(
     paths: &CachePaths<'_>,
     device_states: &mut app::DeviceStates,
 ) -> bool {
+    macro_rules! write {
+        ($writer:path, $value:expr, |$ed:ident, $st:pat_param| $($update:tt)*) => {{
+            let result = $writer(headset, $value, device_states, state.device_id, paths.device_state);
+            apply_device_write(editor, state, device_states, result, |$ed, $st| $($update)*);
+            false
+        }};
+    }
     match outcome {
         DeviceOutcome::Continue => false,
         DeviceOutcome::Close => true,
-        DeviceOutcome::SetLights(on) => {
-            let result = app::write_lights(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, state| {
-                editor.lights_on = on;
-                state.lights_on = on;
-            });
-            false
-        }
-        DeviceOutcome::SetVolume(level) => {
-            let result = app::write_volume(
-                headset,
-                level,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, state| {
-                editor.volume = level.min(headset::SIDETONE_MAX);
-                state.reported_volume = None;
-            });
-            false
-        }
-        DeviceOutcome::SetVolumeLimiter(on) => {
-            let result = app::write_volume_limiter(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.volume_limiter = on;
-            });
-            false
-        }
-        DeviceOutcome::SetAnc(mode) => {
-            let result = app::write_anc(
-                headset,
-                mode,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.anc_mode = mode;
-            });
-            false
-        }
-        DeviceOutcome::SetEqualizerPreset(index) => {
-            let result = app::write_equalizer_preset(
-                headset,
-                index,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.equalizer_preset = index;
-                editor.equalizer_mode = Some(EqualizerMode::Preset);
-            });
-            false
-        }
-        DeviceOutcome::SetEqualizerCurve(bands) => {
-            let result = app::write_equalizer_curve(
-                headset,
-                &bands,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.equalizer_curve = Some(bands);
-                editor.equalizer_mode = Some(EqualizerMode::Custom);
-                editor.finish_write();
-            });
-            false
-        }
-        DeviceOutcome::SetParametricEqualizer(bands) => {
-            let result = app::write_parametric_equalizer(
-                headset,
-                &bands,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.parametric_equalizer = Some(bands);
-                editor.equalizer_mode = Some(EqualizerMode::Parametric);
-                editor.finish_write();
-            });
-            false
-        }
-        DeviceOutcome::SetMicVolume(level) => {
-            let result = app::write_mic_volume(
-                headset,
-                level,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.mic_volume = level.min(app::MIC_VOLUME_MAX);
-            });
-            false
-        }
-        DeviceOutcome::SetNoiseFilter(filter) => {
-            let result = app::write_noise_filter(
-                headset,
-                filter,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.noise_filter = filter;
-            });
-            false
-        }
-        DeviceOutcome::SetRotateToMute(on) => {
-            let result = app::write_rotate_to_mute(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.rotate_to_mute = on;
-            });
-            false
-        }
-        DeviceOutcome::SetMicMuteLedBrightness(brightness) => {
-            let result = app::write_mic_mute_led_brightness(
-                headset,
-                brightness,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.mic_mute_led_brightness = brightness.min(app::MIC_MUTE_LED_MAX);
-            });
-            false
-        }
-        DeviceOutcome::SetLightColor(color) => {
-            let result = app::write_light_color(
-                headset,
-                color,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, state| {
-                editor.light_color = Some(color);
-                editor.lights_on = true;
-                state.lights_on = true;
-            });
-            false
-        }
-        DeviceOutcome::SetNotificationSound(on) => {
-            let result = app::write_notification_sound(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.notification_sound = on;
-            });
-            false
-        }
-        DeviceOutcome::SetVoicePrompts(on) => {
-            let result = app::write_voice_prompts(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.voice_prompts = on;
-            });
-            false
-        }
-        DeviceOutcome::SetInactiveTime(minutes) => {
-            let result = app::write_inactive_time(
-                headset,
-                minutes,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.inactive_time = minutes.min(app::INACTIVE_TIME_MAX);
-            });
-            false
-        }
-        DeviceOutcome::SetBtWhenPoweredOn(on) => {
-            let result = app::write_bt_when_powered_on(
-                headset,
-                on,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.bt_when_powered_on = on;
-            });
-            false
-        }
-        DeviceOutcome::SetBtCallVolume(level) => {
-            let result = app::write_bt_call_volume(
-                headset,
-                level,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.bt_call_volume = level.min(app::BT_CALL_VOLUME_MAX);
-            });
-            false
-        }
-        DeviceOutcome::SetAncStartupMode(mode) => {
-            let result = app::write_anc_startup_mode(
-                headset,
-                mode,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.anc_startup_mode = mode;
-            });
-            false
-        }
-        DeviceOutcome::SetAncButtonModes(modes) => {
-            let result = app::write_anc_button_modes(
-                headset,
-                modes,
-                device_states,
-                state.device_id,
-                paths.device_state,
-            );
-            apply_device_write(editor, state, device_states, result, |editor, _| {
-                editor.anc_button_modes = modes;
-            });
-            false
-        }
+        DeviceOutcome::SetLights(on) => write!(app::write_lights, on, |e, s| { e.lights_on = on; s.lights_on = on; }),
+        DeviceOutcome::SetVolume(level) => write!(app::write_volume, level, |e, s| { e.volume = level.min(headset::SIDETONE_MAX); s.reported_volume = None; }),
+        DeviceOutcome::SetVolumeLimiter(on) => write!(app::write_volume_limiter, on, |e, _| e.volume_limiter = on),
+        DeviceOutcome::SetAnc(mode) => write!(app::write_anc, mode, |e, _| e.anc_mode = mode),
+        DeviceOutcome::SetEqualizerPreset(index) => write!(app::write_equalizer_preset, index, |e, _| { e.equalizer_preset = index; e.equalizer_mode = Some(EqualizerMode::Preset); }),
+        DeviceOutcome::SetEqualizerCurve(bands) => write!(app::write_equalizer_curve, &bands, |e, _| { e.equalizer_curve = Some(bands); e.equalizer_mode = Some(EqualizerMode::Custom); e.finish_write(); }),
+        DeviceOutcome::SetParametricEqualizer(bands) => write!(app::write_parametric_equalizer, &bands, |e, _| { e.parametric_equalizer = Some(bands); e.equalizer_mode = Some(EqualizerMode::Parametric); e.finish_write(); }),
+        DeviceOutcome::SetMicVolume(level) => write!(app::write_mic_volume, level, |e, _| e.mic_volume = level.min(app::MIC_VOLUME_MAX)),
+        DeviceOutcome::SetNoiseFilter(filter) => write!(app::write_noise_filter, filter, |e, _| e.noise_filter = filter),
+        DeviceOutcome::SetRotateToMute(on) => write!(app::write_rotate_to_mute, on, |e, _| e.rotate_to_mute = on),
+        DeviceOutcome::SetMicMuteLedBrightness(brightness) => write!(app::write_mic_mute_led_brightness, brightness, |e, _| e.mic_mute_led_brightness = brightness.min(app::MIC_MUTE_LED_MAX)),
+        DeviceOutcome::SetLightColor(color) => write!(app::write_light_color, color, |e, s| { e.light_color = Some(color); e.lights_on = true; s.lights_on = true; }),
+        DeviceOutcome::SetNotificationSound(on) => write!(app::write_notification_sound, on, |e, _| e.notification_sound = on),
+        DeviceOutcome::SetVoicePrompts(on) => write!(app::write_voice_prompts, on, |e, _| e.voice_prompts = on),
+        DeviceOutcome::SetInactiveTime(minutes) => write!(app::write_inactive_time, minutes, |e, _| e.inactive_time = minutes.min(app::INACTIVE_TIME_MAX)),
+        DeviceOutcome::SetBtWhenPoweredOn(on) => write!(app::write_bt_when_powered_on, on, |e, _| e.bt_when_powered_on = on),
+        DeviceOutcome::SetBtCallVolume(level) => write!(app::write_bt_call_volume, level, |e, _| e.bt_call_volume = level.min(app::BT_CALL_VOLUME_MAX)),
+        DeviceOutcome::SetAncStartupMode(mode) => write!(app::write_anc_startup_mode, mode, |e, _| e.anc_startup_mode = mode),
+        DeviceOutcome::SetAncButtonModes(modes) => write!(app::write_anc_button_modes, modes, |e, _| e.anc_button_modes = modes),
     }
 }
 
