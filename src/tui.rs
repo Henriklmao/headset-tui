@@ -298,6 +298,124 @@ struct EventLoop {
     terminal_size: (u16, u16),
 }
 
+fn load_device_states(paths: &CachePaths<'_>, state: &mut UiState) -> (app::DeviceStates, bool) {
+    let (mut states, migrated) =
+        app::load_device_states_migrating(paths.device_state, state.device_id);
+    state.lights_on = app::apply_legacy_lights(&mut states, state.device_id, paths.lights);
+    state.device_state = states.get(state.device_id).cloned().unwrap_or_default();
+    (states, migrated)
+}
+
+fn help_scroll_bounds(
+    state: &UiState,
+    keys: &KeyConfig,
+    width: u16,
+    height: u16,
+) -> (usize, usize) {
+    let total = ui::help_overlay_line_count(keys, &state.presets, width);
+    let visible = ui::help_overlay_visible_lines(state, keys, width, height).max(1);
+    (visible, total.saturating_sub(visible))
+}
+
+fn handle_help_key(
+    help: &mut HelpState,
+    key: Option<KeyEvent>,
+    keys: &KeyConfig,
+    state: &UiState,
+    (width, height): (u16, u16),
+) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    if input::help_overlay_closes(key, keys) {
+        return true;
+    }
+    let Some(action) = input::help_overlay_scroll(key) else {
+        return false;
+    };
+    let (visible, max_scroll) = help_scroll_bounds(state, keys, width, height);
+    let current = help.scroll.min(max_scroll);
+    help.scroll = match action {
+        input::HelpScrollAction::Up => current.saturating_sub(1),
+        input::HelpScrollAction::Down => current.saturating_add(1).min(max_scroll),
+        input::HelpScrollAction::PageUp => current.saturating_sub(visible),
+        input::HelpScrollAction::PageDown => current.saturating_add(visible).min(max_scroll),
+    };
+    false
+}
+
+fn handle_config_save(
+    active: &mut ConfigEditor,
+    config: config::Config,
+    keys: &mut KeyConfig,
+    state: &mut UiState,
+    paths: &CachePaths<'_>,
+    writer: &mut app::SidetoneWriter,
+    headset: &dyn Headset,
+) -> Option<bool> {
+    let changed = active.original.default_sidetone != config.default_sidetone;
+    if let Err(err) = config::save_to_path(paths.config, &config) {
+        active.message = Some(format!("Could not save: {err}"));
+        return None;
+    }
+    *keys = config.keys.clone();
+    app::apply_saved_config(state, &config);
+    if changed && state.has_sidetone {
+        app::set_sidetone_level(state, writer, config.default_sidetone);
+        writer.flush(state, headset);
+        remember_sidetone(state, paths);
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn select_device<H: Backend>(
+    active: &mut DevicePicker,
+    id: DeviceId,
+    state: &mut UiState,
+    headset: &mut H,
+    paths: &CachePaths<'_>,
+    device_states: &mut app::DeviceStates,
+    writer: &mut app::SidetoneWriter,
+) -> bool {
+    let (new_config, config_error) = config::persist_device_selection(paths.config, id);
+    headset.reconnect(state.mode, Some(id));
+    let saved = app::saved_level(paths.level);
+    let status = headset.status();
+    let reported = status.as_ref().ok().and_then(|s| s.sidetone_level);
+    state.sidetone = app::initial_level(reported, saved, new_config.default_sidetone);
+    match &status {
+        Ok(_) => state.last_error = None,
+        Err(err) => state.last_error = Some(err.to_string()),
+    }
+    app::apply_status(state, status);
+    apply_startup_sidetone(&*headset, state, &new_config, paths, reported, saved);
+    let (loaded_states, migrated) = load_device_states(paths, state);
+    let cache_error = if migrated {
+        app::save_device_states(paths.device_state, &loaded_states)
+            .err()
+            .map(|err| format!("could not save device state: {err}"))
+    } else {
+        None
+    };
+    *device_states = loaded_states;
+    writer.sync_baseline(state.sidetone);
+    let mut errors = Vec::new();
+    if let Some(err) = config_error {
+        errors.push(err);
+    }
+    if let Some(err) = cache_error {
+        state.last_error = Some(err.clone());
+        errors.push(err);
+    }
+    if errors.is_empty() {
+        return true;
+    }
+    active.active = Some(id);
+    active.message = Some(errors.join("; "));
+    false
+}
+
 impl EventLoop {
     fn new(state: &UiState) -> Self {
         Self {
@@ -311,11 +429,12 @@ impl EventLoop {
         }
     }
 
+    fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+        self.last_refresh = Instant::now();
+    }
+
     /// Flush queued sidetone changes and clear the debounce bookkeeping.
-    ///
-    /// Called before overlays take over the keyboard, after applying a saved
-    /// default sidetone, on idle status refreshes, when a debounced write is
-    /// due, and before quitting.
     fn flush_pending(&mut self, state: &mut UiState, headset: &dyn Headset) {
         self.writer.flush(state, headset);
         self.pending_since = None;
@@ -326,10 +445,7 @@ impl EventLoop {
         let area = frame.area();
         self.terminal_size = (area.width, area.height);
         if let Overlay::Help(help) = &mut self.overlay {
-            let total = ui::help_overlay_line_count(keys, &state.presets, area.width);
-            let visible =
-                ui::help_overlay_visible_lines(state, keys, area.width, area.height).max(1);
-            let max_scroll = total.saturating_sub(visible);
+            let (_, max_scroll) = help_scroll_bounds(state, keys, area.width, area.height);
             help.scroll = help.scroll.min(max_scroll);
         }
         draw_overlay(frame, state, keys, &self.overlay, &self.theme);
@@ -345,202 +461,77 @@ impl EventLoop {
         paths: &CachePaths<'_>,
         device_states: &mut app::DeviceStates,
     ) -> bool {
-        let (terminal_width, terminal_height) = self.terminal_size;
         match &mut self.overlay {
             Overlay::Config(active) => {
-                let outcome = match key {
-                    Some(key) => active.handle_key(key),
-                    None => EditorOutcome::Continue,
-                };
-
+                let outcome = key.map_or(EditorOutcome::Continue, |k| active.handle_key(k));
                 match outcome {
                     EditorOutcome::Continue => {}
-                    EditorOutcome::Cancel => {
-                        self.overlay = Overlay::None;
-                        self.last_refresh = Instant::now();
-                    }
+                    EditorOutcome::Cancel => self.close_overlay(),
                     EditorOutcome::Save(config) => {
-                        let default_changed =
-                            active.original.default_sidetone != config.default_sidetone;
-
-                        match config::save_to_path(paths.config, &config) {
-                            Ok(()) => {
-                                *keys = config.keys.clone();
-                                app::apply_saved_config(state, &config);
-                                self.overlay = Overlay::None;
-
-                                // A changed default is an explicit choice, so make
-                                // it visible immediately instead of only on the
-                                // next start. This includes 0 (sidetone off).
-                                if default_changed && state.has_sidetone {
-                                    app::set_sidetone_level(
-                                        state,
-                                        &mut self.writer,
-                                        config.default_sidetone,
-                                    );
-                                    self.flush_pending(state, &*headset);
-
-                                    if let Err(err) = app::save_sidetone_state(
-                                        paths.level,
-                                        paths.state,
-                                        state.sidetone,
-                                    ) {
-                                        state.last_error =
-                                            Some(format!("could not save sidetone state: {err}"));
-                                    }
-                                }
-
-                                self.last_refresh = Instant::now();
-                            }
-                            Err(err) => {
-                                active.message = Some(format!("Could not save: {err}"));
+                        let flushed = handle_config_save(
+                            active,
+                            config,
+                            keys,
+                            state,
+                            paths,
+                            &mut self.writer,
+                            &*headset,
+                        );
+                        if let Some(flushed) = flushed {
+                            self.close_overlay();
+                            if flushed {
+                                self.pending_since = None;
+                                self.last_change = None;
                             }
                         }
                     }
                 }
-
                 return false;
             }
             Overlay::Device(active) => {
-                let outcome = match key {
-                    Some(key) => active.handle_key(key),
-                    None => DeviceOutcome::Continue,
-                };
+                let outcome = key.map_or(DeviceOutcome::Continue, |k| active.handle_key(k));
                 let close =
                     handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
-
                 if close {
-                    self.overlay = Overlay::None;
-                    self.last_refresh = Instant::now();
+                    self.close_overlay();
                 }
-
                 return false;
             }
             Overlay::Picker(active) => {
-                let outcome = match key {
-                    Some(key) => active.handle_key(key),
-                    None => PickerOutcome::Continue,
-                };
-
+                let outcome = key.map_or(PickerOutcome::Continue, |k| active.handle_key(k));
                 match outcome {
                     PickerOutcome::Continue => {}
-                    PickerOutcome::Cancel => {
-                        self.overlay = Overlay::None;
-                        self.last_refresh = Instant::now();
-                    }
+                    PickerOutcome::Cancel => self.close_overlay(),
                     PickerOutcome::Select(id) => {
-                        let (new_config, config_error) =
-                            config::persist_device_selection(paths.config, id);
-
-                        headset.reconnect(state.mode, Some(id));
-
-                        let saved = app::saved_level(paths.level);
-                        let status = headset.status();
-                        let reported = status
-                            .as_ref()
-                            .ok()
-                            .and_then(|status| status.sidetone_level);
-                        let initial =
-                            app::initial_level(reported, saved, new_config.default_sidetone);
-                        state.sidetone = initial;
-                        match &status {
-                            Ok(_) => state.last_error = None,
-                            Err(err) => state.last_error = Some(err.to_string()),
-                        }
-                        app::apply_status(state, status);
-                        apply_startup_sidetone(
-                            &*headset,
+                        let close = select_device(
+                            active,
+                            id,
                             state,
-                            &new_config,
+                            headset,
                             paths,
-                            reported,
-                            saved,
+                            device_states,
+                            &mut self.writer,
                         );
-
-                        let (mut loaded_states, migrated) =
-                            app::load_device_states_migrating(paths.device_state, state.device_id);
-                        state.lights_on = app::apply_legacy_lights(
-                            &mut loaded_states,
-                            state.device_id,
-                            paths.lights,
-                        );
-                        state.device_state = loaded_states
-                            .get(state.device_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        let cache_error = if migrated {
-                            match app::save_device_states(paths.device_state, &loaded_states) {
-                                Ok(()) => None,
-                                Err(err) => Some(format!("could not save device state: {err}")),
-                            }
-                        } else {
-                            None
-                        };
-                        *device_states = loaded_states;
-                        self.writer.sync_baseline(state.sidetone);
                         self.pending_since = None;
                         self.last_change = None;
                         self.last_refresh = Instant::now();
-
-                        let mut errors = Vec::new();
-                        if let Some(err) = config_error {
-                            errors.push(err);
-                        }
-                        if let Some(err) = cache_error {
-                            state.last_error = Some(err.clone());
-                            errors.push(err);
-                        }
-                        if errors.is_empty() {
+                        if close {
                             self.overlay = Overlay::None;
-                        } else {
-                            active.active = Some(id);
-                            active.message = Some(errors.join("; "));
                         }
                     }
                 }
-
                 return false;
             }
             Overlay::Help(help) => {
-                // The help overlay owns the keyboard while open: closing
-                // keys and scrolling have an effect, everything else is
-                // ignored.
-                if let Some(key) = key {
-                    if input::help_overlay_closes(key, keys) {
-                        self.overlay = Overlay::None;
-                        self.last_refresh = Instant::now();
-                    } else if let Some(action) = input::help_overlay_scroll(key) {
-                        let total =
-                            ui::help_overlay_line_count(keys, &state.presets, terminal_width);
-                        let visible = ui::help_overlay_visible_lines(
-                            state,
-                            keys,
-                            terminal_width,
-                            terminal_height,
-                        )
-                        .max(1);
-                        let max_scroll = total.saturating_sub(visible);
-                        let current = help.scroll.min(max_scroll);
-                        help.scroll = match action {
-                            input::HelpScrollAction::Up => current.saturating_sub(1),
-                            input::HelpScrollAction::Down => {
-                                current.saturating_add(1).min(max_scroll)
-                            }
-                            input::HelpScrollAction::PageUp => current.saturating_sub(visible),
-                            input::HelpScrollAction::PageDown => {
-                                current.saturating_add(visible).min(max_scroll)
-                            }
-                        };
-                    }
+                if handle_help_key(help, key, keys, state, self.terminal_size) {
+                    self.close_overlay();
                 }
                 return false;
             }
             Overlay::None => {}
         }
 
-        let action = key
-            .map(|key| input::key_to_action(key, keys))
-            .unwrap_or(Action::None);
+        let action = key.map_or(Action::None, |k| input::key_to_action(k, keys));
 
         // Idle ticks refresh the battery display. Polling that often would run
         // headsetcontrol several times per second, so throttle it.
@@ -548,17 +539,14 @@ impl EventLoop {
             // A pending write must reach the device before a read could
             // overwrite the level shown locally.
             self.flush_pending(state, &*headset);
-
             let before = state.sidetone;
             app::apply_status(state, headset.status());
             self.writer.sync_baseline(state.sidetone);
-
             // A device that can report its level may have been changed
             // elsewhere; remember the new value.
             if state.sidetone != before {
                 remember_sidetone(state, paths);
             }
-
             self.last_refresh = Instant::now();
         }
 
@@ -567,7 +555,6 @@ impl EventLoop {
         match app::apply_action(action, state, &mut self.writer) {
             Outcome::Quit => {
                 self.flush_pending(state, &*headset);
-
                 if state.sidetone != before {
                     remember_sidetone(state, paths);
                 }
@@ -578,9 +565,8 @@ impl EventLoop {
                 // Make queued changes visible before the modal opens; nothing
                 // can flush while the modal owns the keyboard.
                 self.flush_pending(state, &*headset);
-                self.overlay = Overlay::Config(Box::new(ConfigEditor::new(
-                    config::load_or_create(paths.config),
-                )));
+                let editor = ConfigEditor::new(config::load_or_create(paths.config));
+                self.overlay = Overlay::Config(Box::new(editor));
             }
             Outcome::OpenDevice => {
                 self.flush_pending(state, &*headset);
@@ -594,12 +580,12 @@ impl EventLoop {
             }
             Outcome::OpenPicker => {
                 self.flush_pending(state, &*headset);
-                let mut new_picker = DevicePicker::new(Vec::new(), state.device_id);
+                let mut picker = DevicePicker::new(Vec::new(), state.device_id);
                 match headset.devices() {
-                    Ok(entries) => new_picker.entries = entries,
-                    Err(err) => new_picker.message = Some(err.to_string()),
+                    Ok(entries) => picker.entries = entries,
+                    Err(err) => picker.message = Some(err.to_string()),
                 }
-                self.overlay = Overlay::Picker(new_picker);
+                self.overlay = Overlay::Picker(picker);
             }
             Outcome::OpenHelp => {
                 self.flush_pending(state, &*headset);
@@ -609,12 +595,9 @@ impl EventLoop {
 
         if state.sidetone != before {
             remember_sidetone(state, paths);
-
             let now = Instant::now();
             self.last_change = Some(now);
-            if self.pending_since.is_none() {
-                self.pending_since = Some(now);
-            }
+            self.pending_since.get_or_insert(now);
         }
 
         if self.writer.has_pending() {
@@ -630,11 +613,6 @@ impl EventLoop {
     }
 
     /// Process one mouse event, then run the normal idle tick fallback.
-    ///
-    /// Continuous mouse motion is delivered while mouse capture is active.
-    /// Routing it through the same `handle_key(None)` path keeps debounced
-    /// sidetone writes and status refreshes alive on the main screen; modal
-    /// overlays return early there and are not refreshed twice.
     fn handle_mouse_or_idle<H: Backend>(
         &mut self,
         mouse: MouseEvent,
@@ -644,10 +622,8 @@ impl EventLoop {
         paths: &CachePaths<'_>,
         device_states: &mut app::DeviceStates,
     ) -> bool {
-        if self.handle_mouse(mouse, state, headset, paths, device_states) {
-            return true;
-        }
-        self.handle_key(None, keys, state, headset, paths, device_states)
+        self.handle_mouse(mouse, state, headset, paths, device_states)
+            || self.handle_key(None, keys, state, headset, paths, device_states)
     }
 
     /// Process one mouse event, routing it to the light color picker when the
@@ -672,10 +648,8 @@ impl EventLoop {
         }
         let overlay_area = ui::device_overlay_area(active, state, width, height);
         let outcome = active.handle_picker_mouse(mouse, overlay_area);
-        let close = handle_device_outcome(outcome, active, state, &*headset, paths, device_states);
-        if close {
-            self.overlay = Overlay::None;
-            self.last_refresh = Instant::now();
+        if handle_device_outcome(outcome, active, state, &*headset, paths, device_states) {
+            self.close_overlay();
         }
         false
     }
