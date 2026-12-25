@@ -1,5 +1,4 @@
 //! Safe, user-level Waybar configuration installer.
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fmt, fs, io};
 pub const MODULE_NAME: &str = "custom/headsetcontrol";
@@ -80,9 +79,18 @@ fn detect_terminal() -> Result<String, Error> {
     Err(Error::NoTerminal)
 }
 fn validate_terminal(terminal: &str) -> Result<(), Error> {
-    let is_bad = |c: char| c.is_control() || matches!(c, '"' | '\\');
-    let bad = terminal.chars().any(is_bad);
-    (!bad).then_some(()).ok_or(Error::InvalidTerminal)
+    let safe_punctuation = |c: char| {
+        matches!(
+            c,
+            ' ' | '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',' | '=' | '%' | '~'
+        )
+    };
+    let safe = !terminal.is_empty()
+        && terminal == terminal.trim()
+        && terminal
+            .chars()
+            .all(|c| c.is_alphanumeric() || safe_punctuation(c));
+    safe.then_some(()).ok_or(Error::InvalidTerminal)
 }
 fn module_definition(terminal: &str) -> String {
     format!(
@@ -127,33 +135,27 @@ pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
         edits.push((open.end, text));
     }
     skip_if!(edits.is_empty() => return Ok(Outcome::AlreadyConfigured));
-    let mut updated = input;
+    let mut updated = input.clone();
     edits.sort_by_key(|(position, _)| std::cmp::Reverse(*position));
     for (position, text) in edits {
         updated.insert_str(position, &text);
     }
     parse_document(&updated)?;
-    write_atomic(&canonical, &updated)?;
+    write_atomic(&canonical, &input, &updated)?;
     let has_modules_right = analysis.modules_right.is_some();
     let flags = (added_definition, added_to_modules_right, has_modules_right);
     Ok(Outcome::updated(flags))
 }
-fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
+fn write_atomic(path: &Path, original: &str, content: &str) -> Result<(), Error> {
     let metadata = fs::metadata(path)?;
-    fs::copy(path, with_suffix(path, ".bak"))?;
-    let temporary = with_suffix(path, &format!(".tmp.{}", std::process::id()));
-    let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::set_permissions(&temporary, metadata.permissions())?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(Error::Io)
+    let backup = with_suffix(path, ".bak");
+    crate::atomic_file::write_atomic_with_permissions(
+        &backup,
+        original.as_bytes(),
+        Some(metadata.permissions()),
+    )?;
+    crate::atomic_file::write_atomic(path, content.as_bytes())?;
+    Ok(())
 }
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -463,5 +465,67 @@ mod tests {
 
         assert!(matches!(error, Error::InvalidTerminal));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn shell_metacharacters_in_terminal_are_rejected() {
+        for terminal in [
+            "kitty; rm -rf /",
+            "kitty && id",
+            "kitty | cat",
+            "kitty $(id)",
+            "kitty `id`",
+            "kitty > out",
+            "kitty < in",
+            "kitty 'x'",
+            "kitty \\ x",
+            "kitty $HOME",
+            "kitty\nid",
+            " kitty",
+        ] {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("config.jsonc");
+            fs::write(&path, "{}").unwrap();
+
+            let error = install_in_file(&path, terminal).unwrap_err();
+
+            assert!(
+                matches!(error, Error::InvalidTerminal),
+                "{terminal:?} must be rejected"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn safe_terminal_commands_are_accepted() {
+        for terminal in [
+            "kitty",
+            "alacritty -e",
+            "/usr/bin/kitty --single-instance",
+            "footclient --server=/run/user/1000/foot.sock",
+        ] {
+            validate_terminal(terminal).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_backup_is_replaced_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.jsonc");
+        let backup = directory.path().join("config.jsonc.bak");
+        let victim = directory.path().join("victim");
+        fs::write(&path, "{}").unwrap();
+        fs::write(&victim, "victim").unwrap();
+        symlink(&victim, &backup).unwrap();
+
+        install_in_file(&path, "kitty").unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{}");
+        assert!(!fs::symlink_metadata(&backup).unwrap().file_type().is_symlink());
     }
 }
