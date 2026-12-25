@@ -27,8 +27,12 @@ macro_rules! match_map {
     };
 }
 
+fn styled_span(text: impl Into<Cow<'static, str>>, style: Style) -> Span<'static> {
+    Span::styled(text, style)
+}
+
 fn styled_line(text: impl Into<Cow<'static, str>>, style: Style) -> Line<'static> {
-    Line::from(Span::styled(text, style))
+    Line::from(styled_span(text, style))
 }
 
 fn extend_styled(lines: &mut Vec<Line<'static>>, texts: Vec<String>, style: Style) {
@@ -238,69 +242,46 @@ pub(super) fn draw_device_modal(
     }
 }
 
+fn rgb(color: Rgb) -> Color {
+    Color::Rgb(color.r, color.g, color.b)
+}
+
+fn fg_bg(color: Rgb, contrast: Rgb) -> Style {
+    Style::default().fg(rgb(contrast)).bg(rgb(color))
+}
+
 fn swatch_cell_style(color: Rgb, selected: bool, theme: &Theme) -> Style {
-    if selected {
-        if theme.colors_enabled() {
-            let contrast = contrast_color(color);
-            Style::default()
-                .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
-                .bg(Color::Rgb(color.r, color.g, color.b))
-                .add_modifier(theme.selected().add_modifier)
-        } else {
-            theme.selected()
-        }
-    } else if theme.colors_enabled() {
-        // Unselected swatches render a full-block glyph, so the terminal
-        // paints the foreground color across the cell. Keep the background
-        // transparent and put the palette RGB on the foreground.
-        Style::default().fg(Color::Rgb(color.r, color.g, color.b))
-    } else {
-        Style::default()
+    match_map! { (selected, theme.colors_enabled());
+        (true, true) => fg_bg(color, contrast_color(color)).add_modifier(theme.selected().add_modifier),
+        (true, false) => theme.selected(),
+        (false, true) => Style::default().fg(rgb(color)),
+        (false, false) => Style::default(),
     }
 }
 
 fn preview_swatch_span(color: Rgb, width: usize, theme: &Theme) -> Span<'static> {
     let hex = format!("#{}", color.to_hex());
     if theme.colors_enabled() {
-        let contrast = contrast_color(color);
-        let style = Style::default()
-            .fg(Color::Rgb(contrast.r, contrast.g, contrast.b))
-            .bg(Color::Rgb(color.r, color.g, color.b));
-        Span::styled(format!("{hex:^width$}"), style)
+        let style = fg_bg(color, contrast_color(color));
+        styled_span(format!("{hex:^width$}"), style)
     } else {
         Span::raw(format!("[{hex}]"))
     }
 }
 
-fn light_color_picker_preview_line(
-    picker: &ColorPicker,
-    inner_width: usize,
-    theme: &Theme,
-) -> Line<'static> {
-    let (prefix, swatch_color, spaced) = if picker.is_hex_mode() {
-        (
-            format!("Hex #[{}_]", picker.hex_buffer()),
-            picker.hex_preview(),
-            true,
-        )
-    } else {
-        (
-            "Preview ".to_string(),
-            Some(picker.highlighted_color()),
-            false,
-        )
+fn picker_preview_line(picker: &ColorPicker, width: usize, theme: &Theme) -> Line<'static> {
+    let (prefix, swatch_color, spaced) = match_map! { picker.is_hex_mode();
+        true => (format!("Hex #[{}_]", picker.hex_buffer()), picker.hex_preview(), true),
+        false => ("Preview ".to_string(), Some(picker.highlighted_color()), false),
     };
     let prefix_width = prefix.chars().count();
     let separator = usize::from(spaced && swatch_color.is_some());
-    let rendered_swatch_width = match swatch_color {
-        Some(_) if theme.colors_enabled() => {
-            inner_width.saturating_sub(prefix_width + separator).min(18)
-        }
-        Some(_) => 9,
-        None => 0,
+    let swatch_width = match_map! { (swatch_color.is_some(), theme.colors_enabled());
+        (true, true) => width.saturating_sub(prefix_width + separator).min(18),
+        (true, false) => 9,
+        (false, _) => 0,
     };
-    let total_width = prefix_width + separator + rendered_swatch_width;
-    let pad = inner_width.saturating_sub(total_width) / 2;
+    let pad = width.saturating_sub(prefix_width + separator + swatch_width) / 2;
     let mut spans = Vec::new();
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
@@ -310,12 +291,12 @@ fn light_color_picker_preview_line(
         spans.push(Span::raw(" "));
     }
     if let Some(color) = swatch_color {
-        spans.push(preview_swatch_span(color, rendered_swatch_width, theme));
+        spans.push(preview_swatch_span(color, swatch_width, theme));
     }
     Line::from(spans)
 }
 
-fn light_color_picker_grid_line(
+fn picker_grid_line(
     row: usize,
     layout: &ColorPickerLayout,
     picker: &ColorPicker,
@@ -326,19 +307,13 @@ fn light_color_picker_grid_line(
         spans.push(Span::raw(" ".repeat(usize::from(layout.grid_pad))));
     }
     let selected_row = row == picker.row();
-    if selected_row {
-        spans.push(Span::styled("›".to_string(), theme.selected()));
-    } else {
-        spans.push(Span::raw(" "));
-    }
+    let marker = match_map! { selected_row; true => styled_span("›", theme.selected()), false => Span::raw(" ") };
+    spans.push(marker);
     for column in 0..PICKER_COLS {
         let selected = selected_row && column == picker.col();
-        let color = palette_color(row, column);
         let glyph = if selected { "▓▓▓" } else { "███" };
-        spans.push(Span::styled(
-            glyph.to_string(),
-            swatch_cell_style(color, selected, theme),
-        ));
+        let style = swatch_cell_style(palette_color(row, column), selected, theme);
+        spans.push(styled_span(glyph, style));
         if column + 1 < PICKER_COLS {
             spans.push(Span::raw(" "));
         }
@@ -356,12 +331,12 @@ fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, them
     let mut lines = vec![Line::default(); inner_height];
     let preview_row = usize::from(layout.preview_row);
     if preview_row < inner_height {
-        lines[preview_row] = light_color_picker_preview_line(picker, inner_width, theme);
+        lines[preview_row] = picker_preview_line(picker, inner_width, theme);
     }
     for row in 0..PICKER_ROWS {
         let line_index = usize::from(layout.grid_row) + row;
         if line_index < inner_height {
-            lines[line_index] = light_color_picker_grid_line(row, &layout, picker, theme);
+            lines[line_index] = picker_grid_line(row, &layout, picker, theme);
         }
     }
     if let Some(error) = picker.error() {
@@ -373,7 +348,7 @@ fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, them
             if pad > 0 {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
-            spans.push(Span::styled(text, theme.error()));
+            spans.push(styled_span(text, theme.error()));
             lines[error_row] = Line::from(spans);
         }
     }
