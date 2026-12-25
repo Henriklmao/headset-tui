@@ -431,10 +431,7 @@ impl Headset for HeadsetControl {
 macro_rules! value_deserializers {
     ($( $name:ident($out:ty) = $parse:expr; )*) => {
         $(
-            fn $name<'de, D>(deserializer: D) -> Result<$out, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
+            fn $name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<$out, D::Error> {
                 let value = Option::<Value>::deserialize(deserializer)?;
                 Ok(($parse)(value.as_ref()))
             }
@@ -450,20 +447,16 @@ value_deserializers! {
     de_voltage(Option<u32>) = parse_voltage;
 }
 fn parse_capabilities(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    let strings = |v: &Value| v.as_str().map(str::to_owned);
+    items.iter().filter_map(strings).collect()
 }
 fn json_i64(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) => number.as_i64().or_else(|| {
-            number
-                .as_f64()
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
                 .filter(|value| value.is_finite())
                 .map(|value| value as i64)
         }),
@@ -491,28 +484,22 @@ fn parse_level(value: Option<&Value>) -> Option<u8> {
     (value >= 0).then(|| value.min(128) as u8)
 }
 fn parse_equalizer_preset_names(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Object(map)) => map.keys().cloned().collect(),
-        _ => Vec::new(),
-    }
+    let map = value.and_then(Value::as_object);
+    map.map_or_else(Vec::new, |m| m.keys().cloned().collect())
 }
 fn resolve_equalizer_info(
     metadata: Option<&Value>,
     capabilities: &[String],
     preset_curves: &[Vec<f64>],
 ) -> Option<EqualizerInfo> {
-    if !capabilities
-        .iter()
-        .any(|capability| capability == "equalizer")
-    {
+    if !capabilities.iter().any(|c| c == "equalizer") {
         return None;
     }
     parse_equalizer_info(metadata).or_else(|| {
         let bands = preset_curves
             .iter()
             .find(|curve| !curve.is_empty())
-            .map(|curve| curve.len().min(usize::from(u8::MAX)) as u8)
-            .unwrap_or(10);
+            .map_or(10, |curve| curve.len().min(usize::from(u8::MAX)) as u8);
         Some(EqualizerInfo::fallback(bands))
     })
 }
@@ -536,34 +523,27 @@ fn device_id_from_parts(vendor: Option<&Value>, product: Option<&Value>) -> Opti
 fn parse_error(err: serde_json::Error) -> HeadsetError {
     HeadsetError::Parse(err.to_string())
 }
+fn parse_sidetone(level: i64) -> Option<u8> {
+    (level >= 0).then(|| level.min(i64::from(SIDETONE_MAX)) as u8)
+}
 pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
     let capabilities = device.capabilities_str.clone();
-    let equalizer_preset_curves = parse_equalizer_preset_curves(device.equalizer_presets.as_ref());
-    let equalizer_info = resolve_equalizer_info(
-        device.equalizer.as_ref(),
-        &capabilities,
-        &equalizer_preset_curves,
-    );
-    let has_sidetone = capabilities
-        .iter()
-        .any(|capability| capability == "sidetone");
+    let curves = parse_equalizer_preset_curves(device.equalizer_presets.as_ref());
+    let eq_info = resolve_equalizer_info(device.equalizer.as_ref(), &capabilities, &curves);
     let battery = &device.battery;
-    let status = HeadsetStatus {
+    let sidetone = device.sidetone.as_ref().and_then(|s| s.level);
+    Ok(HeadsetStatus {
         device_name: device.product.clone(),
-        device_id: device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref()),
         battery_level: battery.level,
         battery_state: BatteryState::from_headsetcontrol(&battery.status, battery.level),
         time_to_empty_min: non_negative_minutes(battery.time_to_empty_min),
         time_to_full_min: non_negative_minutes(battery.time_to_full_min),
         battery_voltage_mv: battery.voltage_mv,
-        has_sidetone,
-        sidetone_level: device
-            .sidetone
-            .as_ref()
-            .and_then(|sidetone| sidetone.level)
-            .and_then(|level| (level >= 0).then(|| level.min(i64::from(SIDETONE_MAX)) as u8)),
+        has_sidetone: capabilities.iter().any(|c| c == "sidetone"),
+        device_id: device_id_from_parts(device.id_vendor.as_ref(), device.id_product.as_ref()),
+        sidetone_level: sidetone.and_then(parse_sidetone),
         capabilities,
         mic_muted: device.mic_muted,
         mic_attached: device.mic_attached,
@@ -571,29 +551,23 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         volume: device.volume,
         equalizer_presets: parse_equalizer_preset_names(device.equalizer_presets.as_ref()),
         equalizer_presets_count: device.equalizer_presets_count,
-        equalizer_info,
-        equalizer_preset_curves,
-    };
-    Ok(status)
+        equalizer_info: eq_info,
+        equalizer_preset_curves: curves,
+    })
 }
 fn value_string(value: Option<&Value>) -> String {
-    value
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+    String::from(value.and_then(Value::as_str).unwrap_or_default())
 }
 fn parse_summary_battery(value: Option<&Value>) -> (Option<i32>, Option<BatteryState>) {
     let Some(object) = value.and_then(Value::as_object) else {
         return (None, None);
     };
-    let level = object
-        .get("level")
-        .and_then(json_i64)
-        .and_then(|level| i32::try_from(level).ok());
+    let level = object.get("level").and_then(json_i64);
+    let level = level.and_then(|l| i32::try_from(l).ok());
     let status = object.get("status").and_then(Value::as_str);
     let state = status
         .zip(level)
-        .map(|(status, level)| BatteryState::from_headsetcontrol(status, level));
+        .map(|(s, l)| BatteryState::from_headsetcontrol(s, l));
     (level, state)
 }
 pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
@@ -627,16 +601,10 @@ pub enum HeadsetError {
 impl fmt::Display for HeadsetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HeadsetError::Unavailable(reason) => {
-                write!(f, "headsetcontrol could not be started: {reason}")
-            }
-            HeadsetError::NoDevice => write!(f, "no supported headset found"),
-            HeadsetError::Parse(reason) => {
-                write!(f, "could not parse headsetcontrol output: {reason}")
-            }
-            HeadsetError::CommandFailed(code) => {
-                write!(f, "headsetcontrol exited with status {code}")
-            }
+            Self::Unavailable(reason) => write!(f, "headsetcontrol could not be started: {reason}"),
+            Self::NoDevice => write!(f, "no supported headset found"),
+            Self::Parse(reason) => write!(f, "could not parse headsetcontrol output: {reason}"),
+            Self::CommandFailed(code) => write!(f, "headsetcontrol exited with status {code}"),
         }
     }
 }
