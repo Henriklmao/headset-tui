@@ -182,72 +182,21 @@ impl Cli {
         })
     }
 }
-/// Usage text for `--help`.
+const HELP: &str = concat!(
+    "headset-tui - HeadsetControl integration for Waybar\n\nUSAGE:\n    headset-tui [OPTIONS]\n\nCOMMANDS:\n",
+    "    (none)              Launch the interactive TUI\n    --waybar-status     Print the Waybar JSON for the battery module\n    --toggle-sidetone   Toggle sidetone between off and the default or last level\n    --increase [N]      Increase sidetone by N (default 1, range 1-128)\n    --decrease [N]      Decrease sidetone by N (default 1, range 1-128)\n    --set-sidetone <N>  Set sidetone to N (range 0-128)\n",
+    "    --eq-profile <name> Apply a saved equalizer profile for the active device\n                        (--eq-profile=<name> also accepted)\n    --list-eq-profiles  List saved equalizer profiles for the active device\n                        as name<TAB>kind<TAB>N bands\n    --config            Edit keybindings, presets and default sidetone\n    --install-waybar-config\n",
+    "                        Add the Waybar module to the user's config safely\n    -h, --help          Show this help\n\nOPTIONS:\n    --test              Run the whole tool simulated: HeadsetControl's mock\n                        device (--test-device), a separate config file\n",
+    "                        (config.test.toml), a separate profiles file\n                        (profiles.test.toml) and a separate sidetone state\n                        file. Works with every command, e.g.\n                        `headset-tui --test`, `headset-tui --waybar-status --test`\n                        or `headset-tui --config --test`.\n    --device <VID:PID>  Select a headset by USB VID:PID in hex\n",
+    "                        (1-4 digits each, optional 0x prefix, e.g. 1038:12ad\n                        or 0x1038:0x12ad). Also accepts --device=VID:PID.\n                        Overrides the `device` setting in config.toml. Without\n                        an explicit device, --test uses the mock device ID\n                        reported by HeadsetControl (e.g. f00b:a00c).\n\n",
+    "EQUALIZER PROFILES:\n    Profiles are stored per device in ~/.config/headset-tui/profiles.toml.\n    --list-eq-profiles resolves the device from --device or config.toml;\n    when neither sets a device it probes HeadsetControl's status for the\n    reported USB ID and falls back to `unknown` if probing fails or no USB\n    ID is reported. It prints one profile per line, reports skipped entries\n",
+    "    or an unreadable/unparseable file as warnings on stderr while still\n    listing valid profiles, and exits 0. --eq-profile requires the matching\n    equalizer capability, validates the named profile against the headset's\n    reported equalizer information, writes it and updates the per-device\n    cache; lookup uses the USB ID reported by HeadsetControl for the active\n    device. Valid profiles still apply when other entries warn. Both\n",
+    "    commands conflict with every other command.\n\nEXIT CODES:\n    0  Success, including a profile list with warnings or no profiles.\n    1  Device, validation, write or cache failure (including a missing\n       capability or equalizer metadata).\n",
+    "    2  Invalid arguments, conflicting commands, or a requested equalizer\n       profile that cannot be found (unknown name or unusable profiles file).\n\nNOTE:\n    --test requires HeadsetControl with the --test-device option.\n    No headset needs to be connected.",
+);
 pub fn help_text() -> String {
-    "\
-headset-tui - HeadsetControl integration for Waybar
-
-USAGE:
-    headset-tui [OPTIONS]
-
-COMMANDS:
-    (none)              Launch the interactive TUI
-    --waybar-status     Print the Waybar JSON for the battery module
-    --toggle-sidetone   Toggle sidetone between off and the default or last level
-    --increase [N]      Increase sidetone by N (default 1, range 1-128)
-    --decrease [N]      Decrease sidetone by N (default 1, range 1-128)
-    --set-sidetone <N>  Set sidetone to N (range 0-128)
-    --eq-profile <name> Apply a saved equalizer profile for the active device
-                        (--eq-profile=<name> also accepted)
-    --list-eq-profiles  List saved equalizer profiles for the active device
-                        as name<TAB>kind<TAB>N bands
-    --config            Edit keybindings, presets and default sidetone
-    --install-waybar-config
-                        Add the Waybar module to the user's config safely
-    -h, --help          Show this help
-
-OPTIONS:
-    --test              Run the whole tool simulated: HeadsetControl's mock
-                        device (--test-device), a separate config file
-                        (config.test.toml), a separate profiles file
-                        (profiles.test.toml) and a separate sidetone state
-                        file. Works with every command, e.g.
-                        `headset-tui --test`, `headset-tui --waybar-status --test`
-                        or `headset-tui --config --test`.
-    --device <VID:PID>  Select a headset by USB VID:PID in hex
-                        (1-4 digits each, optional 0x prefix, e.g. 1038:12ad
-                        or 0x1038:0x12ad). Also accepts --device=VID:PID.
-                        Overrides the `device` setting in config.toml. Without
-                        an explicit device, --test uses the mock device ID
-                        reported by HeadsetControl (e.g. f00b:a00c).
-
-EQUALIZER PROFILES:
-    Profiles are stored per device in ~/.config/headset-tui/profiles.toml.
-    --list-eq-profiles resolves the device from --device or config.toml;
-    when neither sets a device it probes HeadsetControl's status for the
-    reported USB ID and falls back to `unknown` if probing fails or no USB
-    ID is reported. It prints one profile per line, reports skipped entries
-    or an unreadable/unparseable file as warnings on stderr while still
-    listing valid profiles, and exits 0. --eq-profile requires the matching
-    equalizer capability, validates the named profile against the headset's
-    reported equalizer information, writes it and updates the per-device
-    cache; lookup uses the USB ID reported by HeadsetControl for the active
-    device. Valid profiles still apply when other entries warn. Both
-    commands conflict with every other command.
-
-EXIT CODES:
-    0  Success, including a profile list with warnings or no profiles.
-    1  Device, validation, write or cache failure (including a missing
-       capability or equalizer metadata).
-    2  Invalid arguments, conflicting commands, or a requested equalizer
-       profile that cannot be found (unknown name or unusable profiles file).
-
-NOTE:
-    --test requires HeadsetControl with the --test-device option.
-    No headset needs to be connected."
-        .to_string()
+    HELP.to_string()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
