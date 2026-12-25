@@ -21,21 +21,26 @@ macro_rules! span {
 }
 macro_rules! spans { ($($text:expr => $kind:ident);+ $(;)?) => { vec![$(span!($text, $kind)),+] }; }
 macro_rules! action {
-    ($keys:expr, $label:literal, $group:ident) => {
-        action($keys, $label, FooterGroup::$group)
+    ($binding:expr, $label:literal, $group:ident) => {
+        FooterAction {
+            keys: key_label($binding),
+            label: $label,
+            group: FooterGroup::$group,
+        }
     };
 }
 macro_rules! arrow_action {
     ($arrow:literal, $special:ident, $keys:expr, $label:literal, $group:ident) => {
-        action_with_arrow(
-            $arrow,
-            KeyBinding::Special(SpecialKey::$special),
-            $keys,
-            $label,
-            FooterGroup::$group,
-        )
+        FooterAction {
+            keys: arrow_keys($arrow, KeyBinding::Special(SpecialKey::$special), $keys),
+            label: $label,
+            group: FooterGroup::$group,
+        }
     };
 }
+macro_rules! when { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
+macro_rules! footer_line { ($($span:expr);+ $(;)?) => { FooterLine { spans: vec![$($span),+] } }; }
+macro_rules! footer_lines { ($($line:expr);+ $(;)?) => { vec![$($line),+] }; }
 
 /// Maximum number of footer rows the main layout reserves.
 pub(super) const MAX_FOOTER_LINES: usize = 4;
@@ -193,139 +198,86 @@ fn key_label(binding: KeyBinding) -> String {
     binding.to_string().to_uppercase()
 }
 
-fn action_with_arrow(
-    arrow: &str,
-    arrow_binding: KeyBinding,
-    configured: KeyBinding,
-    label: &'static str,
-    group: FooterGroup,
-) -> FooterAction {
+fn arrow_keys(arrow: &str, fixed: KeyBinding, configured: KeyBinding) -> String {
     let configured = configured.normalised();
-    let configured_label = key_label(configured);
-    let keys = if configured == arrow_binding.normalised() || configured_label == arrow {
-        arrow.to_string()
-    } else {
-        format!("{arrow}/{configured_label}")
-    };
-    FooterAction { keys, label, group }
-}
-
-fn action(binding: KeyBinding, label: &'static str, group: FooterGroup) -> FooterAction {
-    FooterAction {
-        keys: key_label(binding),
-        label,
-        group,
-    }
+    let label = key_label(configured);
+    when!(configured == fixed.normalised() || label == arrow => return arrow.to_string());
+    format!("{arrow}/{label}")
 }
 
 fn action_spans(action: &FooterAction) -> Vec<FooterSpan> {
     spans!(action.keys.clone() => Key; format!(" {}", action.label) => Label)
 }
 
-fn line_from_actions(actions: &[&FooterAction], separator: &str) -> FooterLine {
+fn joined_spans(actions: &[&FooterAction], separator: &str) -> Vec<FooterSpan> {
     let mut spans = Vec::new();
     for (index, action) in actions.iter().enumerate() {
-        if index > 0 {
-            spans.push(span!(separator, Separator));
-        }
+        when!(index > 0 => spans.push(span!(separator, Separator)));
         spans.extend(action_spans(action));
     }
-    FooterLine::from_spans(spans)
+    spans
+}
+
+fn line_from_actions(actions: &[&FooterAction], separator: &str) -> FooterLine {
+    FooterLine::from_spans(joined_spans(actions, separator))
+}
+
+fn heading_span(text: &str) -> FooterSpan {
+    span!(format!("{:<width$}", text, width = HEADING_WIDTH), Label)
 }
 
 fn sidetone_line(actions: &FooterActions, separator: &str) -> FooterLine {
     let actions: Vec<&FooterAction> = actions.sidetone.iter().collect();
-    let mut spans = spans!(format!("{:<width$}", "Sidetone", width = HEADING_WIDTH) => Label);
-    for (index, action) in actions.iter().enumerate() {
-        if index > 0 {
-            spans.push(span!(separator, Separator));
-        }
-        spans.extend(action_spans(action));
-    }
+    let mut spans = vec![heading_span("Sidetone")];
+    spans.extend(joined_spans(&actions, separator));
     FooterLine::from_spans(spans)
 }
 
 fn presets_line(actions: &FooterActions) -> FooterLine {
-    FooterLine::from_spans(spans!(
-        format!("{:<width$}", "Presets", width = HEADING_WIDTH) => Label;
-        "1-5:" => Key;
-        format!(" {}", actions.preset_values) => Label
-    ))
+    footer_line!(heading_span("Presets"); span!("1-5:", Key); span!(format!(" {}", actions.preset_values), Label))
 }
 
 fn wide_lines(actions: &FooterActions) -> Vec<FooterLine> {
     let app: Vec<&FooterAction> = actions.app.iter().collect();
-    vec![
-        sidetone_line(actions, " · "),
-        presets_line(actions),
-        line_from_actions(&app, " · "),
-    ]
+    footer_lines!(sidetone_line(actions, " · "); presets_line(actions); line_from_actions(&app, " · "))
 }
 
 fn medium_lines(actions: &FooterActions) -> Vec<FooterLine> {
-    let app = actions.core_app();
-    vec![
-        sidetone_line(actions, " · "),
-        line_from_actions(&app, " · "),
-    ]
+    footer_lines!(sidetone_line(actions, " · "); line_from_actions(&actions.core_app(), " · "))
 }
 
 fn narrow_lines(actions: &FooterActions) -> Vec<FooterLine> {
     let sidetone: Vec<&FooterAction> = actions.sidetone.iter().take(4).collect();
-    let help_quit = actions.help_quit();
-    vec![
-        line_from_actions(&sidetone, "  "),
-        line_from_actions(&help_quit, "  "),
-    ]
+    footer_lines!(line_from_actions(&sidetone, "  "); line_from_actions(&actions.help_quit(), "  "))
 }
 
 fn pack_actions(actions: &[&FooterAction], separator: &str, width: usize) -> Vec<FooterLine> {
     let mut lines: Vec<FooterLine> = Vec::new();
-    let mut current: Option<FooterLine> = None;
-
+    let separator_width = separator.chars().count();
     for action in actions {
-        let next = line_from_actions(std::slice::from_ref(action), separator);
+        let mut next = line_from_actions(std::slice::from_ref(action), separator);
         let next_width = next.width();
-
-        if let Some(line) = current.as_mut() {
-            let separator_width = separator.chars().count();
-            if line.width() + separator_width + next_width <= width {
-                line.spans.push(span!(separator, Separator));
-                line.spans.extend(next.spans);
-                continue;
-            }
-            lines.push(current.take().expect("line is present"));
+        if let Some(line) = lines.last_mut()
+            && line.width() + separator_width + next_width <= width
+        {
+            line.spans.push(span!(separator, Separator));
+            line.spans.extend(next.spans);
+            continue;
         }
-
-        current = Some(if next_width <= width {
-            next
-        } else {
-            truncate_line(next, width)
-        });
+        when!(next_width > width => next = truncate_line(next, width));
+        lines.push(next);
     }
-
-    if let Some(line) = current {
-        lines.push(line);
-    }
-
     lines
 }
 
 fn truncate_line(mut line: FooterLine, width: usize) -> FooterLine {
     let mut remaining = width;
     line.spans.retain_mut(|span| {
-        if remaining == 0 {
-            return false;
-        }
+        when!(remaining == 0 => return false);
         let span_width = span.width();
-        if span_width > remaining {
-            span.text = span.text.chars().take(remaining).collect();
-            remaining = 0;
-            true
-        } else {
-            remaining -= span_width;
-            true
-        }
+        when!(span_width > remaining => span.text = span.text.chars().take(remaining).collect());
+        remaining = remaining.saturating_sub(span_width);
+        true
     });
     line
 }
@@ -335,14 +287,9 @@ fn fits(lines: &[FooterLine], width: usize) -> bool {
 }
 
 fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine> {
-    // When height leaves room for only one row, keep the highest-priority
-    // actions that fit: help/quit first, then primary, then secondary.
     let mut selected: Vec<&FooterAction> = actions.help_quit();
     let current = line_from_actions(&selected, "  ");
-    if current.width() > width {
-        return vec![truncate_line(current, width)];
-    }
-
+    when!(current.width() > width => return vec![truncate_line(current, width)]);
     for action in actions
         .primary_actions()
         .into_iter()
@@ -350,15 +297,9 @@ fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine
     {
         let mut candidate = selected.clone();
         candidate.push(action);
-        if line_from_actions(&candidate, "  ").width() <= width {
-            selected.push(action);
-        } else {
-            break;
-        }
+        when!(line_from_actions(&candidate, "  ").width() > width => break);
+        selected.push(action);
     }
-
-    // Display selected actions in their canonical visual order (sidetone
-    // first, then app actions) rather than priority order.
     let ordered: Vec<&FooterAction> = actions
         .sidetone
         .iter()
@@ -366,11 +307,8 @@ fn compact_height_lines(actions: &FooterActions, width: usize) -> Vec<FooterLine
         .filter(|action| selected.contains(action))
         .collect();
     let line = line_from_actions(&ordered, "  ");
-    if line.width() <= width {
-        vec![line]
-    } else {
-        vec![current]
-    }
+    when!(line.width() <= width => return vec![line]);
+    vec![current]
 }
 
 /// Build the footer rows for `width` and at most `max_lines` rows.
@@ -384,17 +322,12 @@ pub(super) fn build_footer_lines(
     width: usize,
     max_lines: usize,
 ) -> Vec<FooterLine> {
-    if max_lines == 0 || width == 0 {
-        return Vec::new();
-    }
-
+    when!(max_lines == 0 || width == 0 => return Vec::new());
     let actions = FooterActions::collect(state, keys);
-
     let wide = wide_lines(&actions);
     let medium = medium_lines(&actions);
     let narrow = narrow_lines(&actions);
     let very_narrow = pack_actions(&actions.help_quit(), "  ", width);
-
     let medium_fits = fits(&medium, width);
     let mut lines = if width >= WIDE_MIN_WIDTH && fits(&wide, width) {
         wide
@@ -405,24 +338,10 @@ pub(super) fn build_footer_lines(
     } else {
         very_narrow
     };
-
-    if lines.len() <= max_lines {
-        return lines;
-    }
-
-    // First height trimming step: drop presets and verbose/headset, keeping
-    // the remaining core actions on two rows.
-    if max_lines >= 2 && medium_fits {
-        lines = medium;
-    }
-    if lines.len() <= max_lines {
-        return lines;
-    }
-
-    if max_lines == 1 {
-        lines = compact_height_lines(&actions, width);
-    }
-
+    when!(lines.len() <= max_lines => return lines);
+    when!(max_lines >= 2 && medium_fits => lines = medium);
+    when!(lines.len() <= max_lines => return lines);
+    when!(max_lines == 1 => lines = compact_height_lines(&actions, width));
     lines.into_iter().take(max_lines).collect()
 }
 
