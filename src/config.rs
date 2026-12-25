@@ -346,7 +346,6 @@ pub fn load_or_create(path: &Path) -> Config {
     if path.exists() {
         return read(path).unwrap_or_default();
     }
-
     let config = Config::default();
     let _ = save_to_path(path, &config);
     config
@@ -354,8 +353,7 @@ pub fn load_or_create(path: &Path) -> Config {
 
 /// Read a config file, or `None` when it is missing or invalid.
 pub fn read(path: &Path) -> Option<Config> {
-    let content = fs::read_to_string(path).ok()?;
-    toml::from_str(&content).ok()
+    toml::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 /// Write a config file, creating its directory when missing.
@@ -363,9 +361,7 @@ pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-
     let content = toml::to_string_pretty(config).map_err(io::Error::other)?;
-
     fs::write(path, content)
 }
 
@@ -379,23 +375,20 @@ pub fn save_to_path(path: &Path, config: &Config) -> io::Result<()> {
 /// the session keeps the already loaded settings (such as `default_sidetone`)
 /// instead of dropping them.
 pub fn persist_device_selection(path: &Path, device: DeviceId) -> (Config, Option<String>) {
-    let mut config = if path.exists() {
-        match read(path) {
-            Some(config) => config,
-            None => {
-                let message = format!(
-                    "Could not read configuration {}: file is unreadable or invalid; left untouched",
-                    path.display()
-                );
-                let fallback = Config {
-                    device: Some(device),
-                    ..Config::default()
-                };
-                return (fallback, Some(message));
-            }
-        }
-    } else {
+    let mut config = if !path.exists() {
         Config::default()
+    } else if let Some(config) = read(path) {
+        config
+    } else {
+        let message = format!(
+            "Could not read configuration {}: file is unreadable or invalid; left untouched",
+            path.display()
+        );
+        let fallback = Config {
+            device: Some(device),
+            ..Config::default()
+        };
+        return (fallback, Some(message));
     };
 
     config.device = Some(device);
@@ -424,33 +417,41 @@ pub fn interactive_config(
 ///
 /// Reads answers line by line, so the whole dialog can be exercised in tests.
 /// End of input discards the changes instead of looping forever.
+macro_rules! prompt {
+    ($output:expr, $($arg:tt)*) => {{
+        write!($output, $($arg)*)?;
+        $output.flush()
+    }};
+}
+
+macro_rules! next_line_or_discard {
+    ($input:expr, $output:expr, $line:ident, $message:literal) => {
+        let Some($line) = read_line($input)? else {
+            writeln!($output, $message)?;
+            return Ok(());
+        };
+    };
+}
+
 pub fn interactive_config_at(
     path: &Path,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let mut config = read(path).unwrap_or_default();
-
     writeln!(output, "\n=== Headset Control Configuration ===\n")?;
 
     loop {
-        write!(
+        prompt!(
             output,
             "Default sidetone level (0-128): [{}] ",
             config.default_sidetone
         )?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "\nInput closed, changes discarded")?;
-            return Ok(());
-        };
-
+        next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
-
         match trimmed.parse::<u8>() {
             Ok(level) if level <= SIDETONE_MAX => {
                 config.default_sidetone = level;
@@ -462,23 +463,16 @@ pub fn interactive_config_at(
     }
 
     loop {
-        write!(
+        prompt!(
             output,
             "Sidetone presets (1-5): [{}] ",
             format_presets(&config.presets)
         )?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "\nInput closed, changes discarded")?;
-            return Ok(());
-        };
-
+        next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
-
         match parse_presets(trimmed) {
             Ok(presets) => {
                 config.presets = presets;
@@ -489,36 +483,26 @@ pub fn interactive_config_at(
     }
 
     writeln!(output, "\n=== Key Bindings ===\n")?;
-
     loop {
         for field in KeyField::ALL {
-            write!(
+            prompt!(
                 output,
                 "{} ({}): [{}] ",
                 field.label(),
                 field.name(),
                 field.get(&config.keys)
             )?;
-            output.flush()?;
-
             loop {
-                let Some(line) = read_line(input)? else {
-                    writeln!(output, "\nInput closed, changes discarded")?;
-                    return Ok(());
-                };
-
+                next_line_or_discard!(input, output, line, "\nInput closed, changes discarded");
                 let raw = line.trim_end_matches(['\r', '\n']);
-                let binding_text = if raw == " " {
-                    Some("space")
-                } else {
-                    let trimmed = raw.trim();
-                    (!trimmed.is_empty()).then_some(trimmed)
-                };
-
-                let Some(text) = binding_text else {
+                let trimmed = raw.trim();
+                let text = if raw == " " {
+                    "space"
+                } else if trimmed.is_empty() {
                     break;
+                } else {
+                    trimmed
                 };
-
                 match text.parse::<KeyBinding>() {
                     Ok(binding) => {
                         field.set(&mut config.keys, binding);
@@ -526,19 +510,17 @@ pub fn interactive_config_at(
                     }
                     Err(err) => {
                         writeln!(output, "{err}")?;
-                        write!(
+                        prompt!(
                             output,
                             "{} ({}): [{}] ",
                             field.label(),
                             field.name(),
                             field.get(&config.keys)
                         )?;
-                        output.flush()?;
                     }
                 }
             }
         }
-
         match config.keys.conflict() {
             Some(conflict) => {
                 writeln!(output, "\nInvalid keybindings: {conflict}")?;
@@ -552,40 +534,25 @@ pub fn interactive_config_at(
     }
 
     writeln!(output, "\nSave changes? (w - write, esc - discard)")?;
-
     loop {
-        write!(output, "> ")?;
-        output.flush()?;
-
-        let Some(line) = read_line(input)? else {
-            writeln!(output, "Changes discarded")?;
-            return Ok(());
-        };
-
+        prompt!(output, "> ")?;
+        next_line_or_discard!(input, output, line, "Changes discarded");
         match line.trim().to_lowercase().as_str() {
             "w" => {
                 save_to_path(path, &config)?;
                 writeln!(output, "Configuration saved to {}", path.display())?;
-                return Ok(());
             }
-            "" | "esc" => {
-                writeln!(output, "Changes discarded")?;
-                return Ok(());
-            }
-            _ => {}
+            "" | "esc" => writeln!(output, "Changes discarded")?,
+            _ => continue,
         }
+        return Ok(());
     }
 }
 
 /// Read one line; `None` signals end of input.
 fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut line = String::new();
-
-    if input.read_line(&mut line)? == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(line))
-    }
+    Ok((input.read_line(&mut line)? > 0).then_some(line))
 }
 
 #[cfg(test)]
