@@ -149,104 +149,62 @@ pub struct ParametricBand {
     pub kind: ParametricKind,
 }
 
-/// Sample rate used only for the display frequency response chart.
-///
-/// HeadsetControl does not report the hardware sample rate, so the curve uses
-/// a fixed 48 kHz rate for visualization. This constant never touches the CLI
-/// or write path.
 pub const DISPLAY_SAMPLE_RATE: f64 = 48_000.0;
 
 const RESPONSE_DB_FLOOR: f64 = -120.0;
 const RESPONSE_DB_CEILING: f64 = 120.0;
 const RESPONSE_MIN_FREQUENCY: f64 = 1e-3;
 
-/// Compute the RBJ biquad magnitude of one band in dB at `freq`.
-///
-/// Uses the Audio EQ Cookbook formulas with `alpha = sin(w0) / (2 * Q)` for
-/// every filter type and `A = 10^(gain_db / 40)` for peaking/shelf bands.
+macro_rules! coeffs {
+    ($b0:expr; $b1:expr; $b2:expr; $a0:expr; $a1:expr; $a2:expr) => {
+        ($b0, $b1, $b2, $a0, $a1, $a2)
+    };
+}
+
 fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
+    use ParametricKind::*;
     let fs = DISPLAY_SAMPLE_RATE;
-    let nyquist_limit = fs * 0.5 * 0.999;
+    let nyquist = fs * 0.5 * 0.999;
     if band.freq == 0 || !band.gain.is_finite() || !band.q.is_finite() || band.q <= 0.0 {
         return 0.0;
     }
-
-    let f0 = f64::from(band.freq).clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
+    let f0 = f64::from(band.freq).clamp(RESPONSE_MIN_FREQUENCY, nyquist);
     let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
-    let (sin_w0, cos_w0) = w0.sin_cos();
-    let alpha = sin_w0 / (2.0 * band.q.max(f64::MIN_POSITIVE));
+    let (s, c) = w0.sin_cos();
+    let al = s / (2.0 * band.q.max(f64::MIN_POSITIVE));
     let a = 10f64.powf(band.gain / 40.0);
-    let sqrt_a = a.sqrt();
-    if !a.is_finite() || a <= 0.0 || !alpha.is_finite() {
+    let sa = a.sqrt();
+    if !a.is_finite() || a <= 0.0 || !al.is_finite() {
         return 0.0;
     }
-
+    let m = 1.0 - c;
+    let p = 1.0 + c;
+    let t = -2.0 * c;
     let (b0, b1, b2, a0, a1, a2) = match band.kind {
-        ParametricKind::LowPass => (
-            (1.0 - cos_w0) / 2.0,
-            1.0 - cos_w0,
-            (1.0 - cos_w0) / 2.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
+        LowPass => coeffs!(m / 2.0; m; m / 2.0; 1.0 + al; t; 1.0 - al),
+        HighPass => coeffs!(p / 2.0; -p; p / 2.0; 1.0 + al; t; 1.0 - al),
+        Peaking => coeffs!(1.0 + al * a; t; 1.0 - al * a; 1.0 + al / a; t; 1.0 - al / a),
+        Notch => coeffs!(1.0; t; 1.0; 1.0 + al; t; 1.0 - al),
+        LowShelf => coeffs!(
+            a * ((a + 1.0) - (a - 1.0) * c + 2.0 * sa * al); 2.0 * a * ((a - 1.0) - (a + 1.0) * c);
+            a * ((a + 1.0) - (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) + (a - 1.0) * c + 2.0 * sa * al;
+            -2.0 * ((a - 1.0) + (a + 1.0) * c); (a + 1.0) + (a - 1.0) * c - 2.0 * sa * al
         ),
-        ParametricKind::HighPass => (
-            (1.0 + cos_w0) / 2.0,
-            -(1.0 + cos_w0),
-            (1.0 + cos_w0) / 2.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
-        ),
-        ParametricKind::Peaking => (
-            1.0 + alpha * a,
-            -2.0 * cos_w0,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w0,
-            1.0 - alpha / a,
-        ),
-        ParametricKind::Notch => (
-            1.0,
-            -2.0 * cos_w0,
-            1.0,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
-        ),
-        ParametricKind::LowShelf => (
-            a * ((a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
-            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
-            a * ((a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
-            (a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
-            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
-            (a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
-        ),
-        ParametricKind::HighShelf => (
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
-            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
-            (a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
-            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
-            (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+        HighShelf => coeffs!(
+            a * ((a + 1.0) + (a - 1.0) * c + 2.0 * sa * al); -2.0 * a * ((a - 1.0) + (a + 1.0) * c);
+            a * ((a + 1.0) + (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) - (a - 1.0) * c + 2.0 * sa * al;
+            2.0 * ((a - 1.0) - (a + 1.0) * c); (a + 1.0) - (a - 1.0) * c - 2.0 * sa * al
         ),
     };
-
     if !a0.is_finite() || a0.abs() < 1e-12 {
         return 0.0;
     }
-    let b0 = b0 / a0;
-    let b1 = b1 / a0;
-    let b2 = b2 / a0;
-    let a1 = a1 / a0;
-    let a2 = a2 / a0;
-
-    let f = freq.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit);
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    let f = freq.clamp(RESPONSE_MIN_FREQUENCY, nyquist);
     let w = 2.0 * std::f64::consts::PI * f / fs;
     let (sin_w, cos_w) = w.sin_cos();
     let cos_2w = (2.0 * w).cos();
     let sin_2w = (2.0 * w).sin();
-
     let num_re = b0 + b1 * cos_w + b2 * cos_2w;
     let num_im = -(b1 * sin_w + b2 * sin_2w);
     let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
@@ -256,74 +214,42 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     response_db_from_squared(num_sq, den_sq)
 }
 
-/// Convert squared numerator/denominator magnitudes into a bounded dB value.
-///
-/// A near-zero denominator with a nonzero numerator is a pole and clips to the
-/// ceiling; a zero numerator or a non-finite value clips to the floor.
+fn db_bound(high: bool) -> f64 {
+    [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][high as usize]
+}
+
 fn response_db_from_squared(num_sq: f64, den_sq: f64) -> f64 {
-    if !num_sq.is_finite() || !den_sq.is_finite() {
+    if !num_sq.is_finite() || !den_sq.is_finite() || num_sq <= 1e-24 {
         return RESPONSE_DB_FLOOR;
     }
     if den_sq <= 1e-24 {
-        return if num_sq > 1e-24 {
-            RESPONSE_DB_CEILING
-        } else {
-            RESPONSE_DB_FLOOR
-        };
+        return RESPONSE_DB_CEILING;
     }
-    if num_sq <= 1e-24 {
-        return RESPONSE_DB_FLOOR;
-    }
-
     let ratio_sq = num_sq / den_sq;
     if !ratio_sq.is_finite() {
-        return if num_sq > den_sq {
-            RESPONSE_DB_CEILING
-        } else {
-            RESPONSE_DB_FLOOR
-        };
+        return db_bound(num_sq > den_sq);
     }
     if ratio_sq <= 1e-12 {
         return RESPONSE_DB_FLOOR;
     }
     let db = 10.0 * ratio_sq.log10();
-    if db.is_finite() {
-        db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
-    } else if ratio_sq > 1.0 {
-        RESPONSE_DB_CEILING
-    } else {
-        RESPONSE_DB_FLOOR
+    if !db.is_finite() {
+        return db_bound(ratio_sq > 1.0);
     }
+    db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
 }
 
-/// Evaluate the combined frequency response of parametric bands in dB.
-///
-/// Each band is an RBJ biquad; the cascade multiplies magnitudes, which is a
-/// sum of the per-band dB values at each sample frequency. The result is
-/// display-only and always finite: invalid sample frequencies are clamped to a
-/// small positive value below Nyquist, poles clip to the ceiling and near-zero
-/// numerators use a dB floor.
 pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
-    let nyquist_limit = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
-    sample_frequencies
-        .iter()
-        .map(|sample| {
-            let freq = if sample.is_finite() && *sample > 0.0 {
-                sample.clamp(RESPONSE_MIN_FREQUENCY, nyquist_limit)
-            } else {
-                RESPONSE_MIN_FREQUENCY
-            };
-            let mut total = 0.0;
-            for band in bands {
-                total += response_band_db(band, freq);
-            }
-            if total.is_finite() {
-                total
-            } else {
-                RESPONSE_DB_FLOOR
-            }
-        })
-        .collect()
+    let hi = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
+    let lo = RESPONSE_MIN_FREQUENCY;
+    let floor = RESPONSE_DB_FLOOR;
+    let response_at = |sample: &f64| {
+        let ok = sample.is_finite() && *sample > 0.0;
+        let freq = if ok { sample.clamp(lo, hi) } else { lo };
+        let total: f64 = bands.iter().map(|b| response_band_db(b, freq)).sum();
+        if total.is_finite() { total } else { floor }
+    };
+    sample_frequencies.iter().map(response_at).collect()
 }
 
 fn json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
