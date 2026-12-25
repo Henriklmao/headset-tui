@@ -1,75 +1,55 @@
-//! In-TUI configuration editor.
-//!
-//! The editor is a small form rendered as a modal over the main screen. It owns
-//! a copy of the configuration, so cancelling never touches the file on disk.
-
 use crate::config::{Config, KeyField, format_presets, parse_presets};
 use crate::headset::SIDETONE_MAX;
 use crate::input::PAGE_STEP;
 use crate::keybinding::{KeyBinding, SpecialKey, is_forbidden_binding_char, normalise_char};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// One selectable row in the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum Row { DefaultSidetone, Presets, Key(KeyField), Save, Cancel }
-
-/// What the event loop should do after the editor handled a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum EditorOutcome { Continue, Save(Config), Cancel }
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[rustfmt::skip]
 struct EditState { active: bool, fresh: bool, buffer: String }
-
 #[derive(Clone, Copy)]
 #[rustfmt::skip]
 enum EditKind { Sidetone, Presets }
-
-/// State of the modal configuration form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[rustfmt::skip]
 pub struct ConfigEditor { pub config: Config, pub original: Config, selected: usize, edits: [EditState; 2], capturing_key: Option<KeyField>, pub message: Option<String> }
-
 macro_rules! getters { ($($vis:vis fn $name:ident(&self) -> $ret:ty = |$this:ident| $body:expr;)*) => { $($vis fn $name(&self) -> $ret { let $this = self; $body })* }; }
 macro_rules! editor_fields { ($($field:ident: $value:expr),* $(,)?) => { Self { $($field: $value),* } }; }
 macro_rules! early { ($($cond:expr => $body:expr),* $(,)?) => { $(if $cond { return $body; })* }; }
 
 impl ConfigEditor {
-    /// Rows in display order, built from the single key field table.
     pub fn rows() -> Vec<Row> {
         let mut rows = vec![Row::DefaultSidetone, Row::Presets];
         rows.extend(KeyField::ALL.iter().copied().map(Row::Key));
         rows.extend([Row::Save, Row::Cancel]);
         rows
     }
-
     pub fn new(config: Config) -> Self {
         let original = config.clone();
         let message = config.keys.conflict().map(|conflict| conflict.to_string());
-
         editor_fields! { config: config, original: original, selected: 0, edits: [EditState::default(), EditState::default()], capturing_key: None, message: message }
     }
-
     getters! {
         pub fn selected(&self) -> usize = |this| this.selected; pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
         pub fn is_editing_sidetone(&self) -> bool = |this| this.edits[0].active; pub fn sidetone_buffer(&self) -> &str = |this| &this.edits[0].buffer;
         pub fn is_editing_presets(&self) -> bool = |this| this.edits[1].active; pub fn presets_buffer(&self) -> &str = |this| &this.edits[1].buffer;
         pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key; pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
     }
-
     fn goto(&mut self, index: usize) -> EditorOutcome {
         self.selected = index;
         EditorOutcome::Continue
     }
-
     fn step(&mut self, delta: isize) -> EditorOutcome {
         let total = Self::rows().len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(total) as usize;
         EditorOutcome::Continue
     }
-
     fn page(&mut self, up: bool) -> EditorOutcome {
         let last = Self::rows().len() - 1;
         let cur = self.selected.min(last);
@@ -77,7 +57,6 @@ impl ConfigEditor {
         self.goto((cur as isize + step).clamp(0, last as isize) as usize)
     }
 
-    /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
         early! {
             self.edits[0].active => self.handle_edit(key, EditKind::Sidetone),
@@ -106,7 +85,6 @@ impl ConfigEditor {
             _ => EditorOutcome::Continue,
         }
     }
-
     fn activate(&mut self) -> EditorOutcome {
         match self.selected_row() {
             Row::DefaultSidetone => self.begin(0, self.config.default_sidetone.to_string(), true),
@@ -116,7 +94,6 @@ impl ConfigEditor {
             Row::Cancel => EditorOutcome::Cancel,
         }
     }
-
     fn save(&mut self) -> EditorOutcome {
         if let Some(conflict) = self.config.keys.conflict() {
             self.message = Some(conflict.to_string());
@@ -124,7 +101,6 @@ impl ConfigEditor {
         }
         EditorOutcome::Save(self.config.clone())
     }
-
     fn begin(&mut self, idx: usize, buffer: String, fresh: bool) -> EditorOutcome {
         let state = &mut self.edits[idx];
         state.active = true;
@@ -133,11 +109,9 @@ impl ConfigEditor {
         self.message = None;
         EditorOutcome::Continue
     }
-
     fn start_char(&mut self, idx: usize, character: char) -> EditorOutcome {
         self.begin(idx, character.to_string(), false)
     }
-
     fn type_character(&mut self, character: char) -> EditorOutcome {
         match self.selected_row() {
             Row::DefaultSidetone if character.is_ascii_digit() => self.start_char(0, character),
@@ -149,18 +123,12 @@ impl ConfigEditor {
             _ => EditorOutcome::Continue,
         }
     }
-
     fn begin_capture(&mut self, field: KeyField) -> EditorOutcome {
         self.capturing_key = Some(field);
         self.edits[0].active = false;
         self.message = None;
         EditorOutcome::Continue
     }
-
-    /// Bind `key` to `field`, swapping with another field when needed.
-    ///
-    /// Returns whether the binding was applied. A reserved key leaves the
-    /// configuration untouched and keeps the error visible.
     fn bind_key(&mut self, field: KeyField, key: KeyBinding) -> bool {
         let result = self.config.keys.assign_or_swap(field, key);
         let msg = self.config.keys.conflict().map(|c| c.to_string());
@@ -185,7 +153,6 @@ impl ConfigEditor {
         }
         EditorOutcome::Continue
     }
-
     fn handle_edit(&mut self, key: KeyEvent, kind: EditKind) -> EditorOutcome {
         let release = key.kind == KeyEventKind::Release;
         early! { release && matches!(kind, EditKind::Presets) => EditorOutcome::Continue }
@@ -199,7 +166,6 @@ impl ConfigEditor {
         }
         EditorOutcome::Continue
     }
-
     fn edit_char(&mut self, kind: EditKind, character: char) {
         let digit = character.is_ascii_digit();
         let presets = matches!(kind, EditKind::Presets);
@@ -225,7 +191,6 @@ impl ConfigEditor {
             self.message = Some(format!("Sidetone must be between 0 and {SIDETONE_MAX}"));
         }
     }
-
     fn edit_release(&mut self, kind: EditKind, cancel: bool) {
         let state = &mut self.edits[kind as usize];
         if cancel {
@@ -237,7 +202,6 @@ impl ConfigEditor {
         state.fresh = false;
         self.message = None;
     }
-
     fn commit_edit(&mut self, kind: EditKind) -> bool {
         if matches!(kind, EditKind::Sidetone) {
             let parsed = self.edits[0].buffer.parse::<u16>().ok();
@@ -261,11 +225,9 @@ impl ConfigEditor {
         true
     }
 }
-
 macro_rules! special_keys { ($code:expr, $ctrl:expr; $($name:ident),* $(,)?) => { match $code { $(KeyCode::$name if !$ctrl => Ok(KeyBinding::Special(SpecialKey::$name)),)* _ => Err("This key cannot be bound"), } }; }
 
 const UNSUPPORTED: &str = "This key cannot be bound";
-
 fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, &'static str> {
     let modifiers = key.modifiers;
     let mask = KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
@@ -290,7 +252,6 @@ fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, &'static str> {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
