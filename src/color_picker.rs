@@ -177,55 +177,18 @@ impl ColorPicker {
             self.error = None;
             ColorPickerAction::Continue
         }
-    }
-}
-impl ColorPicker {
-    /// Apply one key press to the picker. Shortcut modifiers are filtered by
-    /// the caller before this runs.
-    pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
-        if self.is_hex_mode() {
+        pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
             match code {
-                KeyCode::Tab => {
-                    self.toggle_mode();
-                    ColorPickerAction::Continue
-                }
+                KeyCode::Tab => self.toggle_mode(),
                 KeyCode::Esc => {
                     self.error = None;
                     ColorPickerAction::Close
                 }
-                KeyCode::Backspace => {
-                    self.handle_hex_backspace();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Enter => self.handle_hex_enter(),
-                KeyCode::Char(character) => {
-                    self.handle_hex_char(character);
-                    ColorPickerAction::Continue
-                }
-                _ => ColorPickerAction::Continue,
-            }
-        } else {
-            match code {
-                KeyCode::Tab => {
-                    self.toggle_mode();
-                    ColorPickerAction::Continue
-                }
-                KeyCode::Esc => {
-                    self.error = None;
-                    ColorPickerAction::Close
-                }
-                KeyCode::Enter => self.apply_highlighted(),
-                KeyCode::Char(' ') => self.apply_highlighted(),
-                KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Home
-                | KeyCode::End => {
-                    self.move_selection(code);
-                    self.error = None;
-                    ColorPickerAction::Continue
-                }
+                KeyCode::Backspace if self.is_hex_mode() => self.handle_hex_backspace(),
+                KeyCode::Enter if self.is_hex_mode() => self.handle_hex_enter(),
+                KeyCode::Char(character) if self.is_hex_mode() => self.handle_hex_char(character),
+                KeyCode::Enter | KeyCode::Char(' ') => self.apply_highlighted(),
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End if !self.is_hex_mode() => self.move_selection(code),
                 _ => ColorPickerAction::Continue,
             }
         }
