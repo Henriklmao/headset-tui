@@ -88,15 +88,12 @@ pub(crate) fn contrast_color(color: Rgb) -> Rgb {
     Rgb::new(v, v, v)
 }
 
-/// Result of handling a picker key or mouse action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorPickerAction {
     Continue,
     Close,
     Apply(Rgb),
 }
-
-/// Keyboard state of the light color picker popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColorPicker {
     original: Rgb,
@@ -106,160 +103,83 @@ pub(crate) struct ColorPicker {
     fresh: bool,
     error: Option<String>,
 }
-
+macro_rules! impl_methods { ($($tt:tt)*) => { $($tt)* }; }
 impl ColorPicker {
-    /// Open the picker for `current`, highlighting the nearest palette color.
-    pub(crate) fn new(current: Rgb) -> Self {
-        let index = nearest_palette_index(current);
-        Self {
-            original: current,
-            row: index / PICKER_COLS,
-            col: index % PICKER_COLS,
-            hex_buffer: None,
-            fresh: false,
-            error: None,
+    impl_methods! {
+        pub(crate) fn new(current: Rgb) -> Self {
+            let i = nearest_palette_index(current);
+            Self { original: current, row: i / PICKER_COLS, col: i % PICKER_COLS, hex_buffer: None, fresh: false, error: None }
         }
-    }
-
-    pub(crate) fn row(&self) -> usize {
-        self.row
-    }
-
-    pub(crate) fn col(&self) -> usize {
-        self.col
-    }
-
-    pub(crate) fn highlighted_color(&self) -> Rgb {
-        palette_color(self.row, self.col)
-    }
-
-    pub(crate) fn is_hex_mode(&self) -> bool {
-        self.hex_buffer.is_some()
-    }
-
-    /// Current hex input buffer (empty in grid mode).
-    pub(crate) fn hex_buffer(&self) -> &str {
-        self.hex_buffer.as_deref().unwrap_or("")
-    }
-
-    /// Live preview color when the hex buffer is a complete valid color.
-    pub(crate) fn hex_preview(&self) -> Option<Rgb> {
-        self.hex_buffer.as_deref().and_then(Rgb::parse)
-    }
-
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    fn apply(&mut self, color: Rgb) -> ColorPickerAction {
-        self.error = None;
-        if color == self.original {
-            ColorPickerAction::Close
-        } else {
-            ColorPickerAction::Apply(color)
-        }
-    }
-
-    fn apply_highlighted(&mut self) -> ColorPickerAction {
-        let color = self.highlighted_color();
-        self.apply(color)
-    }
-
-    fn toggle_mode(&mut self) {
-        if self.is_hex_mode() {
-            self.hex_buffer = None;
-        } else {
-            let prefill = self.highlighted_color().to_hex();
-            self.hex_buffer = Some(prefill);
-            self.fresh = true;
-        }
-        self.error = None;
-    }
-
-    fn handle_hex_char(&mut self, character: char) {
-        if !character.is_ascii_hexdigit() {
-            return;
-        }
-        let Some(buffer) = &mut self.hex_buffer else {
-            return;
-        };
-        let mut next = if std::mem::take(&mut self.fresh) {
-            String::new()
-        } else {
-            buffer.clone()
-        };
-        if next.len() < 6 {
-            next.push(character.to_ascii_lowercase());
-            *buffer = next;
+        pub(crate) fn row(&self) -> usize { self.row }
+        pub(crate) fn col(&self) -> usize { self.col }
+        pub(crate) fn highlighted_color(&self) -> Rgb { palette_color(self.row, self.col) }
+        pub(crate) fn is_hex_mode(&self) -> bool { self.hex_buffer.is_some() }
+        pub(crate) fn hex_buffer(&self) -> &str { self.hex_buffer.as_deref().unwrap_or("") }
+        pub(crate) fn hex_preview(&self) -> Option<Rgb> { self.hex_buffer.as_deref().and_then(Rgb::parse) }
+        pub(crate) fn error(&self) -> Option<&str> { self.error.as_deref() }
+        fn apply(&mut self, color: Rgb) -> ColorPickerAction {
             self.error = None;
+            if color == self.original { ColorPickerAction::Close } else { ColorPickerAction::Apply(color) }
         }
-    }
-
-    fn handle_hex_backspace(&mut self) {
-        if let Some(buffer) = &mut self.hex_buffer {
-            buffer.pop();
+        fn apply_highlighted(&mut self) -> ColorPickerAction { self.apply(self.highlighted_color()) }
+        fn toggle_mode(&mut self) -> ColorPickerAction {
+            self.hex_buffer = (!self.is_hex_mode()).then(|| self.highlighted_color().to_hex());
+            self.fresh = self.hex_buffer.is_some();
+            self.error = None;
+            ColorPickerAction::Continue
+        }
+        fn handle_hex_char(&mut self, character: char) -> ColorPickerAction {
+            if !character.is_ascii_hexdigit() { return ColorPickerAction::Continue; }
+            let Some(buffer) = &mut self.hex_buffer else { return ColorPickerAction::Continue };
+            if std::mem::take(&mut self.fresh) { buffer.clear(); }
+            if buffer.len() < 6 {
+                buffer.push(character.to_ascii_lowercase());
+                self.error = None;
+            }
+            ColorPickerAction::Continue
+        }
+        fn handle_hex_backspace(&mut self) -> ColorPickerAction {
+            if let Some(buffer) = &mut self.hex_buffer { buffer.pop(); }
             self.fresh = false;
+            self.error = None;
+            ColorPickerAction::Continue
         }
-        self.error = None;
-    }
-
-    fn handle_hex_enter(&mut self) -> ColorPickerAction {
-        let parsed = match &self.hex_buffer {
-            Some(buffer) => Rgb::parse(buffer),
-            None => return self.apply_highlighted(),
-        };
-        match parsed {
-            Some(color) => self.apply(color),
-            None => {
+        fn handle_hex_enter(&mut self) -> ColorPickerAction {
+            let Some(buffer) = self.hex_buffer.as_deref() else { return self.apply_highlighted(); };
+            let Some(color) = Rgb::parse(buffer) else {
                 self.error = Some(LIGHT_COLOR_ERROR.to_string());
-                ColorPickerAction::Continue
+                return ColorPickerAction::Continue;
+            };
+            self.apply(color)
+        }
+        pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
+            if !self.is_hex_mode() && row < PICKER_ROWS && col < PICKER_COLS {
+                self.row = row;
+                self.col = col;
             }
         }
-    }
-
-    /// Update the highlighted swatch on grid-mode mouse hover without
-    /// applying it; hex mode ignores mouse events.
-    pub(crate) fn hover_cell(&mut self, row: usize, col: usize) {
-        if self.is_hex_mode() {
-            return;
-        }
-        if row < PICKER_ROWS && col < PICKER_COLS {
+        pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
+            if self.is_hex_mode() || row >= PICKER_ROWS || col >= PICKER_COLS { return ColorPickerAction::Continue; }
             self.row = row;
             self.col = col;
+            self.apply(palette_color(row, col))
         }
-    }
-
-    /// Select a grid palette cell and return the click apply action; hex mode
-    /// ignores mouse events.
-    pub(crate) fn click_cell(&mut self, row: usize, col: usize) -> ColorPickerAction {
-        if self.is_hex_mode() || row >= PICKER_ROWS || col >= PICKER_COLS {
-            return ColorPickerAction::Continue;
-        }
-        self.row = row;
-        self.col = col;
-        self.error = None;
-        self.apply(palette_color(row, col))
-    }
-
-    fn move_selection(&mut self, code: KeyCode) -> bool {
-        match code {
-            KeyCode::Left => self.col = (self.col + PICKER_COLS - 1) % PICKER_COLS,
-            KeyCode::Right => self.col = (self.col + 1) % PICKER_COLS,
-            KeyCode::Up => self.row = (self.row + PICKER_ROWS - 1) % PICKER_ROWS,
-            KeyCode::Down => self.row = (self.row + 1) % PICKER_ROWS,
-            KeyCode::Home => {
-                self.row = 0;
-                self.col = 0;
+        fn move_selection(&mut self, code: KeyCode) -> ColorPickerAction {
+            match code {
+                KeyCode::Left => self.col = (self.col + PICKER_COLS - 1) % PICKER_COLS,
+                KeyCode::Right => self.col = (self.col + 1) % PICKER_COLS,
+                KeyCode::Up => self.row = (self.row + PICKER_ROWS - 1) % PICKER_ROWS,
+                KeyCode::Down => self.row = (self.row + 1) % PICKER_ROWS,
+                KeyCode::Home => (self.row, self.col) = (0, 0),
+                KeyCode::End => (self.row, self.col) = (PICKER_ROWS - 1, PICKER_COLS - 1),
+                _ => {}
             }
-            KeyCode::End => {
-                self.row = PICKER_ROWS - 1;
-                self.col = PICKER_COLS - 1;
-            }
-            _ => return false,
+            self.error = None;
+            ColorPickerAction::Continue
         }
-        true
     }
-
+}
+impl ColorPicker {
     /// Apply one key press to the picker. Shortcut modifiers are filtered by
     /// the caller before this runs.
     pub(crate) fn handle_key_code(&mut self, code: KeyCode) -> ColorPickerAction {
