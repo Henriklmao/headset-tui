@@ -277,10 +277,8 @@ impl UiState {
         }
     }
     pub fn current_volume(&self) -> u8 {
-        self.reported_volume
-            .or(self.device_state.volume)
-            .unwrap_or(DEFAULT_VOLUME)
-            .min(SIDETONE_MAX)
+        let volume = self.reported_volume.or(self.device_state.volume);
+        volume.unwrap_or(DEFAULT_VOLUME).min(SIDETONE_MAX)
     }
     pub fn current_anc(&self) -> AncMode {
         self.device_state.anc.unwrap_or_default()
@@ -298,8 +296,8 @@ impl UiState {
         self.device_state.rotate_to_mute.unwrap_or(false)
     }
     pub fn current_mic_mute_led_brightness(&self) -> u8 {
-        self.device_state
-            .mic_mute_led_brightness
+        let brightness = self.device_state.mic_mute_led_brightness;
+        brightness
             .unwrap_or(DEFAULT_MIC_MUTE_LED_BRIGHTNESS)
             .min(MIC_MUTE_LED_MAX)
     }
@@ -335,8 +333,7 @@ pub fn apply_status(state: &mut UiState, result: Result<HeadsetStatus, HeadsetEr
             state.battery = Some(status.battery_level);
             state.reported_volume = status.volume;
             state.sidetone_reported = status.sidetone_level.is_some();
-            // Only devices that can report the level update the gauge; on all
-            // others the level last set through this app stays visible.
+            // Only devices that can report the level update the gauge.
             if let Some(level) = status.sidetone_level {
                 state.sidetone = level.min(SIDETONE_MAX);
             }
@@ -399,8 +396,7 @@ pub fn set_sidetone_level(state: &mut UiState, writer: &mut SidetoneWriter, leve
     writer.request(level);
 }
 pub fn format_minutes(minutes: u32) -> String {
-    let hours = minutes / 60;
-    let remainder = minutes % 60;
+    let (hours, remainder) = (minutes / 60, minutes % 60);
     if hours > 0 {
         format!("{hours}h {remainder}m")
     } else {
@@ -412,13 +408,18 @@ pub fn initial_level(reported: Option<u8>, saved: Option<u8>, default: u8) -> u8
 }
 pub fn saved_level(path: &Path) -> Option<u8> {
     let text = std::fs::read_to_string(path).ok()?;
-    let level = text.trim().parse::<u16>().ok()?;
-    Some(level.min(u16::from(SIDETONE_MAX)) as u8)
+    Some(
+        text.trim()
+            .parse::<u16>()
+            .ok()?
+            .min(u16::from(SIDETONE_MAX)) as u8,
+    )
+}
+fn create_parent(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)
 }
 pub fn save_level(path: &Path, level: u8) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_parent(path)?;
     std::fs::write(path, level.min(SIDETONE_MAX).to_string())
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,8 +485,7 @@ pub fn toggle_sidetone(
     if default_sidetone == 0 {
         return Ok(was_on);
     }
-    // Never write to a device that cannot control sidetone (or whose status
-    // cannot be read); the toggle state stays unchanged in that case.
+    // Never write to a device that cannot control sidetone.
     if !matches!(headset.status(), Ok(status) if status.has_sidetone) {
         return Ok(was_on);
     }
@@ -502,9 +502,7 @@ pub fn toggle_sidetone(
     Ok(now_on)
 }
 pub fn save_toggle_state(path: &Path, on: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_parent(path)?;
     std::fs::write(path, if on { "on" } else { "off" })
 }
 pub fn lights_state(path: &Path) -> bool {
@@ -547,23 +545,6 @@ macro_rules! write_setters {
             write_setting(headset, $arg, states, device, path, $set, $update)
         })*
     };
-}
-pub fn write_lights(
-    headset: &dyn Headset,
-    on: bool,
-    states: &mut DeviceStates,
-    device: Option<DeviceId>,
-    path: &Path,
-) -> Result<(), String> {
-    write_setting(
-        headset,
-        on,
-        states,
-        device,
-        path,
-        |headset, on| headset.set_lights(on),
-        |entry, on| entry.lights_on = Some(on),
-    )
 }
 macro_rules! clamp_fields {
     ($state:ident; $($field:ident = $max:expr),* $(,)?) => {
@@ -623,9 +604,7 @@ pub fn load_device_states_migrating(
     (states, true)
 }
 pub fn save_device_states(path: &Path, states: &DeviceStates) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    create_parent(path)?;
     let content = toml::to_string(states).map_err(io::Error::other)?;
     std::fs::write(path, content)
 }
@@ -645,6 +624,7 @@ fn commit_device_states(
     Ok(())
 }
 write_setters! {
+    write_lights(on: bool), |h, v| h.set_lights(v), |e, v| e.lights_on = Some(v);
     write_volume(level: u8), |h, v| h.set_volume(v.min(SIDETONE_MAX)), |e, v| e.volume = Some(v.min(SIDETONE_MAX));
     write_mic_volume(level: u8), |h, v| h.set_mic_volume(v.min(MIC_VOLUME_MAX)), |e, v| e.mic_volume = Some(v.min(MIC_VOLUME_MAX));
     write_noise_filter(filter: NoiseFilter), |h, v| h.set_noise_filter(v), |e, v| e.noise_filter = Some(v);
