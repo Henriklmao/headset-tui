@@ -47,13 +47,14 @@ pub struct ConfigEditor {
     pub message: Option<String>,
 }
 
+macro_rules! getters { ($($vis:vis fn $name:ident(&self) -> $ret:ty = |$this:ident| $body:expr;)*) => { $($vis fn $name(&self) -> $ret { let $this = self; $body })* }; }
+
 impl ConfigEditor {
     /// Rows in display order, built from the single key field table.
     pub fn rows() -> Vec<Row> {
         let mut rows = vec![Row::DefaultSidetone, Row::Presets];
         rows.extend(KeyField::ALL.iter().copied().map(Row::Key));
-        rows.push(Row::Save);
-        rows.push(Row::Cancel);
+        rows.extend([Row::Save, Row::Cancel]);
         rows
     }
 
@@ -76,65 +77,37 @@ impl ConfigEditor {
         }
     }
 
-    /// Index of the selected row.
-    pub fn selected(&self) -> usize {
-        self.selected
+    getters! {
+        pub fn selected(&self) -> usize = |this| this.selected;
+        pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
+        pub fn is_editing_sidetone(&self) -> bool = |this| this.editing_sidetone;
+        pub fn sidetone_buffer(&self) -> &str = |this| &this.sidetone_buffer;
+        pub fn is_editing_presets(&self) -> bool = |this| this.editing_presets;
+        pub fn presets_buffer(&self) -> &str = |this| &this.presets_buffer;
+        pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key;
+        pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
     }
 
-    /// The currently selected row.
-    pub fn selected_row(&self) -> Row {
-        Self::rows()
-            .get(self.selected)
-            .copied()
-            .unwrap_or(Row::DefaultSidetone)
+    fn goto(&mut self, index: usize) -> EditorOutcome {
+        self.selected = index;
+        EditorOutcome::Continue
     }
 
-    /// Whether the sidetone value is currently being typed.
-    pub fn is_editing_sidetone(&self) -> bool {
-        self.editing_sidetone
+    fn step(&mut self, delta: isize) -> EditorOutcome {
+        let total = Self::rows().len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(total) as usize;
+        EditorOutcome::Continue
     }
 
-    /// Current sidetone edit buffer.
-    pub fn sidetone_buffer(&self) -> &str {
-        &self.sidetone_buffer
-    }
-
-    /// Whether the preset list is currently being typed.
-    pub fn is_editing_presets(&self) -> bool {
-        self.editing_presets
-    }
-
-    /// Current preset list edit buffer.
-    pub fn presets_buffer(&self) -> &str {
-        &self.presets_buffer
-    }
-
-    /// The key field currently waiting for a captured key press.
-    pub fn capturing_key(&self) -> Option<KeyField> {
-        self.capturing_key
-    }
-
-    /// Whether anything was changed since the editor opened.
-    pub fn is_dirty(&self) -> bool {
-        self.config != self.original
-    }
-
-    fn next(&mut self) {
-        self.selected = (self.selected + 1) % Self::rows().len();
-    }
-
-    fn previous(&mut self) {
-        self.selected = (self.selected + Self::rows().len() - 1) % Self::rows().len();
-    }
-
-    fn page_down(&mut self) {
-        let total = Self::rows().len();
-        self.selected = (self.selected.min(total - 1) + PAGE_STEP).min(total - 1);
-    }
-
-    fn page_up(&mut self) {
-        let total = Self::rows().len();
-        self.selected = self.selected.min(total - 1).saturating_sub(PAGE_STEP);
+    fn page(&mut self, up: bool) -> EditorOutcome {
+        let last = Self::rows().len() - 1;
+        let current = self.selected.min(last);
+        let target = if up {
+            current.saturating_sub(PAGE_STEP)
+        } else {
+            current + PAGE_STEP
+        };
+        self.goto(target.min(last))
     }
 
     /// Apply one key press to the form.
@@ -152,30 +125,12 @@ impl ConfigEditor {
         }
 
         match key.code {
-            KeyCode::Up | KeyCode::BackTab => {
-                self.previous();
-                EditorOutcome::Continue
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                self.next();
-                EditorOutcome::Continue
-            }
-            KeyCode::PageUp => {
-                self.page_up();
-                EditorOutcome::Continue
-            }
-            KeyCode::PageDown => {
-                self.page_down();
-                EditorOutcome::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                EditorOutcome::Continue
-            }
-            KeyCode::End => {
-                self.selected = Self::rows().len() - 1;
-                EditorOutcome::Continue
-            }
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
+            KeyCode::PageUp => self.page(true),
+            KeyCode::PageDown => self.page(false),
+            KeyCode::Home => self.goto(0),
+            KeyCode::End => self.goto(Self::rows().len() - 1),
             KeyCode::Enter => self.activate(),
             KeyCode::Esc => EditorOutcome::Cancel,
             KeyCode::F(2) => self.save(),
@@ -358,7 +313,7 @@ impl ConfigEditor {
             }
             KeyCode::Enter => {
                 if self.commit_sidetone() {
-                    self.next();
+                    self.step(1);
                 }
                 EditorOutcome::Continue
             }
@@ -408,7 +363,7 @@ impl ConfigEditor {
             }
             KeyCode::Enter => {
                 if self.commit_presets() {
-                    self.next();
+                    self.step(1);
                 }
                 EditorOutcome::Continue
             }
