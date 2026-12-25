@@ -48,6 +48,7 @@ pub struct ConfigEditor {
 }
 
 macro_rules! getters { ($($vis:vis fn $name:ident(&self) -> $ret:ty = |$this:ident| $body:expr;)*) => { $($vis fn $name(&self) -> $ret { let $this = self; $body })* }; }
+macro_rules! early { ($($cond:expr => $body:expr),* $(,)?) => { $(if $cond { return $body; })* }; }
 
 impl ConfigEditor {
     /// Rows in display order, built from the single key field table.
@@ -239,34 +240,17 @@ impl ConfigEditor {
     }
 
     fn handle_capture(&mut self, key: KeyEvent) -> EditorOutcome {
-        if key.kind == KeyEventKind::Release {
-            return EditorOutcome::Continue;
-        }
-
+        early! { key.kind == KeyEventKind::Release => EditorOutcome::Continue }
         if key.code == KeyCode::Esc {
             self.capturing_key = None;
             self.message = None;
-            return EditorOutcome::Continue;
-        }
-
-        let Some(field) = self.capturing_key else {
-            return EditorOutcome::Continue;
-        };
-
-        match binding_from_key_event(&key) {
-            Ok(binding) => {
-                if self.bind_key(field, binding) {
-                    self.capturing_key = None;
-                }
-            }
-            Err(CaptureError::UnsupportedModifier) => {
-                self.message = Some("Alt/Super are not supported".to_string());
-            }
-            Err(CaptureError::UnsupportedKey) => {
-                self.message = Some("This key cannot be bound".to_string());
+        } else if let Some(field) = self.capturing_key {
+            match binding_from_key_event(&key) {
+                Ok(binding) if self.bind_key(field, binding) => self.capturing_key = None,
+                Ok(_) => {}
+                Err(message) => self.message = Some(message.to_string()),
             }
         }
-
         EditorOutcome::Continue
     }
 
@@ -410,57 +394,32 @@ impl ConfigEditor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureError {
-    UnsupportedModifier,
-    UnsupportedKey,
-}
+macro_rules! special_keys { ($code:expr, $ctrl:expr; $($name:ident),* $(,)?) => { match $code { $(KeyCode::$name if !$ctrl => Ok(KeyBinding::Special(SpecialKey::$name)),)* _ => Err("This key cannot be bound"), } }; }
 
-fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, CaptureError> {
+const UNSUPPORTED: &str = "This key cannot be bound";
+
+fn binding_from_key_event(key: &KeyEvent) -> Result<KeyBinding, &'static str> {
     let modifiers = key.modifiers;
-    if modifiers.intersects(
-        KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
-    ) {
-        return Err(CaptureError::UnsupportedModifier);
+    let mask = KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+    if modifiers.intersects(mask) {
+        return Err("Alt/Super are not supported");
     }
-
     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-
+    let shift = modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
-        KeyCode::Char(character) => {
-            if ctrl {
-                if character == ' '
-                    || is_forbidden_binding_char(character)
-                    || (modifiers.contains(KeyModifiers::SHIFT) && !character.is_alphabetic())
-                {
-                    return Err(CaptureError::UnsupportedKey);
-                }
-                Ok(KeyBinding::Ctrl(normalise_char(character)))
-            } else if character != ' ' && is_forbidden_binding_char(character) {
-                Err(CaptureError::UnsupportedKey)
-            } else {
-                Ok(KeyBinding::from_char(character))
+        KeyCode::Char(c) if ctrl => {
+            let bad = c == ' ' || is_forbidden_binding_char(c) || (shift && !c.is_alphabetic());
+            if bad {
+                return Err(UNSUPPORTED);
             }
+            Ok(KeyBinding::Ctrl(normalise_char(c)))
         }
-        KeyCode::F(number) if !ctrl && (1..=12).contains(&number) => {
-            Ok(KeyBinding::Special(SpecialKey::F(number)))
+        KeyCode::Char(c) if c != ' ' && is_forbidden_binding_char(c) => Err(UNSUPPORTED),
+        KeyCode::Char(c) => Ok(KeyBinding::from_char(c)),
+        KeyCode::F(n) if !ctrl && matches!(n, 1..=12) => Ok(KeyBinding::Special(SpecialKey::F(n))),
+        _ => {
+            special_keys!(key.code, ctrl; Enter, Tab, BackTab, Backspace, Delete, Insert, Home, End, PageUp, PageDown, Left, Right, Up, Down, Esc)
         }
-        KeyCode::Enter if !ctrl => Ok(KeyBinding::Special(SpecialKey::Enter)),
-        KeyCode::Tab if !ctrl => Ok(KeyBinding::Special(SpecialKey::Tab)),
-        KeyCode::BackTab if !ctrl => Ok(KeyBinding::Special(SpecialKey::BackTab)),
-        KeyCode::Backspace if !ctrl => Ok(KeyBinding::Special(SpecialKey::Backspace)),
-        KeyCode::Delete if !ctrl => Ok(KeyBinding::Special(SpecialKey::Delete)),
-        KeyCode::Insert if !ctrl => Ok(KeyBinding::Special(SpecialKey::Insert)),
-        KeyCode::Home if !ctrl => Ok(KeyBinding::Special(SpecialKey::Home)),
-        KeyCode::End if !ctrl => Ok(KeyBinding::Special(SpecialKey::End)),
-        KeyCode::PageUp if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageUp)),
-        KeyCode::PageDown if !ctrl => Ok(KeyBinding::Special(SpecialKey::PageDown)),
-        KeyCode::Left if !ctrl => Ok(KeyBinding::Special(SpecialKey::Left)),
-        KeyCode::Right if !ctrl => Ok(KeyBinding::Special(SpecialKey::Right)),
-        KeyCode::Up if !ctrl => Ok(KeyBinding::Special(SpecialKey::Up)),
-        KeyCode::Down if !ctrl => Ok(KeyBinding::Special(SpecialKey::Down)),
-        KeyCode::Esc if !ctrl => Ok(KeyBinding::Special(SpecialKey::Esc)),
-        _ => Err(CaptureError::UnsupportedKey),
     }
 }
 
