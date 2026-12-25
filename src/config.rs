@@ -108,17 +108,11 @@ fn default_device_select(keys: &KeyConfig, preferred: KeyBinding) -> KeyBinding 
 /// Whether a binding is reserved for a built-in fixed shortcut.
 pub fn is_reserved_binding(binding: KeyBinding) -> bool {
     match binding.normalised() {
-        KeyBinding::Char(character) => {
-            matches!(character, 'h' | 'j' | 'k' | 'l' | '+' | '-' | '1'..='5')
+        KeyBinding::Char(c) => matches!(c, 'h' | 'j' | 'k' | 'l' | '+' | '-' | '1'..='5'),
+        KeyBinding::Special(key) => {
+            use SpecialKey::*;
+            matches!(key, Left | Right | Up | Down | Esc)
         }
-        KeyBinding::Special(key) => matches!(
-            key,
-            SpecialKey::Left
-                | SpecialKey::Right
-                | SpecialKey::Up
-                | SpecialKey::Down
-                | SpecialKey::Esc
-        ),
         KeyBinding::Ctrl(_) => false,
     }
 }
@@ -138,15 +132,18 @@ pub enum KeyConflict {
 
 impl fmt::Display for KeyConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (field, key) = match *self {
+            Self::Reserved { field, key } | Self::Duplicate { field, key, .. } => (field, key),
+        };
         match self {
-            KeyConflict::Reserved { field, key } => {
+            Self::Reserved { .. } => {
                 write!(
                     f,
                     "{}: '{key}' is reserved for a fixed shortcut",
                     field.name()
                 )
             }
-            KeyConflict::Duplicate { field, key, other } => {
+            Self::Duplicate { other, .. } => {
                 write!(
                     f,
                     "{}: '{key}' is already bound to {}",
@@ -164,18 +161,16 @@ impl KeyConfig {
     /// Check whether `key` can be assigned to `field`.
     pub fn binding_available(&self, field: KeyField, key: KeyBinding) -> Result<(), KeyConflict> {
         let key = key.normalised();
-
         if is_reserved_binding(key) {
             return Err(KeyConflict::Reserved { field, key });
         }
-
-        for other in KeyField::ALL {
-            if other != field && other.get(self).normalised() == key {
-                return Err(KeyConflict::Duplicate { field, key, other });
-            }
+        match KeyField::ALL
+            .into_iter()
+            .find(|&other| other != field && other.get(self).normalised() == key)
+        {
+            Some(other) => Err(KeyConflict::Duplicate { field, key, other }),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     /// Assign `key` to `field`, swapping with the field that already uses it.
@@ -191,13 +186,12 @@ impl KeyConfig {
         match self.binding_available(field, key) {
             Ok(()) => {
                 let key = key.normalised();
-                if field.get(self).normalised() == key {
-                    return Ok(None);
+                if field.get(self).normalised() != key {
+                    field.set(self, key);
                 }
-                field.set(self, key);
                 Ok(None)
             }
-            Err(KeyConflict::Reserved { field, key }) => Err(KeyConflict::Reserved { field, key }),
+            Err(conflict @ KeyConflict::Reserved { .. }) => Err(conflict),
             Err(KeyConflict::Duplicate { field, key, other }) => {
                 let old = field.get(self).normalised();
                 other.set(self, old);
@@ -210,14 +204,11 @@ impl KeyConfig {
     /// The first conflicting binding in the configuration, if any.
     pub fn conflict(&self) -> Option<KeyConflict> {
         let mut seen: Vec<(KeyBinding, KeyField)> = Vec::new();
-
         for field in KeyField::ALL {
             let key = field.get(self).normalised();
-
             if is_reserved_binding(key) {
                 return Some(KeyConflict::Reserved { field, key });
             }
-
             if let Some((_, other)) = seen.iter().find(|(seen_key, _)| *seen_key == key) {
                 return Some(KeyConflict::Duplicate {
                     field,
@@ -225,10 +216,8 @@ impl KeyConfig {
                     other: *other,
                 });
             }
-
             seen.push((key, field));
         }
-
         None
     }
 }
@@ -246,37 +235,29 @@ const INVALID_PRESETS: &str = "Presets must be 5 numbers between 0 and 128";
 
 /// Parse exactly five comma-separated preset values, each 0-128.
 pub fn parse_presets(input: &str) -> Result<[u8; 5], &'static str> {
-    let parts: Vec<&str> = input.split(',').collect();
-
-    if parts.len() != DEFAULT_PRESETS.len() {
-        return Err(INVALID_PRESETS);
-    }
-
-    let mut presets = DEFAULT_PRESETS;
-
-    for (slot, part) in presets.iter_mut().zip(parts) {
-        let trimmed = part.trim();
-
+    let mut presets = [0; 5];
+    let mut parts = input.split(',');
+    for slot in &mut presets {
+        let trimmed = parts.next().ok_or(INVALID_PRESETS)?.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(INVALID_PRESETS);
         }
-
-        match trimmed.parse::<u16>() {
-            Ok(value) if value <= u16::from(SIDETONE_MAX) => *slot = value as u8,
-            _ => return Err(INVALID_PRESETS),
+        let value = trimmed.parse::<u16>().map_err(|_| INVALID_PRESETS)?;
+        if value > u16::from(SIDETONE_MAX) {
+            return Err(INVALID_PRESETS);
         }
+        *slot = value as u8;
     }
-
+    if parts.next().is_some() {
+        return Err(INVALID_PRESETS);
+    }
     Ok(presets)
 }
 
 /// Format presets as a comma-separated list.
 pub fn format_presets(presets: &[u8; 5]) -> String {
-    presets
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+    let parts: Vec<String> = presets.iter().map(u8::to_string).collect();
+    parts.join(",")
 }
 
 /// Persisted configuration.
