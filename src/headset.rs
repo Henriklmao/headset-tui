@@ -88,6 +88,7 @@ data_struct! {
     #[derive(Debug, Clone, Copy)] pub struct HeadsetControl { mode: Mode, device: Option<DeviceId> }
     #[derive(Debug, Deserialize)] struct HeadsetControlOutput { devices: Vec<Device> }
     #[derive(Debug, Deserialize)] struct Device {
+        #[serde(default)] vendor: String,
         product: String, #[serde(default)] id_vendor: Option<Value>, #[serde(default)] id_product: Option<Value>,
         #[serde(default, deserialize_with = "de_capabilities")] capabilities_str: Vec<String>, battery: Battery,
         #[serde(default)] sidetone: Option<SidetoneReading>,
@@ -396,7 +397,12 @@ where
 }
 impl Headset for HeadsetControl {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError> {
-        parse_status(&Self::query_output(self.command())?)
+        let output = Self::query_output(self.command())?;
+        if self.mode.is_test() && self.device.is_none() {
+            parse_status_prefer_mock(&output)
+        } else {
+            parse_status(&output)
+        }
     }
     fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
         // Listing devices never passes -d for the selected device.
@@ -529,12 +535,26 @@ fn parse_sidetone(level: i64) -> Option<u8> {
 pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
+    Ok(status_from_device(device))
+}
+fn parse_status_prefer_mock(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
+    let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
+    let is_mock = |device: &&Device| device.vendor == "HeadsetControl" || device.product == "Test Device";
+    let device = output
+        .devices
+        .iter()
+        .find(is_mock)
+        .or_else(|| output.devices.first())
+        .ok_or(HeadsetError::NoDevice)?;
+    Ok(status_from_device(device))
+}
+fn status_from_device(device: &Device) -> HeadsetStatus {
     let capabilities = device.capabilities_str.clone();
     let curves = parse_equalizer_preset_curves(device.equalizer_presets.as_ref());
     let eq_info = resolve_equalizer_info(device.equalizer.as_ref(), &capabilities, &curves);
     let battery = &device.battery;
     let sidetone = device.sidetone.as_ref().and_then(|s| s.level);
-    Ok(HeadsetStatus {
+    HeadsetStatus {
         device_name: device.product.clone(),
         battery_level: battery.level,
         battery_state: BatteryState::from_headsetcontrol(&battery.status, battery.level),
@@ -553,7 +573,7 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
         equalizer_presets_count: device.equalizer_presets_count,
         equalizer_info: eq_info,
         equalizer_preset_curves: curves,
-    })
+    }
 }
 fn value_string(value: Option<&Value>) -> String {
     String::from(value.and_then(Value::as_str).unwrap_or_default())
@@ -1632,6 +1652,27 @@ mod tests {
             parse_status(MULTI_DEVICE_FIXTURE.as_bytes()),
             Err(HeadsetError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn prefer_mock_selects_the_test_device_regardless_of_order() {
+        let json = br#"
+        {"devices": [
+            {"status": "success", "vendor": "Corsair", "product": "Real Headset",
+             "id_vendor": "0x1b1c", "id_product": "0x0a4f",
+             "battery": {"status": "BATTERY_AVAILABLE", "level": 39}},
+            {"status": "success", "vendor": "HeadsetControl", "product": "Test Device",
+             "id_vendor": "0xf00b", "id_product": "0xa00c",
+             "battery": {"status": "BATTERY_AVAILABLE", "level": 42}}
+        ]}
+        "#;
+
+        let status = parse_status_prefer_mock(json).unwrap();
+
+        assert_eq!(status.device_id, Some(DeviceId::new(0xf00b, 0xa00c)));
+        assert_eq!(status.battery_level, 42);
+        assert_eq!(status.device_name, "Test Device");
+        assert_eq!(parse_status(json).unwrap().device_name, "Real Headset");
     }
 
     #[test]

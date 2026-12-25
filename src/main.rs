@@ -82,7 +82,7 @@ fn probe(mode: Mode, device: Option<DeviceId>) -> CliResult<(HeadsetControl, Hea
 }
 fn print_waybar_status(mode: Mode, device: Option<DeviceId>) {
     let config = config::load(mode);
-    let output = probe(mode, config::resolve_device(device, &config))
+    let output = probe(mode, config::resolve_device_for_mode(mode, device, &config))
         .map(|(_, status)| waybar::status_output(&status))
         .unwrap_or_else(|_| waybar::error_output(mode));
     println!("{}", output.to_json());
@@ -90,7 +90,7 @@ fn print_waybar_status(mode: Mode, device: Option<DeviceId>) {
 fn toggle_sidetone(mode: Mode, device: Option<DeviceId>) -> CliResult<()> {
     let config = config::load(mode);
     let level_path = config::level_path(mode);
-    let explicit = config::resolve_device(device, &config);
+    let explicit = config::resolve_device_for_mode(mode, device, &config);
     let level = match config.default_sidetone {
         0 => app::saved_level(&level_path).unwrap_or(0),
         level => level,
@@ -121,7 +121,7 @@ fn warn_profiles(warnings: &[String]) {
     }
 }
 fn profile_key(mode: Mode, device: Option<DeviceId>, config: &config::Config) -> String {
-    match config::resolve_device(device, config) {
+    match config::resolve_device_for_mode(mode, device, config) {
         Some(device) => app::device_key(Some(device)),
         None => app::device_key(probe(mode, None).ok().and_then(|(_, s)| s.device_id)),
     }
@@ -138,7 +138,7 @@ fn list_eq_profiles(mode: Mode, device: Option<DeviceId>) -> CliResult<()> {
 }
 fn apply_eq_profile(mode: Mode, device: Option<DeviceId>, name: &str) -> CliResult<()> {
     let config = config::read(&config::config_path(mode)).unwrap_or_default();
-    let explicit = config::resolve_device(device, &config);
+    let explicit = config::resolve_device_for_mode(mode, device, &config);
     let (headset, status) = probe(mode, explicit)?;
     let id = status.device_id;
     let key = app::device_key(id);

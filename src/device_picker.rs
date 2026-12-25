@@ -9,9 +9,16 @@ pub struct DevicePicker { pub entries: Vec<DeviceSummary>, pub selected: usize, 
 pub enum PickerOutcome { Continue, Cancel, Select(DeviceId) }
 impl DevicePicker {
     pub fn new(entries: Vec<DeviceSummary>, active: Option<DeviceId>) -> Self {
+        let selected = active
+            .and_then(|active| {
+                entries
+                    .iter()
+                    .position(|entry| entry.device_id == Some(active))
+            })
+            .unwrap_or(0);
         Self {
             entries,
-            selected: 0,
+            selected,
             active,
             message: None,
         }
@@ -112,6 +119,24 @@ mod tests {
             Some("Test Device")
         );
         assert_eq!(picker.message, None);
+    }
+
+    #[test]
+    fn new_selects_the_active_entry_when_it_is_not_first() {
+        let active = DeviceId::new(0x1038, 0x12ad);
+        let picker = DevicePicker::new(
+            vec![
+                summary(Some(DeviceId::new(0xf00b, 0xa00c)), "Test Device"),
+                summary(Some(active), "Arctis"),
+            ],
+            Some(active),
+        );
+
+        assert_eq!(picker.selected, 1);
+        assert_eq!(
+            picker.selected_entry().map(|entry| entry.product.as_str()),
+            Some("Arctis")
+        );
     }
 
     #[test]

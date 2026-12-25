@@ -203,6 +203,17 @@ impl Default for Config {
 pub fn resolve_device(cli_device: Option<DeviceId>, config: &Config) -> Option<DeviceId> {
     cli_device.or(config.device)
 }
+pub fn resolve_device_for_mode(
+    mode: Mode,
+    cli_device: Option<DeviceId>,
+    config: &Config,
+) -> Option<DeviceId> {
+    if mode.is_test() {
+        cli_device
+    } else {
+        resolve_device(cli_device, config)
+    }
+}
 macro_rules! paths {
     ($($builder:ident, $runtime:ident, $parent:ident, $pattern:literal;)+) => {
         pub fn config_dir() -> PathBuf { dirs::home_dir().unwrap_or_default().join(".config/headset-tui") }
@@ -1049,6 +1060,26 @@ quit = \"r\"
         assert_eq!(resolve_device(Some(cli_device), &config), Some(cli_device));
         assert_eq!(resolve_device(None, &config), Some(config_device));
         assert_eq!(resolve_device(None, &Config::default()), None);
+    }
+
+    #[test]
+    fn test_mode_ignores_configured_device_unless_cli_device_is_given() {
+        let config_device = DeviceId::new(0x1038, 0x12ad);
+        let cli_device = DeviceId::new(0xf00b, 0xa00c);
+        let config = Config {
+            device: Some(config_device),
+            ..Config::default()
+        };
+
+        assert_eq!(
+            resolve_device_for_mode(Mode::Normal, None, &config),
+            Some(config_device)
+        );
+        assert_eq!(resolve_device_for_mode(Mode::Test, None, &config), None);
+        assert_eq!(
+            resolve_device_for_mode(Mode::Test, Some(cli_device), &config),
+            Some(cli_device)
+        );
     }
 
     #[test]

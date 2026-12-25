@@ -359,11 +359,12 @@ impl EventLoop {
                     self.overlay = Overlay::Device(Box::new(editor));
                 }
                 Outcome::OpenPicker => {
-                    let mut picker = DevicePicker::new(Vec::new(), state.device_id);
-                    match headset.devices() {
-                        Ok(entries) => picker.entries = entries,
-                        Err(err) => picker.message = Some(err.to_string()),
-                    }
+                    let (entries, message) = match headset.devices() {
+                        Ok(entries) => (entries, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
+                    };
+                    let mut picker = DevicePicker::new(entries, state.device_id);
+                    picker.message = message;
                     self.overlay = Overlay::Picker(picker);
                 }
                 _ => self.overlay = Overlay::Help(HelpState::default()),
