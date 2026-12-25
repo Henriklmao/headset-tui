@@ -22,6 +22,7 @@ macro_rules! eq_metrics { ($($f:ident = $v:expr);+ $(;)?) => { Metrics { $($f: $
 macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
 macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 macro_rules! push_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.push($value); })+ }; }
+macro_rules! extend_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.extend($value); })+ }; }
 macro_rules! struct_fields { ($name:ident; $($f:ident: $t:ty);+ $(;)?) => { #[derive(Debug, Clone, Copy)] struct $name { $($f: $t),+ } }; }
 
 fn fmt_num(value: f64) -> String {
@@ -147,6 +148,10 @@ fn eq_value_row(value: f64, min: f64, max: f64, rows: usize) -> usize {
     skip_if!(rows <= 1 || max <= min => return 0);
     let ratio = ((max - value) / (max - min)).clamp(0.0, 1.0);
     (ratio * (rows - 1) as f64).round() as usize
+}
+fn pad_truncate(text: &str, width: usize) -> String {
+    let truncated: String = text.chars().take(width).collect();
+    format!("{truncated:<width$}")
 }
 fn gain_label(gain: f64, units: bool) -> String {
     format!("{:+.1}{}", gain, if units { " dB" } else { "" })
@@ -386,66 +391,26 @@ pub(super) fn equalizer_hub_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let inner_width = usize::from(inner.width);
-    let max_rows = usize::from(inner.height);
-    let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled("Equalizer", theme.heading())));
     let active = editor.active_equalizer_mode();
-    if hub.modes().is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No equalizer modes available",
-            theme.muted(),
-        )));
-    } else {
-        for (index, mode) in hub.modes().iter().enumerate() {
-            let marker = if *mode == active { "*" } else { " " };
-            let text = format!(
-                "{marker} {}: {}",
-                mode.label(),
-                editor.equalizer_mode_detail(*mode)
-            );
-            let truncated: String = text.chars().take(inner_width).collect();
-            let padded = format!("{truncated:<width$}", width = inner_width);
-            let style = if index == hub.selected() {
-                theme.selected()
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(Span::styled(padded, style)));
-        }
+    let mut lines = vec![styled_line!("Equalizer" => theme.heading())];
+    push_if!(hub.modes().is_empty(); lines; styled_line!("No equalizer modes available" => theme.muted()));
+    for (index, mode) in hub.modes().iter().enumerate() {
+        let marker = if *mode == active { "*" } else { " " };
+        let detail = editor.equalizer_mode_detail(*mode);
+        let text = format!("{marker} {}: {detail}", mode.label());
+        lines.push(styled_line!(pad_truncate(&text, inner_width) => if index == hub.selected() { theme.selected() } else { Style::default() }));
     }
-
     let profile_count = editor.profile_count();
-    if profile_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("Saved profiles: {profile_count}"),
-            theme.muted(),
-        )));
-    }
-
-    let available_rows = max_rows.saturating_sub(lines.len());
-
-    // Messages take priority over the note.
+    push_if!(profile_count > 0; lines; styled_line!(format!("Saved profiles: {profile_count}") => theme.muted()));
+    let available_rows = usize::from(inner.height).saturating_sub(lines.len());
     let rendered_messages: Vec<Line<'static>> =
         message_lines.iter().take(available_rows).cloned().collect();
     let remaining_rows = available_rows.saturating_sub(rendered_messages.len());
-    let note_lines = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
-    let muted = theme.muted();
-    let rendered_note: Vec<Line<'static>> = if equalizer_hub_shows_note(!message_lines.is_empty())
-        && note_lines.len() <= remaining_rows
-    {
-        note_lines
-            .into_iter()
-            .map(|line| Line::from(Span::styled(line, muted)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let notes = wrap_message(EQUALIZER_HUB_NOTE, inner_width);
     lines.extend(rendered_messages);
-    lines.extend(rendered_note);
+    extend_if!(equalizer_hub_shows_note(!message_lines.is_empty()) && notes.len() <= remaining_rows; lines; notes.into_iter().map(|line| styled_line!(line => theme.muted())));
     lines
 }
-
 pub(super) fn custom_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
