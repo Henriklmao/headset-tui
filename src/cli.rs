@@ -1,26 +1,21 @@
 use crate::headset::{DeviceId, SIDETONE_MAX};
-use std::fmt;
-
+use std::{fmt, iter::Peekable};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Test,
 }
-
 impl Mode {
     pub fn suffix(self) -> &'static str {
         if self.is_test() { ".test" } else { "" }
     }
-
     pub fn is_test(self) -> bool {
         self == Mode::Test
     }
 }
-
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command { Tui, WaybarStatus, ToggleSidetone, Increase(u8), Decrease(u8), SetSidetone(u8), EqProfile(String), ListEqProfiles, Config, InstallWaybarConfig, Help }
-
 #[rustfmt::skip]
 impl Command {
     pub fn flag(&self) -> Option<&'static str> {
@@ -32,34 +27,29 @@ impl Command {
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub mode: Mode,
     pub command: Command,
     pub device: Option<DeviceId>,
 }
-
 macro_rules! parse_errors {
     ($($variant:ident $(($type:ty))? $( { $($field:ident: $field_ty:ty),+ $(,)? } )?),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum ParseError { $($variant $(($type))? $( { $($field: $field_ty),+ } )?),+ }
     };
 }
-
 parse_errors! {
     UnknownArgument(String), ConflictingCommands(Vec<&'static str>), MissingValue(&'static str),
     InvalidValue { flag: &'static str, value: String, min: u8, max: u8 },
     InvalidDevice(String), InvalidProfileName { flag: &'static str, value: String, reason: String },
     ConflictingDevices { first: DeviceId, second: DeviceId },
 }
-
 macro_rules! arms {
     ($value:expr => { $($pattern:pat => $arm:expr),+ $(,)? }) => {
         match $value { $($pattern => $arm,)+ }
     };
 }
-
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         arms!(self => {
@@ -73,78 +63,45 @@ impl fmt::Display for ParseError {
         })
     }
 }
-
 impl std::error::Error for ParseError {}
-
-/// Parse a numeric command value, restricted to an inclusive range.
+macro_rules! parse_error {
+    ($variant:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
+        ParseError::$variant { $($field $(: $value)?),+ }
+    };
+}
 fn parse_value(flag: &'static str, value: &str, min: u8, max: u8) -> Result<u8, ParseError> {
-    let numeric = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-
-    if numeric
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
         && let Ok(number) = value.parse::<u16>()
-        && number >= u16::from(min)
-        && number <= u16::from(max)
+        && (u16::from(min)..=u16::from(max)).contains(&number)
     {
         return Ok(number as u8);
     }
-
-    Err(ParseError::InvalidValue {
-        flag,
-        value: value.to_string(),
-        min,
-        max,
-    })
+    Err(parse_error! { InvalidValue { flag, value: value.to_string(), min, max } })
 }
-
-/// Whether a token looks like an option instead of an optional value.
-fn option_like(argument: &str) -> bool {
-    match argument.strip_prefix('-') {
-        Some(rest) => !matches!(rest.chars().next(), Some(character) if character.is_ascii_digit()),
-        None => false,
-    }
+fn option_like(arg: &str) -> bool {
+    arg.starts_with('-') && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
 }
-
-/// Take the next token as a value if it does not look like an option.
-fn take_optional_value<I>(args: &mut std::iter::Peekable<I>) -> Option<String>
-where
-    I: Iterator<Item = String>,
-{
-    if args.peek().is_some_and(|argument| !option_like(argument)) {
-        args.next()
-    } else {
-        None
-    }
+fn take_optional_value(args: &mut Peekable<impl Iterator<Item = String>>) -> Option<String> {
+    args.next_if(|arg| !option_like(arg))
 }
-
 fn parse_device(value: &str) -> Result<DeviceId, ParseError> {
-    value
-        .parse()
-        .map_err(|_| ParseError::InvalidDevice(value.to_string()))
+    let parsed: Result<DeviceId, _> = value.parse();
+    parsed.map_err(|_| ParseError::InvalidDevice(value.to_string()))
 }
-
 fn parse_profile_name(flag: &'static str, value: &str) -> Result<String, ParseError> {
     crate::eq_profiles::validate_profile_name(value).map_err(|reason| {
-        ParseError::InvalidProfileName {
-            flag,
-            value: value.to_string(),
-            reason,
-        }
+        parse_error! { InvalidProfileName { flag, value: value.to_string(), reason } }
     })
 }
-
 fn set_device(selected: &mut Option<DeviceId>, value: DeviceId) -> Result<(), ParseError> {
-    match *selected {
-        Some(existing) if existing != value => Err(ParseError::ConflictingDevices {
-            first: existing,
-            second: value,
-        }),
-        _ => {
-            *selected = Some(value);
-            Ok(())
-        }
+    let first = selected.unwrap_or(value);
+    if first != value {
+        return Err(parse_error! { ConflictingDevices { first, second: value } });
     }
+    *selected = Some(value);
+    Ok(())
 }
-
 impl Cli {
     /// Parse the arguments that follow the binary name.
     ///
@@ -162,15 +119,12 @@ impl Cli {
             .into_iter()
             .map(|argument| argument.as_ref().to_string())
             .peekable();
-
         while let Some(argument) = args.next() {
             let argument = argument.as_str();
-
             if let Some(value) = argument.strip_prefix("--device=") {
                 set_device(&mut device, parse_device(value)?)?;
                 continue;
             }
-
             if argument == "--device" {
                 let Some(value) = take_optional_value(&mut args) else {
                     return Err(ParseError::MissingValue("--device"));
@@ -178,7 +132,6 @@ impl Cli {
                 set_device(&mut device, parse_device(&value)?)?;
                 continue;
             }
-
             let command = if let Some(value) = argument.strip_prefix("--increase=") {
                 Command::Increase(parse_value("--increase", value, 1, SIDETONE_MAX)?)
             } else if let Some(value) = argument.strip_prefix("--decrease=") {
@@ -233,12 +186,10 @@ impl Cli {
                     unknown => return Err(ParseError::UnknownArgument(unknown.to_string())),
                 }
             };
-
             if !commands.contains(&command) {
                 commands.push(command);
             }
         }
-
         let command = match commands.as_slice() {
             [] => Command::Tui,
             [command] => command.clone(),
@@ -254,7 +205,6 @@ impl Cli {
                 return Err(ParseError::ConflictingCommands(flags));
             }
         };
-
         Ok(Cli {
             mode,
             command,
@@ -262,7 +212,6 @@ impl Cli {
         })
     }
 }
-
 /// Usage text for `--help`.
 pub fn help_text() -> String {
     "\
