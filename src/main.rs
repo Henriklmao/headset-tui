@@ -115,113 +115,46 @@ fn change_sidetone(mode: Mode, device: Option<DeviceId>, change: SidetoneChange)
     app::change_sidetone(&headset, change, &config, &level_path, &state_path)?;
     Ok(())
 }
-fn print_profile_warnings(warnings: &[String]) {
-    for warning in warnings {
-        eprintln!("headset-tui: warning: {warning}");
+fn warn_profiles(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("headset-tui: warning: {w}");
     }
 }
-
-/// Resolve the device key used to look up profiles for `--list-eq-profiles`.
-///
-/// An explicit `--device` or `config.toml` device is used directly without
-/// contacting HeadsetControl. Otherwise the headset status is probed for its
-/// reported USB ID; probing or status failures, and statuses without a USB
-/// ID, fall back to `unknown`.
-fn resolve_profile_device_key(
-    mode: Mode,
-    device: Option<DeviceId>,
-    config: &config::Config,
-) -> String {
-    let resolved = config::resolve_device(device, config);
-    if resolved.is_some() {
-        return app::device_key(resolved);
-    }
-
-    let status = HeadsetControl::resolve(mode, None).and_then(|(headset, initial_status)| {
-        match initial_status {
-            Some(status) => Ok(status),
-            None => headset.status(),
-        }
-    });
-
-    match status {
-        Ok(status) => app::device_key(status.device_id),
-        Err(_) => "unknown".to_string(),
+fn profile_key(mode: Mode, device: Option<DeviceId>, config: &config::Config) -> String {
+    match config::resolve_device(device, config) {
+        Some(device) => app::device_key(Some(device)),
+        None => app::device_key(probe(mode, None).ok().and_then(|(_, s)| s.device_id)),
     }
 }
-
-/// One `--list-eq-profiles` run: list saved profiles for the selected device.
-///
-/// The profiles file is only read. See [`resolve_profile_device_key`] for how
-/// the device key is determined.
-fn list_eq_profiles(
-    mode: Mode,
-    device: Option<DeviceId>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn list_eq_profiles(mode: Mode, device: Option<DeviceId>) -> CliResult<()> {
     let config = config::read(&config::config_path(mode)).unwrap_or_default();
-    let key = resolve_profile_device_key(mode, device, &config);
+    let key = profile_key(mode, device, &config);
     let loaded = eq_profiles::load(&config::profiles_path(mode));
-    print_profile_warnings(&loaded.warnings);
-
-    if let Some(profiles) = loaded.profiles.profiles_for(&key) {
-        for (name, profile) in profiles {
-            println!(
-                "{name}\t{}\t{} bands",
-                profile.kind_label(),
-                profile.band_count()
-            );
-        }
+    warn_profiles(&loaded.warnings);
+    for (name, p) in loaded.profiles.profiles_for(&key).into_iter().flatten() {
+        println!("{name}\t{}\t{} bands", p.kind_label(), p.band_count());
     }
-
     Ok(())
 }
-
-/// One `--eq-profile <name>` run: validate, write and cache one saved profile.
-///
-/// The profile is looked up and cached under the USB ID reported by the
-/// headset's status (`unknown` when none is reported), like the TUI, while
-/// the explicit device selection only chooses which headset is contacted.
-fn apply_eq_profile(
-    mode: Mode,
-    device: Option<DeviceId>,
-    name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn apply_eq_profile(mode: Mode, device: Option<DeviceId>, name: &str) -> CliResult<()> {
     let config = config::read(&config::config_path(mode)).unwrap_or_default();
     let explicit = config::resolve_device(device, &config);
-    let (headset, initial_status) = HeadsetControl::resolve(mode, explicit)?;
-    let status = match initial_status {
-        Some(status) => status,
-        None => headset.status()?,
-    };
-
-    let active_device = status.device_id;
-    let device_key = app::device_key(active_device);
+    let (headset, status) = probe(mode, explicit)?;
+    let id = status.device_id;
+    let key = app::device_key(id);
     let loaded = eq_profiles::load(&config::profiles_path(mode));
-    print_profile_warnings(&loaded.warnings);
-
-    let Some(profile) = loaded.profiles.get(&device_key, name) else {
-        let mut message = format!("unknown equalizer profile \"{name}\" for device {device_key}");
+    warn_profiles(&loaded.warnings);
+    let Some(p) = loaded.profiles.get(&key, name) else {
+        let mut message = format!("unknown equalizer profile \"{name}\" for device {key}");
         if !loaded.warnings.is_empty() {
             message.push_str(" (profiles file has errors; see warnings above)");
         }
         return Err(Box::new(UsageError(message)));
     };
-
-    let state_path = config::device_state_path(mode);
-    let mut states = app::load_device_states(&state_path, active_device);
-    let applied = app::apply_equalizer_profile(
-        &headset,
-        name,
-        profile,
-        &status,
-        &mut states,
-        active_device,
-        &state_path,
-    )?;
-
-    println!(
-        "Applied equalizer profile \"{name}\" ({}, {} bands)",
-        applied.kind, applied.bands
-    );
+    let path = config::device_state_path(mode);
+    let mut states = app::load_device_states(&path, id);
+    let result = app::apply_equalizer_profile(&headset, name, p, &status, &mut states, id, &path)?;
+    let (kind, bands) = (result.kind, result.bands);
+    println!("Applied equalizer profile \"{name}\" ({kind}, {bands} bands)");
     Ok(())
 }
