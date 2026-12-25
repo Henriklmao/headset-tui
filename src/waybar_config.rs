@@ -86,7 +86,7 @@ fn validate_terminal(terminal: &str) -> Result<(), Error> {
 }
 fn module_definition(terminal: &str) -> String {
     format!(
-        "  \"{MODULE_NAME}\": {{\n    \"exec\": \"{BINARY_PATH} --waybar-status\",\n    \"return-type\": \"json\",\n    \"interval\": 10,\n    \"format\": \"{{text}}\",\n    \"tooltip\": true,\n    \"on-click\": \"{terminal} {BINARY_PATH}\",\n    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",\n    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",\n    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\",\n  }}"
+        "  \"{MODULE_NAME}\": {{\n    \"exec\": \"{BINARY_PATH} --waybar-status\",\n    \"return-type\": \"json\",\n    \"interval\": 10,\n    \"format\": \"{{text}}\",\n    \"tooltip\": true,\n    \"on-click\": \"{terminal} {BINARY_PATH}\",\n    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",\n    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",\n    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\"\n  }}"
     )
 }
 fn line_indent(gap: &str) -> Option<String> {
