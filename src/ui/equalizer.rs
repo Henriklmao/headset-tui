@@ -24,6 +24,11 @@ macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond {
 macro_rules! push_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.push($value); })+ }; }
 macro_rules! extend_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.extend($value); })+ }; }
 macro_rules! struct_fields { ($name:ident; $($f:ident: $t:ty);+ $(;)?) => { #[derive(Debug, Clone, Copy)] struct $name { $($f: $t),+ } }; }
+macro_rules! label_rows {
+    ($m:expr) => {
+        usize::from($m.col_width >= 2) + usize::from($m.col_width >= 5)
+    };
+}
 
 fn fmt_num(value: f64) -> String {
     let value = if value == 0.0 { 0.0 } else { value };
@@ -49,6 +54,17 @@ fn axis_row_label(row: usize, rows: usize, baseline_row: usize, scale: EqScale) 
         r if r == baseline_row => fmt_num(scale.baseline),
         _ => String::new(),
     }
+}
+fn prompt_lines(p: Option<&ProfilePrompt>, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let Some(prompt) = p else {
+        return Vec::new();
+    };
+    let style = theme.warning();
+    let mut lines = Vec::new();
+    for line in wrap_message(&prompt.text(), width) {
+        lines.push(styled_line!(line => style));
+    }
+    lines
 }
 const FREQ_MIN: f64 = 20.0;
 const FREQ_MAX: f64 = 20_000.0;
@@ -327,6 +343,11 @@ fn response_chart_lines(
     }
     (chart_lines, axis_line, Line::from(spans))
 }
+fn band_row(total: usize, selected: usize, width: usize, theme: &Theme) -> Line<'static> {
+    let col_width = width.checked_div(total).unwrap_or(1).clamp(1, 4);
+    let spans = (0..total).map(|index| styled_span!(center_eq_text(&(index + 1).to_string(), col_width) => band_style(theme, index, selected, false)));
+    Line::from(spans.collect::<Vec<_>>())
+}
 fn compact_param_band_row(
     total: usize,
     selected: usize,
@@ -419,99 +440,36 @@ pub(super) fn custom_equalizer_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let info = custom.info;
+    let (min, max, baseline) = (info.min, info.max, info.baseline);
     let total = custom.bands.len();
     let selected = custom.selected().min(total.saturating_sub(1));
     let inner_width = usize::from(inner.width);
     let mut lines = Vec::new();
-    let header = equalizer_header(
-        format!(
-            "{} bands · step {} dB · range {}..{}",
-            info.bands,
-            fmt_num(info.step),
-            fmt_num(info.min),
-            fmt_num(info.max)
-        ),
-        Some(format!(
-            "{} bands · {}..{} dB · step {}",
-            info.bands,
-            fmt_num(info.min),
-            fmt_num(info.max),
-            fmt_num(info.step)
-        )),
-        custom.is_dirty(),
-        inner_width,
-    );
-    lines.push(Line::from(Span::styled(header, theme.muted())));
-
-    if total == 0 {
-        lines.push(Line::from(Span::styled(
-            "No equalizer bands",
-            theme.muted(),
-        )));
-    } else {
-        let gain = custom.bands.get(selected).copied().unwrap_or(info.baseline);
-        let gain_text = if custom.is_editing() {
-            format!("[{}_]", custom.edit_buffer().unwrap_or(""))
-        } else {
-            format!("{gain:+.1} dB")
-        };
-        lines.push(Line::from(vec![
-            Span::styled("Band ", theme.muted()),
-            Span::styled(format!("{}/{}", selected + 1, total), theme.selected()),
-            Span::styled("  ", theme.muted()),
-            Span::styled(gain_text, theme.selected()),
-        ]));
-    }
-
-    let prompt = custom.profile_prompt();
-    let prompt_lines = prompt
-        .map(|prompt| profile_prompt_lines(prompt, inner_width, theme))
-        .unwrap_or_default();
-    let prompt_rows = prompt_lines.len();
-    let extra_rows = message_lines.len() + prompt_rows;
-    let metrics = EqChartMetrics::new(inner_width, total, info.min, info.max, info.baseline);
-    let label_rows = if total == 0 { 0 } else { metrics.label_rows() };
-    let fixed_lines = 2 + extra_rows;
-    let available_rows = usize::from(inner.height).saturating_sub(fixed_lines);
+    let step = fmt_num(info.step);
+    let range = format!("{}..{}", fmt_num(min), fmt_num(max));
+    let wide = format!("{} bands · step {step} dB · range {range}", info.bands);
+    let narrow = Some(format!("{} bands · {range} dB · step {step}", info.bands));
+    lines.push(styled_line!(equalizer_header(wide, narrow, custom.is_dirty(), inner_width) => theme.muted()));
+    let gain = custom.bands.get(selected).copied().unwrap_or(baseline);
+    push_if!(total == 0; lines; styled_line!("No equalizer bands" => theme.muted()));
+    push_if!(total > 0; lines; styled_line!["Band " => theme.muted(); format!("{}/{}", selected + 1, total) => theme.selected(); "  " => theme.muted(); if custom.is_editing() { format!("[{}_]", custom.edit_buffer().unwrap_or("")) } else { format!("{gain:+.1} dB") } => theme.selected()]);
+    let prompt_lines = prompt_lines(custom.profile_prompt(), inner_width, theme);
+    let extra_rows = message_lines.len() + prompt_lines.len();
+    let scale = EqScale { min, max, baseline };
+    let metrics = Metrics::new(inner_width, total, scale);
+    let label_rows = if total == 0 { 0 } else { label_rows!(metrics) };
+    let available_rows = usize::from(inner.height).saturating_sub(2 + extra_rows);
     let chart_rows = available_rows.saturating_sub(label_rows);
     lines.extend(prompt_lines);
-    if total > 0 {
-        if chart_rows >= 3 {
-            let (chart_lines, label_lines) = eq_chart_lines(
-                &custom.bands,
-                None,
-                selected,
-                EqScale {
-                    min: info.min,
-                    max: info.max,
-                    baseline: info.baseline,
-                },
-                inner_width,
-                chart_rows,
-                theme,
-            );
-            lines.extend(chart_lines);
-            lines.extend(label_lines);
-        } else if available_rows >= 1 {
-            let col_width = (inner_width.checked_div(total).unwrap_or(1)).clamp(1, 4);
-            let mut spans = Vec::new();
-            for index in 0..total {
-                let style = if index == selected {
-                    theme.selected()
-                } else {
-                    theme.band(index)
-                };
-                let label = center_eq_text(&(index + 1).to_string(), col_width);
-                spans.push(Span::styled(label, style));
-            }
-            lines.push(Line::from(spans));
-        }
+    if total > 0 && chart_rows >= 3 {
+        let (chart, labels) = call!(eq_chart_lines; &custom.bands; None; selected; scale; inner_width; chart_rows; theme);
+        lines.extend(chart.into_iter().chain(labels));
+    } else if total > 0 && available_rows >= 1 {
+        lines.push(band_row(total, selected, inner_width, theme));
     }
-
     lines.extend(message_lines.iter().cloned());
     lines
 }
-
 pub(super) fn parametric_equalizer_lines(
     inner: Rect,
     _editor: &DeviceEditor,
