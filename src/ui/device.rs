@@ -16,7 +16,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use std::borrow::Cow;
 
 macro_rules! match_map {
     ($value:expr; $($pat:pat $(if $guard:expr)? => $val:expr),+ $(,)?) => {
@@ -34,22 +33,6 @@ fn extend_styled(lines: &mut Vec<Line<'static>>, texts: Vec<String>, style: Styl
 }
 fn wrapped_lines(text: Option<&str>, width: usize) -> Vec<String> {
     match_map! { text; Some(text) => wrap_message(text, width), None => Vec::new() }
-}
-
-fn styled_span(text: impl Into<Cow<'static, str>>, style: Style) -> Span<'static> {
-    Span::styled(text, style)
-}
-fn styled_line(text: impl Into<Cow<'static, str>>, style: Style) -> Line<'static> {
-    Line::from(styled_span(text, style))
-}
-fn wrapped_rows(text: Option<&str>, width: usize) -> usize {
-    text.map_or(0, |text| wrap_message(text, width).len())
-}
-fn opens_subview(row: DeviceRow) -> bool {
-    matches!(row, DeviceRow::AncButtonModes | DeviceRow::Equalizer)
-}
-fn is_read_only(row: DeviceRow) -> bool {
-    matches!(row, DeviceRow::Mic | DeviceRow::MicAttached)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceListEntry {
@@ -176,89 +159,39 @@ pub(super) fn draw_device_modal(
     }
 }
 
-fn rgb(color: Rgb) -> Color {
-    Color::Rgb(color.r, color.g, color.b)
-}
-
-fn fg_bg(color: Rgb, contrast: Rgb) -> Style {
-    Style::default().fg(rgb(contrast)).bg(rgb(color))
-}
-
 fn swatch_cell_style(color: Rgb, selected: bool, theme: &Theme) -> Style {
     match_map! { (selected, theme.colors_enabled());
-        (true, true) => fg_bg(color, contrast_color(color)).add_modifier(theme.selected().add_modifier),
-        (true, false) => theme.selected(),
-        (false, true) => Style::default().fg(rgb(color)),
-        (false, false) => Style::default(),
-    }
+    (true, true) => { let c = contrast_color(color); Style::default().fg(Color::Rgb(c.r, c.g, c.b)).bg(Color::Rgb(color.r, color.g, color.b)).add_modifier(theme.selected().add_modifier) },
+    (true, false) => theme.selected(),
+    (false, true) => Style::default().fg(Color::Rgb(color.r, color.g, color.b)),
+    (false, false) => Style::default(), }
 }
-
-fn preview_swatch_span(color: Rgb, width: usize, theme: &Theme) -> Span<'static> {
-    let hex = format!("#{}", color.to_hex());
-    if theme.colors_enabled() {
-        let style = fg_bg(color, contrast_color(color));
-        styled_span(format!("{hex:^width$}"), style)
-    } else {
-        Span::raw(format!("[{hex}]"))
-    }
-}
-
 fn picker_preview_line(picker: &ColorPicker, width: usize, theme: &Theme) -> Line<'static> {
     let (prefix, swatch_color, spaced) = match_map! { picker.is_hex_mode();
-        true => (format!("Hex #[{}_]", picker.hex_buffer()), picker.hex_preview(), true),
-        false => ("Preview ".to_string(), Some(picker.highlighted_color()), false),
-    };
+    true => (format!("Hex #[{}_]", picker.hex_buffer()), picker.hex_preview(), true),
+    false => ("Preview ".to_string(), Some(picker.highlighted_color()), false), };
     let prefix_width = prefix.chars().count();
     let separator = usize::from(spaced && swatch_color.is_some());
     let swatch_width = match_map! { (swatch_color.is_some(), theme.colors_enabled());
-        (true, true) => width.saturating_sub(prefix_width + separator).min(18),
-        (true, false) => 9,
-        (false, _) => 0,
-    };
+    (true, true) => width.saturating_sub(prefix_width + separator).min(18),
+    (true, false) => 9,
+    (false, _) => 0, };
     let pad = width.saturating_sub(prefix_width + separator + swatch_width) / 2;
     let mut spans = Vec::new();
-    if pad > 0 {
-        spans.push(Span::raw(" ".repeat(pad)));
-    }
+    spans.extend((pad > 0).then_some(Span::raw(" ".repeat(pad))));
     spans.push(Span::raw(prefix));
-    if spaced && swatch_color.is_some() {
-        spans.push(Span::raw(" "));
-    }
-    if let Some(color) = swatch_color {
-        spans.push(preview_swatch_span(color, swatch_width, theme));
-    }
+    spans.extend((spaced && swatch_color.is_some()).then_some(Span::raw(" ")));
+    spans.extend(swatch_color.map(|color| {
+        let hex = format!("#{}", color.to_hex());
+        match_map! { theme.colors_enabled();
+            true => { let c = contrast_color(color); Span::styled(format!("{hex:^swatch_width$}"), Style::default().fg(Color::Rgb(c.r, c.g, c.b)).bg(Color::Rgb(color.r, color.g, color.b))) },
+            false => Span::raw(format!("[{hex}]")), }
+    }));
     Line::from(spans)
 }
-
-fn picker_grid_line(
-    row: usize,
-    layout: &ColorPickerLayout,
-    picker: &ColorPicker,
-    theme: &Theme,
-) -> Line<'static> {
-    let mut spans = Vec::new();
-    if layout.grid_pad > 0 {
-        spans.push(Span::raw(" ".repeat(usize::from(layout.grid_pad))));
-    }
-    let selected_row = row == picker.row();
-    let marker = match_map! { selected_row; true => styled_span("›", theme.selected()), false => Span::raw(" ") };
-    spans.push(marker);
-    for column in 0..PICKER_COLS {
-        let selected = selected_row && column == picker.col();
-        let glyph = if selected { "▓▓▓" } else { "███" };
-        let style = swatch_cell_style(palette_color(row, column), selected, theme);
-        spans.push(styled_span(glyph, style));
-        if column + 1 < PICKER_COLS {
-            spans.push(Span::raw(" "));
-        }
-    }
-    Line::from(spans)
-}
-
 fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, theme: &Theme) {
     let layout = ColorPickerLayout::new(area);
-    let modal = ModalFrame::from_rect(layout.modal, " Light color ", theme);
-    let inner = modal.render(f);
+    let inner = ModalFrame::from_rect(layout.modal, " Light color ", theme).render(f);
     debug_assert_eq!(inner, layout.inner);
     let inner_width = usize::from(layout.inner.width);
     let inner_height = usize::from(layout.inner.height);
@@ -270,7 +203,20 @@ fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, them
     for row in 0..PICKER_ROWS {
         let line_index = usize::from(layout.grid_row) + row;
         if line_index < inner_height {
-            lines[line_index] = picker_grid_line(row, &layout, picker, theme);
+            let mut spans = Vec::new();
+            let grid_pad = usize::from(layout.grid_pad);
+            spans.extend((grid_pad > 0).then_some(Span::raw(" ".repeat(grid_pad))));
+            let selected_row = row == picker.row();
+            let marker = match_map! { selected_row; true => Span::styled("›", theme.selected()), false => Span::raw(" ") };
+            spans.push(marker);
+            for column in 0..PICKER_COLS {
+                let selected = selected_row && column == picker.col();
+                let glyph = if selected { "▓▓▓" } else { "███" };
+                let style = swatch_cell_style(palette_color(row, column), selected, theme);
+                spans.push(Span::styled(glyph, style));
+                spans.extend((column + 1 < PICKER_COLS).then_some(Span::raw(" ")));
+            }
+            lines[line_index] = Line::from(spans);
         }
     }
     if let Some(error) = picker.error() {
@@ -279,10 +225,8 @@ fn draw_light_color_picker(f: &mut Frame, area: Rect, picker: &ColorPicker, them
             let text: String = error.chars().take(inner_width).collect();
             let pad = inner_width.saturating_sub(text.chars().count()) / 2;
             let mut spans = Vec::new();
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-            spans.push(styled_span(text, theme.error()));
+            spans.extend((pad > 0).then_some(Span::raw(" ".repeat(pad))));
+            spans.push(Span::styled(text, theme.error()));
             lines[error_row] = Line::from(spans);
         }
     }
@@ -299,66 +243,45 @@ fn draw_profile_overlay<F: Fn(&str, &EqProfile) -> bool>(
 ) {
     let entries = editor.device_profiles();
     let estimated_inner_width = usize::from(area.width.saturating_sub(4).min(60).saturating_sub(2));
-    let delete_text = overlay
-        .delete_confirm()
-        .map(|name| format!("Delete profile \"{name}\"?"));
-    let confirm_rows = wrapped_rows(delete_text.as_deref(), estimated_inner_width);
-    let message_rows = wrapped_rows(editor.message.as_deref(), estimated_inner_width);
+    let delete_text = match_map! { overlay.delete_confirm();
+    Some(name) => Some(format!("Delete profile \"{name}\"?")), None => None };
+    let confirm_rows = wrapped_lines(delete_text.as_deref(), estimated_inner_width).len();
+    let message_rows = wrapped_lines(editor.message.as_deref(), estimated_inner_width).len();
     let max_height = usize::from(area.height).max(3);
-    let desired_height = entries
-        .len()
-        .max(1)
-        .saturating_add(confirm_rows + message_rows)
-        .saturating_add(2)
-        .min(max_height) as u16;
+    let desired_height = match_map! {
+    entries.len().max(1).saturating_add(confirm_rows + message_rows).saturating_add(2).min(max_height);
+    height => height as u16 };
     let title = format!(" Saved profiles ({}) ", entries.len());
-    let modal = ModalFrame::new(area, 60, desired_height, title, theme);
-    let inner = modal.render(f);
+    let inner = ModalFrame::new(area, 60, desired_height, title, theme).render(f);
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
-
-    let confirm_lines: Vec<String> = delete_text
-        .as_deref()
-        .map(|text| wrap_message(text, inner_width))
-        .unwrap_or_default();
+    let confirm_lines = wrapped_lines(delete_text.as_deref(), inner_width);
     let list_reserve = 1usize.min(inner_height.saturating_sub(confirm_lines.len()));
     let message_budget = inner_height.saturating_sub(confirm_lines.len() + list_reserve);
-    let message_lines: Vec<String> = editor
-        .message
-        .iter()
-        .flat_map(|message| wrap_message(message, inner_width))
-        .take(message_budget)
-        .collect();
+    let wrapped = wrapped_lines(editor.message.as_deref(), inner_width);
+    let message_lines: Vec<String> = wrapped.into_iter().take(message_budget).collect();
     let list_height = inner_height.saturating_sub(confirm_lines.len() + message_lines.len());
-
     let mut lines = Vec::new();
-    if list_height > 0 {
-        if entries.is_empty() {
-            lines.push(styled_line("No saved profiles", theme.muted()));
-        } else {
-            let selected = overlay.selected().min(entries.len() - 1);
-            let scroll = ScrollWindow::new(entries.len(), selected, list_height);
-            let indicator_style = theme.muted();
-            lines.extend(scroll.up_indicator(indicator_style));
-            for (index, (name, profile)) in entries
-                .iter()
-                .enumerate()
-                .skip(scroll.start)
-                .take(scroll.end - scroll.start)
-            {
-                let is_compatible = compatible(name, profile);
-                let marker = if is_compatible { "  " } else { "! " };
-                let text = format!("{marker}{name} ({})", profile.summary());
-                let padded = fit_display_width(&text, inner_width);
-                let style = match_map! { (index == selected, is_compatible);
-                    (true, _) => theme.selected(),
-                    (false, true) => Style::default(),
-                    (false, false) => theme.read_only(),
-                };
-                lines.push(styled_line(padded, style));
-            }
-            lines.extend(scroll.down_indicator(indicator_style));
+    if list_height > 0 && entries.is_empty() {
+        lines.push(Line::from(Span::styled("No saved profiles", theme.muted())));
+    } else if list_height > 0 {
+        let selected = overlay.selected().min(entries.len() - 1);
+        let scroll = ScrollWindow::new(entries.len(), selected, list_height);
+        let indicator_style = theme.muted();
+        lines.extend(scroll.up_indicator(indicator_style));
+        let visible = &entries[scroll.start..scroll.end];
+        for (index, (name, profile)) in (scroll.start..scroll.end).zip(visible) {
+            let is_compatible = compatible(name, profile);
+            let marker = if is_compatible { "  " } else { "! " };
+            let text = format!("{marker}{name} ({})", profile.summary());
+            let padded = fit_display_width(&text, inner_width);
+            let style = match_map! { (index == selected, is_compatible);
+            (true, _) => theme.selected(),
+            (false, true) => Style::default(),
+            (false, false) => theme.read_only(), };
+            lines.push(Line::from(Span::styled(padded, style)));
         }
+        lines.extend(scroll.down_indicator(indicator_style));
     }
     extend_styled(&mut lines, confirm_lines, theme.warning());
     let overlay_message_style = message_style(editor.message.as_deref().unwrap_or_default(), theme);
@@ -377,67 +300,42 @@ fn device_list_lines(
     let inner_width = usize::from(inner.width);
     let list_height = usize::from(inner.height).saturating_sub(message_lines.len());
     let selected = editor.selected().min(rows.len().saturating_sub(1));
-    let selected_entry = entries
-        .iter()
-        .position(|entry| {
-            matches!(
-                entry,
-                DeviceListEntry::Row { index, .. } if *index == selected
-            )
-        })
-        .unwrap_or(0);
+    let selected_entry = match_map! { entries.iter().position(|e| matches!(e, Row { index, .. } if *index == selected));
+    Some(index) => index, None => 0, };
     let scroll = ScrollWindow::new(entries.len(), selected_entry, list_height);
     let (hidden_above, hidden_below) = hidden_control_rows(entries, scroll.start, scroll.end);
     let mut lines = Vec::new();
     let indicator_style = theme.muted();
     let heading_style = theme.heading();
-    if let Some(indicator) = scroll.up_indicator_for(hidden_above, indicator_style) {
-        lines.push(indicator);
-    }
-
+    lines.extend(scroll.up_indicator_for(hidden_above, indicator_style));
     if rows.is_empty() {
         lines.push(Line::from("No device controls available"));
     } else {
-        for entry in entries
-            .iter()
-            .skip(scroll.start)
-            .take(scroll.end - scroll.start)
-        {
+        for entry in &entries[scroll.start..scroll.end] {
             let (index, row) = match entry {
-                DeviceListEntry::Heading(heading) => {
+                Heading(heading) => {
                     lines.push(Line::from(Span::styled(*heading, heading_style)));
                     continue;
                 }
-                DeviceListEntry::Row { index, row } => (*index, *row),
+                Row { index, row } => (*index, *row),
             };
-            let line_style = if index == selected {
-                theme.selected()
-            } else if is_read_only(row) {
-                theme.read_only()
-            } else {
-                Style::default()
-            };
-            let suffix = if opens_subview(row) {
-                " ›"
-            } else if is_read_only(row) {
-                " (read-only)"
-            } else {
-                ""
-            };
+            let line_style = match_map! { (index == selected, row);
+            (true, _) => theme.selected(),
+            (false, DeviceRow::Mic | DeviceRow::MicAttached) => theme.read_only(),
+            (false, _) => Style::default(), };
+            let suffix = match_map! { row;
+            DeviceRow::AncButtonModes | DeviceRow::Equalizer => " ›",
+            DeviceRow::Mic | DeviceRow::MicAttached => " (read-only)",
+            _ => "", };
             let text = fit_row_text(row_text(editor, row), suffix, inner_width);
             let padded = format!("{text:<width$}", width = inner_width);
             lines.push(Line::from(Span::styled(padded, line_style)));
         }
     }
-
-    if let Some(indicator) = scroll.down_indicator_for(hidden_below, indicator_style) {
-        lines.push(indicator);
-    }
+    lines.extend(scroll.down_indicator_for(hidden_below, indicator_style));
     lines.extend(message_lines.iter().cloned());
     lines
 }
-
-/// Dynamic footer hints for the active device modal state.
 pub(super) fn footer_hints(editor: &DeviceEditor) -> Vec<FooterHint> {
     match_map! { editor.view();
         DeviceView::AncButtonModes(_) => hints![optional "↑/↓/Tab select", essential "Enter/Space toggle", essential "F2 save", essential "Esc cancel"],
