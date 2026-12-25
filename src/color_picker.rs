@@ -16,12 +16,7 @@ pub(crate) const PICKER_ROWS: usize = 5;
 /// Number of palette columns (eight hues / grayscale steps).
 pub(crate) const PICKER_COLS: usize = 8;
 
-const PICKER_MODAL_MAX_WIDTH: u16 = 60;
-const PICKER_MODAL_HEIGHT: u16 = 13;
-const PICKER_GLYPH_WIDTH: u16 = 3;
-const PICKER_GAP_WIDTH: u16 = 1;
-const PICKER_GRID_WIDTH: u16 =
-    1 + PICKER_COLS as u16 * PICKER_GLYPH_WIDTH + (PICKER_COLS as u16 - 1) * PICKER_GAP_WIDTH;
+const PICKER_GRID_WIDTH: u16 = PICKER_COLS as u16 * 4;
 
 #[rustfmt::skip]
 const GRAYSCALE: [Rgb; PICKER_COLS] = [
@@ -195,7 +190,6 @@ impl ColorPicker {
     }
 }
 
-/// Shared modal and grid geometry for rendering and pointer hit testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColorPickerLayout {
     pub(crate) modal: Rect,
@@ -207,72 +201,34 @@ pub(crate) struct ColorPickerLayout {
     pub(crate) grid_x: u16,
     pub(crate) grid_y: u16,
 }
-
 impl ColorPickerLayout {
-    pub(crate) fn new(area: Rect) -> Self {
-        let width = area.width.saturating_sub(4).min(PICKER_MODAL_MAX_WIDTH);
-        let height = PICKER_MODAL_HEIGHT.min(area.height);
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let y = area.y + area.height.saturating_sub(height) / 2;
-        let modal = Rect::new(x, y, width, height);
-        let inner = if width >= 2 && height >= 2 {
-            Rect::new(x + 1, y + 1, width - 2, height - 2)
-        } else {
-            Rect::new(x, y, 0, 0)
-        };
-        let extra_rows = inner.height.saturating_sub(7);
-        let top_padding = u16::from(extra_rows >= 2);
-        let preview_row = if inner.height == 0 { 0 } else { top_padding };
-        let mid_gap = u16::from(extra_rows >= 4);
-        let grid_row = preview_row.saturating_add(1).saturating_add(mid_gap);
-        let error_row = inner.height.saturating_sub(1);
-        let grid_pad = inner.width.saturating_sub(PICKER_GRID_WIDTH) / 2;
-        let grid_x = inner.x.saturating_add(grid_pad);
-        let grid_y = inner.y.saturating_add(grid_row);
-        Self {
-            modal,
-            inner,
-            preview_row,
-            grid_row,
-            error_row,
-            grid_pad,
-            grid_x,
-            grid_y,
+    impl_methods! {
+        pub(crate) fn new(area: Rect) -> Self {
+            let width = area.width.saturating_sub(4).min(60);
+            let height = 13.min(area.height);
+            let x = area.x + area.width.saturating_sub(width) / 2;
+            let y = area.y + area.height.saturating_sub(height) / 2;
+            let modal = Rect::new(x, y, width, height);
+            let b = u16::from(width >= 2 && height >= 2);
+            let inner = Rect::new(x + b, y + b, width.saturating_sub(2) * b, height.saturating_sub(2) * b);
+            let extra = inner.height.saturating_sub(7);
+            let preview_row = u16::from(extra >= 2);
+            let grid_row = preview_row + 1 + u16::from(extra >= 4);
+            let grid_pad = inner.width.saturating_sub(PICKER_GRID_WIDTH) / 2;
+            Self { modal, inner, preview_row, grid_row, error_row: inner.height.saturating_sub(1), grid_pad, grid_x: inner.x.saturating_add(grid_pad), grid_y: inner.y.saturating_add(grid_row) }
         }
-    }
-
-    /// Palette `(row, column)` under terminal cell `(column, row)`.
-    ///
-    /// Degenerate layouts with an empty inner area and pointers outside the
-    /// unwrapped inner rect are rejected before grid math.
-    pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
-        if self.inner.width == 0 || self.inner.height == 0 {
-            return None;
+        pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+            let inner = self.inner;
+            let fit = inner.width > 0 && inner.height > 0 && column >= inner.left() && column < inner.right() && row >= inner.top() && row < inner.bottom();
+            let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
+            let cells_start = self.grid_x.saturating_add(1);
+            let offset = column.checked_sub(cells_start)?;
+            let in_grid = row >= self.grid_y && row < grid_bottom && offset < PICKER_GRID_WIDTH.saturating_sub(1);
+            if !fit || !in_grid { return None; }
+            let grid_row = usize::from(row - self.grid_y);
+            let grid_col = (usize::from(offset) / 4).min(PICKER_COLS - 1);
+            Some((grid_row, grid_col))
         }
-        if column < self.inner.left()
-            || column >= self.inner.right()
-            || row < self.inner.top()
-            || row >= self.inner.bottom()
-        {
-            return None;
-        }
-        let grid_bottom = self.grid_y.saturating_add(PICKER_ROWS as u16);
-        if row < self.grid_y || row >= grid_bottom {
-            return None;
-        }
-        let cells_start = self.grid_x.saturating_add(1);
-        if column < cells_start {
-            return None;
-        }
-        let offset = column - cells_start;
-        let cells_width = PICKER_GRID_WIDTH.saturating_sub(1);
-        if offset >= cells_width {
-            return None;
-        }
-        let grid_row = usize::from(row - self.grid_y);
-        let column_step = PICKER_GLYPH_WIDTH + PICKER_GAP_WIDTH;
-        let grid_col = (usize::from(offset) / usize::from(column_step)).min(PICKER_COLS - 1);
-        Some((grid_row, grid_col))
     }
 }
 
