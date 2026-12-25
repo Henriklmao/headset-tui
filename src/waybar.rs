@@ -1,107 +1,56 @@
-//! Waybar JSON output.
-
 use crate::app::format_minutes;
 use crate::cli::Mode;
 use crate::headset::{BatteryState, HeadsetStatus};
 use serde_json::Value;
-
-/// Nerd Font headset glyph used as the Waybar icon.
 pub const ICON: &str = "󰋎";
-
-/// One Waybar `custom` module result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaybarOutput {
-    pub text: String,
-    pub class: String,
-    pub tooltip: Option<String>,
-}
-
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[rustfmt::skip]
+pub struct WaybarOutput { pub text: String, pub class: String, #[serde(skip_serializing_if = "Option::is_none")] pub tooltip: Option<String> }
 impl WaybarOutput {
-    /// Serialize into the JSON Waybar expects.
     pub fn to_json(&self) -> String {
-        let mut object = serde_json::Map::new();
-        object.insert("text".to_string(), Value::String(self.text.clone()));
-        object.insert("class".to_string(), Value::String(self.class.clone()));
-
-        if let Some(tooltip) = &self.tooltip {
-            object.insert("tooltip".to_string(), Value::String(tooltip.clone()));
-        }
-
-        Value::Object(object).to_string()
+        let value: Value = serde_json::to_value(self).expect("WaybarOutput serializes");
+        value.to_string()
     }
 }
-
-/// Output for a headset with a known battery state.
+macro_rules! helpers { ($($tt:tt)*) => { $($tt)* }; }
+macro_rules! extend_opt { ($lines:ident, $($value:expr => $map:expr),* $(,)?) => { $($lines.extend($value.map($map));)* }; }
+helpers! {
+    fn output(text: String, class: &str, tooltip: Option<String>) -> WaybarOutput { WaybarOutput { text, class: class.to_string(), tooltip } }
+    fn span(color: &str) -> String { format!("<span foreground=\"{color}\" font_weight=\"bold\">{ICON}</span>") }
+    fn state_meta(state: BatteryState) -> (&'static str, &'static str, &'static str) {
+        match state {
+            BatteryState::Charging => ("#0066ff", "headset-charging", "󰂄 Charging"),
+            BatteryState::Good => ("#90ee90", "headset-good", "󱊣"),
+            BatteryState::Medium => ("#ffff00", "headset-medium", "󱊢"),
+            BatteryState::Low => ("#ff0000", "headset-low", "󱊡"),
+            BatteryState::Unavailable => unreachable!("unavailable is handled before the tooltip"),
+        }
+    }
+}
 pub fn status_output(status: &HeadsetStatus) -> WaybarOutput {
     if status.battery_state == BatteryState::Unavailable {
-        return WaybarOutput {
-            text: String::new(),
-            class: "headset-unavailable".to_string(),
-            tooltip: None,
-        };
+        return output(String::new(), "headset-unavailable", None);
     }
-
-    let (color, class) = match status.battery_state {
-        BatteryState::Charging => ("#0066ff", "headset-charging"),
-        BatteryState::Good => ("#90ee90", "headset-good"),
-        BatteryState::Medium => ("#ffff00", "headset-medium"),
-        BatteryState::Low => ("#ff0000", "headset-low"),
-        BatteryState::Unavailable => unreachable!("handled above"),
-    };
-
-    WaybarOutput {
-        text: format!("<span foreground=\"{color}\" font_weight=\"bold\">{ICON}</span>"),
-        class: class.to_string(),
-        tooltip: Some(battery_tooltip(status)),
-    }
+    let (color, class, _) = state_meta(status.battery_state);
+    output(span(color), class, Some(battery_tooltip(status)))
 }
-
-/// Build the multiline tooltip: battery line first, then optional details.
-fn battery_tooltip(status: &HeadsetStatus) -> String {
-    let mut lines = vec![match status.battery_state {
-        BatteryState::Charging => "󰂄 Charging".to_string(),
-        BatteryState::Good => format!("󱊣 {}%", status.battery_level),
-        BatteryState::Medium => format!("󱊢 {}%", status.battery_level),
-        BatteryState::Low => format!("󱊡 {}%", status.battery_level),
-        BatteryState::Unavailable => unreachable!("unavailable is handled before the tooltip"),
+fn battery_tooltip(st: &HeadsetStatus) -> String {
+    let (_, _, glyph) = state_meta(st.battery_state);
+    let mut lines = vec![match st.battery_state {
+        BatteryState::Charging => glyph.to_string(),
+        _ => format!("{glyph} {}%", st.battery_level),
     }];
-
-    if !status.device_name.is_empty() {
-        lines.push(status.device_name.clone());
-    }
-
-    if let Some(minutes) = status.time_to_empty_min {
-        lines.push(format!("Remaining: {} left", format_minutes(minutes)));
-    }
-
-    if let Some(minutes) = status.time_to_full_min {
-        lines.push(format!("Full in: {}", format_minutes(minutes)));
-    }
-
-    if let Some(muted) = status.mic_muted {
-        lines.push(if muted {
-            "Mic: muted".to_string()
-        } else {
-            "Mic: unmuted".to_string()
-        });
-    }
-
+    lines.extend((!st.device_name.is_empty()).then(|| st.device_name.clone()));
+    extend_opt!(lines,
+        st.time_to_empty_min => |m| format!("Remaining: {} left", format_minutes(m)),
+        st.time_to_full_min => |m| format!("Full in: {}", format_minutes(m)),
+        st.mic_muted => |m| format!("Mic: {}", if m { "muted" } else { "unmuted" }),
+    );
     lines.join("\n")
 }
-
-/// Output shown when no headset (or, in test mode, no mock device) is available.
 pub fn error_output(mode: Mode) -> WaybarOutput {
-    let tooltip = if mode.is_test() {
-        "Test device not available"
-    } else {
-        "Headset not found"
-    };
-
-    WaybarOutput {
-        text: format!("<span foreground=\"#ff0000\" font_weight=\"bold\">{ICON}</span>"),
-        class: "headset-error".to_string(),
-        tooltip: Some(tooltip.to_string()),
-    }
+    let tooltip = ["Headset not found", "Test device not available"][mode.is_test() as usize];
+    output(span("#ff0000"), "headset-error", Some(tooltip.to_string()))
 }
 
 #[cfg(test)]
