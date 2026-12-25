@@ -142,12 +142,10 @@ impl ProfilePrompt {
                 _ => Ok(ProfilePromptOutcome::Continue),
             },
             Self::ConfirmOverwrite { name } => match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     Ok(ProfilePromptOutcome::Save(name.clone()))
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    Ok(ProfilePromptOutcome::Cancel)
-                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => Ok(ProfilePromptOutcome::Cancel),
                 _ => Ok(ProfilePromptOutcome::Continue),
             },
         }
@@ -184,11 +182,11 @@ impl ProfileOverlay {
     }
 
     fn clamp(&mut self, total: usize) {
-        if total == 0 {
-            self.selected = 0;
+        self.selected = if total == 0 {
+            0
         } else {
-            self.selected = self.selected.min(total - 1);
-        }
+            self.selected.min(total - 1)
+        };
     }
 
     fn handle_key(&mut self, code: KeyCode, names: &[String]) -> ProfileOverlayAction {
@@ -196,41 +194,34 @@ impl ProfileOverlay {
         self.clamp(total);
         if let Some(name) = self.delete_confirm.clone() {
             return match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     self.delete_confirm = None;
                     ProfileOverlayAction::Delete(name)
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     self.delete_confirm = None;
                     ProfileOverlayAction::Continue
                 }
                 _ => ProfileOverlayAction::Continue,
             };
         }
-
         match code {
             KeyCode::Up | KeyCode::BackTab => {
-                if total > 0 {
-                    self.selected = (self.selected.min(total - 1) + total - 1) % total;
-                }
+                navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t);
                 ProfileOverlayAction::Continue
             }
             KeyCode::Down | KeyCode::Tab => {
-                if total > 0 {
-                    self.selected = (self.selected.min(total - 1) + 1) % total;
-                }
+                navigate_index(&mut self.selected, total, |c, t| (c + 1) % t);
                 ProfileOverlayAction::Continue
             }
             KeyCode::PageUp => {
-                if total > 0 {
-                    self.selected = self.selected.min(total - 1).saturating_sub(PAGE_STEP);
-                }
+                navigate_index(&mut self.selected, total, |c, _| {
+                    c.saturating_sub(PAGE_STEP)
+                });
                 ProfileOverlayAction::Continue
             }
             KeyCode::PageDown => {
-                if total > 0 {
-                    self.selected = (self.selected.min(total - 1) + PAGE_STEP).min(total - 1);
-                }
+                navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1));
                 ProfileOverlayAction::Continue
             }
             KeyCode::Home => {
@@ -513,11 +504,7 @@ impl CustomEqEditor {
             self.bands = bands;
             self.push_history(snapshot);
         }
-        if self.bands.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = self.selected.min(self.bands.len() - 1);
-        }
+        self.selected = self.selected.min(self.bands.len().saturating_sub(1));
     }
 
     pub fn selected(&self) -> usize {
@@ -544,17 +531,24 @@ impl CustomEqEditor {
         self.history.push(snapshot);
     }
 
+    fn set_band(&mut self, index: usize, value: f64) {
+        let Some(current) = self.bands.get(index).copied() else {
+            return;
+        };
+        if current == value {
+            return;
+        }
+        let snapshot = self.bands.clone();
+        self.bands[index] = value;
+        self.push_history(snapshot);
+    }
+
     fn adjust_selected(&mut self, steps: f64) {
         let Some(value) = self.bands.get(self.selected).copied() else {
             return;
         };
         let next = self.info.snap_gain(value + steps * self.info.step);
-        if next == value {
-            return;
-        }
-        let snapshot = self.bands.clone();
-        self.bands[self.selected] = next;
-        self.push_history(snapshot);
+        self.set_band(self.selected, next);
     }
 
     fn start_input(&mut self) {
@@ -587,30 +581,13 @@ impl CustomEqEditor {
         let value = input.value.parse("Gain")?;
         let band_index = input.band;
         self.input = None;
-        let Some(current) = self.bands.get(band_index).copied() else {
-            return Ok(());
-        };
-        let next = self.info.snap_gain(value);
-        if next == current {
-            return Ok(());
-        }
-        let snapshot = self.bands.clone();
-        self.bands[band_index] = next;
-        self.push_history(snapshot);
+        self.set_band(band_index, self.info.snap_gain(value));
         Ok(())
     }
 
     fn reset_selected(&mut self) {
         let baseline = self.info.clamp_gain(self.info.baseline);
-        let Some(value) = self.bands.get(self.selected).copied() else {
-            return;
-        };
-        if value == baseline {
-            return;
-        }
-        let snapshot = self.bands.clone();
-        self.bands[self.selected] = baseline;
-        self.push_history(snapshot);
+        self.set_band(self.selected, baseline);
     }
 
     fn reset_all(&mut self) {
@@ -628,11 +605,7 @@ impl CustomEqEditor {
             return false;
         };
         self.bands = snapshot;
-        if self.bands.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = self.selected.min(self.bands.len() - 1);
-        }
+        self.selected = self.selected.min(self.bands.len().saturating_sub(1));
         true
     }
 }
@@ -805,11 +778,7 @@ impl ParametricEditor {
             self.bands = bands;
             self.push_history(snapshot);
         }
-        if self.bands.is_empty() {
-            self.selected_band = 0;
-        } else {
-            self.selected_band = self.selected_band.min(self.bands.len() - 1);
-        }
+        self.selected_band = self.selected_band.min(self.bands.len().saturating_sub(1));
     }
 
     pub fn selected_band(&self) -> usize {
@@ -840,11 +809,9 @@ impl ParametricEditor {
             return false;
         };
         self.bands = snapshot.bands;
-        if self.bands.is_empty() {
-            self.selected_band = 0;
-        } else {
-            self.selected_band = snapshot.selected_band.min(self.bands.len() - 1);
-        }
+        self.selected_band = snapshot
+            .selected_band
+            .min(self.bands.len().saturating_sub(1));
         true
     }
 
@@ -924,9 +891,6 @@ impl ParametricEditor {
     }
 
     fn cycle_selected_kind(&mut self) {
-        if self.selected_band >= self.bands.len() {
-            return;
-        }
         let before = self.snapshot();
         if let Some(band) = self.bands.get_mut(self.selected_band) {
             band.kind = band.kind.next();
@@ -1010,20 +974,12 @@ impl ParametricEditor {
                 "Parametric EQ supports at most {MAX_PARAMETRIC_BANDS} bands"
             ));
         }
-        let selected = if self.bands.is_empty() {
-            0
-        } else {
-            self.selected_band.min(self.bands.len() - 1)
-        };
+        let selected = self.selected_band.min(self.bands.len().saturating_sub(1));
         let frequency = new_band_frequency(&self.bands, selected);
         let mut band = default_parametric_band(self.info.as_ref());
         band.freq = frequency;
         let snapshot = self.snapshot();
-        let insert_at = if self.bands.is_empty() {
-            0
-        } else {
-            selected + 1
-        };
+        let insert_at = self.bands.len().min(selected + 1);
         self.bands.insert(insert_at, band);
         self.selected_band = insert_at;
         self.push_history(snapshot);
@@ -1037,11 +993,7 @@ impl ParametricEditor {
         let snapshot = self.snapshot();
         let selected = self.selected_band.min(self.bands.len() - 1);
         self.bands.remove(selected);
-        self.selected_band = if selected >= self.bands.len() {
-            self.bands.len() - 1
-        } else {
-            selected
-        };
+        self.selected_band = selected.min(self.bands.len() - 1);
         self.push_history(snapshot);
         None
     }
@@ -1093,6 +1045,70 @@ impl Default for ProfileContext {
             writable: true,
         }
     }
+}
+
+macro_rules! profile_prompt_key {
+    ($self:ident, $editor:ident, $code:ident, $save:ident) => {{
+        let outcome = {
+            let Some(prompt) = $editor.profile_prompt.as_mut() else {
+                return;
+            };
+            prompt.handle_key($code, |name| $self.profile_exists(name))
+        };
+        match outcome {
+            Ok(ProfilePromptOutcome::Continue) => $self.message = None,
+            Ok(ProfilePromptOutcome::Cancel) => {
+                $editor.profile_prompt = None;
+                $self.message = None;
+            }
+            Ok(ProfilePromptOutcome::Save(name)) => {
+                $editor.profile_prompt = None;
+                $self.$save($editor, &name);
+            }
+            Err(error) => $self.message = Some(error),
+        }
+    }};
+}
+
+macro_rules! profile_overlay_key {
+    ($self:ident, $editor:ident, $code:ident, $validate:path, $info:expr) => {{
+        let names = $self.profile_names();
+        let action = match $editor.profile_overlay.as_mut() {
+            Some(overlay) => overlay.handle_key($code, &names),
+            None => return,
+        };
+        match action {
+            ProfileOverlayAction::Continue => $self.message = None,
+            ProfileOverlayAction::Close => {
+                $editor.profile_overlay = None;
+                $self.message = None;
+            }
+            ProfileOverlayAction::Load(name) => {
+                let Some(profile) = $self
+                    .profile_context
+                    .profiles
+                    .get(&$self.profile_context.device_key, &name)
+                    .cloned()
+                else {
+                    return;
+                };
+                match $validate(&name, &profile, $info) {
+                    Ok(bands) => {
+                        $editor.load_profile(bands);
+                        $editor.profile_overlay = None;
+                        $self.message = Some(format!("Loaded profile \"{name}\""));
+                    }
+                    Err(error) => $self.message = Some(error),
+                }
+            }
+            ProfileOverlayAction::Delete(name) => {
+                $self.delete_profile(&name);
+                if let Some(overlay) = $editor.profile_overlay.as_mut() {
+                    overlay.clamp($self.profile_count());
+                }
+            }
+        }
+    }};
 }
 
 /// State of the device controls modal.
@@ -1369,24 +1385,7 @@ impl DeviceEditor {
     }
 
     fn handle_custom_profile_prompt_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
-        let outcome = {
-            let Some(prompt) = editor.profile_prompt.as_mut() else {
-                return;
-            };
-            prompt.handle_key(code, |name| self.profile_exists(name))
-        };
-        match outcome {
-            Ok(ProfilePromptOutcome::Continue) => self.message = None,
-            Ok(ProfilePromptOutcome::Cancel) => {
-                editor.profile_prompt = None;
-                self.message = None;
-            }
-            Ok(ProfilePromptOutcome::Save(name)) => {
-                editor.profile_prompt = None;
-                self.save_custom_profile(editor, &name);
-            }
-            Err(error) => self.message = Some(error),
-        }
+        profile_prompt_key!(self, editor, code, save_custom_profile);
     }
 
     fn handle_parametric_profile_prompt_key(
@@ -1394,63 +1393,11 @@ impl DeviceEditor {
         editor: &mut ParametricEditor,
         code: KeyCode,
     ) {
-        let outcome = {
-            let Some(prompt) = editor.profile_prompt.as_mut() else {
-                return;
-            };
-            prompt.handle_key(code, |name| self.profile_exists(name))
-        };
-        match outcome {
-            Ok(ProfilePromptOutcome::Continue) => self.message = None,
-            Ok(ProfilePromptOutcome::Cancel) => {
-                editor.profile_prompt = None;
-                self.message = None;
-            }
-            Ok(ProfilePromptOutcome::Save(name)) => {
-                editor.profile_prompt = None;
-                self.save_parametric_profile(editor, &name);
-            }
-            Err(error) => self.message = Some(error),
-        }
+        profile_prompt_key!(self, editor, code, save_parametric_profile);
     }
 
     fn handle_custom_profile_overlay_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
-        let names = self.profile_names();
-        let action = match editor.profile_overlay.as_mut() {
-            Some(overlay) => overlay.handle_key(code, &names),
-            None => return,
-        };
-        match action {
-            ProfileOverlayAction::Continue => self.message = None,
-            ProfileOverlayAction::Close => {
-                editor.profile_overlay = None;
-                self.message = None;
-            }
-            ProfileOverlayAction::Load(name) => {
-                let Some(profile) = self
-                    .profile_context
-                    .profiles
-                    .get(&self.profile_context.device_key, &name)
-                    .cloned()
-                else {
-                    return;
-                };
-                match validate_custom_profile(&name, &profile, &editor.info) {
-                    Ok(bands) => {
-                        editor.load_profile(bands);
-                        editor.profile_overlay = None;
-                        self.message = Some(format!("Loaded profile \"{name}\""));
-                    }
-                    Err(error) => self.message = Some(error),
-                }
-            }
-            ProfileOverlayAction::Delete(name) => {
-                self.delete_profile(&name);
-                if let Some(overlay) = editor.profile_overlay.as_mut() {
-                    overlay.clamp(self.profile_count());
-                }
-            }
-        }
+        profile_overlay_key!(self, editor, code, validate_custom_profile, &editor.info);
     }
 
     fn handle_parametric_profile_overlay_key(
@@ -1458,42 +1405,13 @@ impl DeviceEditor {
         editor: &mut ParametricEditor,
         code: KeyCode,
     ) {
-        let names = self.profile_names();
-        let action = match editor.profile_overlay.as_mut() {
-            Some(overlay) => overlay.handle_key(code, &names),
-            None => return,
-        };
-        match action {
-            ProfileOverlayAction::Continue => self.message = None,
-            ProfileOverlayAction::Close => {
-                editor.profile_overlay = None;
-                self.message = None;
-            }
-            ProfileOverlayAction::Load(name) => {
-                let Some(profile) = self
-                    .profile_context
-                    .profiles
-                    .get(&self.profile_context.device_key, &name)
-                    .cloned()
-                else {
-                    return;
-                };
-                match validate_parametric_profile(&name, &profile, editor.info.as_ref()) {
-                    Ok(bands) => {
-                        editor.load_profile(bands);
-                        editor.profile_overlay = None;
-                        self.message = Some(format!("Loaded profile \"{name}\""));
-                    }
-                    Err(error) => self.message = Some(error),
-                }
-            }
-            ProfileOverlayAction::Delete(name) => {
-                self.delete_profile(&name);
-                if let Some(overlay) = editor.profile_overlay.as_mut() {
-                    overlay.clamp(self.profile_count());
-                }
-            }
-        }
+        profile_overlay_key!(
+            self,
+            editor,
+            code,
+            validate_parametric_profile,
+            editor.info.as_ref()
+        );
     }
 
     /// Currently active subview.
