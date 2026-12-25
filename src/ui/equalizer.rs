@@ -16,15 +16,19 @@ macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHi
 macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
 macro_rules! call { ($f:ident; $($arg:expr);*) => { $f($($arg),*) }; }
 macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
+macro_rules! push_if { ($($cond:expr; $target:expr; $value:expr);+ $(;)?) => { $(if $cond { $target.push($value); })+ }; }
+macro_rules! struct_fields { ($name:ident; $($f:ident: $t:ty);+ $(;)?) => { #[derive(Debug, Clone, Copy)] struct $name { $($f: $t),+ } }; }
 
-fn format_eq_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_string()
-    } else {
-        value.to_string()
-    }
+fn fmt_num(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_string()
 }
-
+fn fits(text: &str, width: usize) -> bool {
+    text.chars().count() <= width
+}
+fn spaces(count: usize) -> String {
+    " ".repeat(count)
+}
 const EQ_FREQUENCY_MIN: f64 = 20.0;
 const EQ_FREQUENCY_MAX: f64 = 20_000.0;
 /// Minimum inner modal width (columns) for the Braille frequency response
@@ -47,29 +51,16 @@ fn profile_prompt_lines(prompt: &ProfilePrompt, width: usize, theme: &Theme) -> 
         .collect()
 }
 
-/// Add the modified marker to an editor header, preferring `modified` when
-/// it fits and falling back to a `*` suffix on narrow terminals.
-fn equalizer_header(wide: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
-    let mut text = if wide.chars().count() > width {
-        narrow.unwrap_or(wide)
-    } else {
-        wide
-    };
-    if dirty {
-        let with_word = format!("{text} · modified");
-        if with_word.chars().count() <= width {
-            text = with_word;
-        } else if format!("{text} *").chars().count() <= width {
-            text = format!("{text} *");
-        } else {
-            let suffix = " *";
-            let budget = width.saturating_sub(suffix.chars().count());
-            text = format!("{}{suffix}", text.chars().take(budget).collect::<String>());
-        }
+fn equalizer_header(mut text: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
+    if !fits(&text, width) {
+        text = narrow.unwrap_or(text);
     }
-    text
+    skip_if!(!dirty => return text);
+    let budget = width.saturating_sub(2);
+    let short = format!("{} *", text.chars().take(budget).collect::<String>());
+    let mut candidates = [format!("{text} · modified"), format!("{text} *")].into_iter();
+    candidates.find(|c| fits(c, width)).unwrap_or(short)
 }
-
 /// Palette slot used for each parametric field, keeping field focus colors
 /// aligned with the semantic band palette.
 fn parametric_field_index(field: ParametricField) -> usize {
@@ -96,7 +87,7 @@ impl EqChartMetrics {
     fn new(inner_width: usize, total: usize, min: f64, max: f64, baseline: f64) -> Self {
         let axis_label_width = [min, max, baseline]
             .iter()
-            .map(|value| format_eq_number(*value).chars().count())
+            .map(|value| fmt_num(*value).chars().count())
             .max()
             .unwrap_or(1)
             .max(3);
@@ -137,66 +128,32 @@ impl EqChartMetrics {
 
 fn center_eq_text(text: &str, width: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() >= width {
-        return chars[..width].iter().collect();
-    }
+    skip_if!(chars.len() >= width => return chars[..width].iter().collect());
     let left = (width - chars.len()) / 2;
     let right = width - chars.len() - left;
-    format!("{}{}{}", " ".repeat(left), text, " ".repeat(right))
+    format!("{}{text}{}", spaces(left), spaces(right))
 }
-
 fn eq_value_row(value: f64, min: f64, max: f64, rows: usize) -> usize {
-    if rows <= 1 || max <= min {
-        return 0;
-    }
+    skip_if!(rows <= 1 || max <= min => return 0);
     let ratio = ((max - value) / (max - min)).clamp(0.0, 1.0);
     (ratio * (rows - 1) as f64).round() as usize
 }
-
-/// Format a parametric band frequency so it fits `width` terminal columns.
-///
-/// Exact `Hz` is preferred; larger values fall back to an exact `kHz`
-/// representation and `None` when even that does not fit.
 pub(super) fn format_eq_frequency(freq: u16, width: usize) -> Option<String> {
     let exact = format!("{freq}Hz");
-    if exact.chars().count() <= width {
-        return Some(exact);
-    }
-    if freq < 1000 {
-        return None;
-    }
-
-    let mut candidates = Vec::new();
-    if freq.is_multiple_of(1000) {
-        candidates.push(format!("{}kHz", freq / 1000));
-    }
+    skip_if!(fits(&exact, width) => return Some(exact));
+    skip_if!(freq < 1000 => return None);
+    let mut cands = Vec::new();
+    push_if!(freq.is_multiple_of(1000); cands; format!("{}kHz", freq / 1000));
     let khz = f64::from(freq) / 1000.0;
     for precision in [1usize, 2] {
         let rounded = format!("{khz:.precision$}");
-        let Ok(parsed) = rounded.parse::<f64>() else {
-            continue;
-        };
-        if (parsed * 1000.0 - f64::from(freq)).abs() >= 0.5 {
-            continue;
-        }
-        let trimmed = rounded
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string();
-        candidates.push(format!("{trimmed}kHz"));
+        let parsed = rounded.parse::<f64>();
+        let close = parsed.is_ok_and(|p| (p * 1000.0 - f64::from(freq)).abs() < 0.5);
+        push_if!(close; cands; format!("{}kHz", rounded.trim_end_matches('0').trim_end_matches('.')));
     }
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.chars().count() <= width)
+    cands.into_iter().find(|c| fits(c, width))
 }
-
-#[derive(Debug, Clone, Copy)]
-struct EqScale {
-    min: f64,
-    max: f64,
-    baseline: f64,
-}
-
+struct_fields!(EqScale; min: f64; max: f64; baseline: f64);
 /// Render the vertical side-by-side equalizer band chart and its label rows.
 ///
 /// `freqs` is optional; the custom equalizer has no reported band frequencies,
@@ -224,11 +181,11 @@ fn eq_chart_lines(
         let mut spans: Vec<Span<'static>> = Vec::new();
         if metrics.with_axis {
             let label = if row == 0 {
-                format_eq_number(max)
+                fmt_num(max)
             } else if row == rows - 1 {
-                format_eq_number(min)
+                fmt_num(min)
             } else if row == baseline_row {
-                format_eq_number(baseline)
+                fmt_num(baseline)
             } else {
                 String::new()
             };
@@ -330,7 +287,7 @@ fn eq_chart_lines(
 fn response_axis_label_width(min: f64, max: f64, baseline: f64) -> usize {
     [min, max, baseline]
         .iter()
-        .map(|value| format_eq_number(*value).chars().count())
+        .map(|value| fmt_num(*value).chars().count())
         .max()
         .unwrap_or(1)
         .max(3)
@@ -487,11 +444,11 @@ fn response_chart_lines(
         .unwrap_or_else(|| eq_value_row(baseline, min, max, rows));
     for (row, row_bits) in bits.iter().enumerate() {
         let label = if row == 0 {
-            format_eq_number(max)
+            fmt_num(max)
         } else if row == rows - 1 {
-            format_eq_number(min)
+            fmt_num(min)
         } else if row == baseline_row {
-            format_eq_number(baseline)
+            fmt_num(baseline)
         } else {
             String::new()
         };
@@ -693,16 +650,16 @@ pub(super) fn custom_equalizer_lines(
         format!(
             "{} bands · step {} dB · range {}..{}",
             info.bands,
-            format_eq_number(info.step),
-            format_eq_number(info.min),
-            format_eq_number(info.max)
+            fmt_num(info.step),
+            fmt_num(info.min),
+            fmt_num(info.max)
         ),
         Some(format!(
             "{} bands · {}..{} dB · step {}",
             info.bands,
-            format_eq_number(info.min),
-            format_eq_number(info.max),
-            format_eq_number(info.step)
+            fmt_num(info.min),
+            fmt_num(info.max),
+            fmt_num(info.step)
         )),
         custom.is_dirty(),
         inner_width,
@@ -803,8 +760,8 @@ pub(super) fn parametric_equalizer_lines(
         format!(
             "{} bands · gain {}..{} dB",
             total,
-            format_eq_number(min),
-            format_eq_number(max)
+            fmt_num(min),
+            fmt_num(max)
         ),
         None,
         param.is_dirty(),
