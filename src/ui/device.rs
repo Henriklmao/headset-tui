@@ -27,6 +27,10 @@ macro_rules! match_map {
     };
 }
 
+macro_rules! hints {
+    ($($kind:ident $text:expr),* $(,)?) => { vec![$(FooterHint::$kind($text)),*] };
+}
+
 fn styled_span(text: impl Into<Cow<'static, str>>, style: Style) -> Span<'static> {
     Span::styled(text, style)
 }
@@ -505,13 +509,8 @@ fn device_list_lines(
 
 /// Dynamic footer hints for the active device modal state.
 pub(super) fn footer_hints(editor: &DeviceEditor) -> Vec<FooterHint> {
-    match editor.view() {
-        DeviceView::AncButtonModes(_) => vec![
-            FooterHint::optional("↑/↓/Tab select"),
-            FooterHint::essential("Enter/Space toggle"),
-            FooterHint::essential("F2 save"),
-            FooterHint::essential("Esc cancel"),
-        ],
+    match_map! { editor.view();
+        DeviceView::AncButtonModes(_) => hints![optional "↑/↓/Tab select", essential "Enter/Space toggle", essential "F2 save", essential "Esc cancel"],
         DeviceView::EqualizerHub(_) => super::equalizer::hub_footer_hints(),
         DeviceView::EqualizerCurve(custom) => super::equalizer::custom_footer_hints(custom),
         DeviceView::Parametric(param) => super::equalizer::parametric_footer_hints(param),
@@ -520,55 +519,28 @@ pub(super) fn footer_hints(editor: &DeviceEditor) -> Vec<FooterHint> {
                 return light_color_picker_footer_hints(picker);
             }
             if let Some(row) = editor.numeric_edit_row() {
-                let (label, range) = match row {
+                let (label, range) = match_map! { row;
                     DeviceRow::Volume => ("Volume edit", "digits 0-128"),
                     DeviceRow::MicVolume => ("Mic volume edit", "digits 0-128"),
                     DeviceRow::InactiveTime => ("Inactive time edit", "digits 0-90"),
                     DeviceRow::BtCallVolume => ("BT call volume edit", "digits 0-100"),
                     _ => return Vec::new(),
                 };
-                return vec![
-                    FooterHint::essential(label),
-                    FooterHint::optional(range),
-                    FooterHint::essential("Enter confirm"),
-                    FooterHint::essential("Esc cancel edit"),
-                ];
+                return hints![essential label, optional range, essential "Enter confirm", essential "Esc cancel edit"];
             }
-            let context = editor
-                .selected_row()
-                .map(row_action_hint)
-                .unwrap_or("No controls available");
-            vec![
-                FooterHint::essential(context),
-                FooterHint::optional("↑/↓/Tab select"),
-                FooterHint::optional("PgUp/PgDn page"),
-                FooterHint::essential("Esc close"),
-            ]
-        }
+            let context = match_map! { editor.selected_row(); Some(row) => row_action_hint(row), None => "No controls available" };
+            hints![essential context, optional "↑/↓/Tab select", optional "PgUp/PgDn page", essential "Esc close"]
+        },
     }
 }
 
 fn light_color_picker_footer_hints(picker: &ColorPicker) -> Vec<FooterHint> {
-    if picker.is_hex_mode() {
-        let enter = if picker.error().is_some() {
-            "Enter retry"
-        } else {
-            "Enter apply"
-        };
-        vec![
-            FooterHint::optional("Hex #RRGGBB"),
-            FooterHint::essential(enter),
-            FooterHint::essential("Tab grid"),
-            FooterHint::essential("Esc cancel"),
-        ]
-    } else {
-        vec![
-            FooterHint::optional("←→↑↓ select"),
-            FooterHint::essential("Enter/Space apply"),
-            FooterHint::essential("Tab hex"),
-            FooterHint::essential("Esc cancel"),
-            FooterHint::optional("mouse click"),
-        ]
+    match_map! { picker.is_hex_mode();
+        true => {
+            let enter = match_map! { picker.error().is_some(); true => "Enter retry", false => "Enter apply" };
+            hints![optional "Hex #RRGGBB", essential enter, essential "Tab grid", essential "Esc cancel"]
+        },
+        false => hints![optional "←→↑↓ select", essential "Enter/Space apply", essential "Tab hex", essential "Esc cancel", optional "mouse click"],
     }
 }
 
