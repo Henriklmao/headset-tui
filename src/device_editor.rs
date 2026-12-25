@@ -71,6 +71,14 @@ fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
     )
 }
 
+fn navigate_index(selected: &mut usize, total: usize, step: impl FnOnce(usize, usize) -> usize) {
+    *selected = if total == 0 {
+        0
+    } else {
+        step((*selected).min(total - 1), total)
+    };
+}
+
 /// Inline prompt used while saving an equalizer profile with `F5`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProfilePrompt {
@@ -370,21 +378,20 @@ impl ButtonModesEditor {
     }
 
     pub fn is_checked(&self, index: usize) -> bool {
-        match index {
-            0 => self.modes.off,
-            1 => self.modes.anc,
-            2 => self.modes.ambient,
-            _ => false,
-        }
+        [self.modes.off, self.modes.anc, self.modes.ambient]
+            .get(index)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn toggle_selected(&mut self) {
-        match self.selected {
-            0 => self.modes.off = !self.modes.off,
-            1 => self.modes.anc = !self.modes.anc,
-            2 => self.modes.ambient = !self.modes.ambient,
-            _ => {}
-        }
+        let slot = match self.selected {
+            0 => &mut self.modes.off,
+            1 => &mut self.modes.anc,
+            2 => &mut self.modes.ambient,
+            _ => return,
+        };
+        *slot = !*slot;
     }
 
     fn next(&mut self, total: usize) {
@@ -434,43 +441,23 @@ impl EqualizerHub {
     }
 
     fn next(&mut self) {
-        let total = self.modes.len();
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + 1) % total;
+        navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + 1) % t);
     }
 
     fn previous(&mut self) {
-        let total = self.modes.len();
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + total - 1) % total;
+        navigate_index(&mut self.selected, self.modes.len(), |c, t| (c + t - 1) % t);
     }
 
     fn page_down(&mut self) {
-        let total = self.modes.len();
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + PAGE_STEP).min(total - 1);
+        navigate_index(&mut self.selected, self.modes.len(), |c, t| {
+            (c + PAGE_STEP).min(t - 1)
+        });
     }
 
     fn page_up(&mut self) {
-        let total = self.modes.len();
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = current.saturating_sub(PAGE_STEP);
+        navigate_index(&mut self.selected, self.modes.len(), |c, _| {
+            c.saturating_sub(PAGE_STEP)
+        });
     }
 }
 
@@ -878,22 +865,15 @@ impl ParametricEditor {
     }
 
     fn next_band(&mut self) {
-        let total = self.bands.len();
-        if total == 0 {
-            self.selected_band = 0;
-            return;
-        }
-        self.selected_band = (self.selected_band.min(total - 1) + 1) % total;
+        navigate_index(&mut self.selected_band, self.bands.len(), |c, t| {
+            (c + 1) % t
+        });
     }
 
     fn previous_band(&mut self) {
-        let total = self.bands.len();
-        if total == 0 {
-            self.selected_band = 0;
-            return;
-        }
-        let current = self.selected_band.min(total - 1);
-        self.selected_band = (current + total - 1) % total;
+        navigate_index(&mut self.selected_band, self.bands.len(), |c, t| {
+            (c + t - 1) % t
+        });
     }
 
     fn next_field(&mut self) {
@@ -1545,86 +1525,32 @@ impl DeviceEditor {
     /// row, so unsupported devices yield an empty list.
     pub fn rows(&self) -> Vec<DeviceRow> {
         let mut rows = Vec::new();
-
-        if self.has_capability("lights") {
-            rows.push(DeviceRow::Lights);
+        macro_rules! push_rows {
+            ($($cond:expr => $row:expr),* $(,)?) => {
+                $( if $cond { rows.push($row); } )*
+            };
         }
-
-        if self.has_capability("light color") {
-            rows.push(DeviceRow::LightColor);
+        push_rows! {
+            self.has_capability("lights") => DeviceRow::Lights,
+            self.has_capability("light color") => DeviceRow::LightColor,
+            self.has_capability("notification sound") => DeviceRow::NotificationSound,
+            self.has_capability("voice prompts") => DeviceRow::VoicePrompts,
+            self.has_capability("headset volume") || self.volume_reported.is_some() => DeviceRow::Volume,
+            self.has_capability("volume limiter") => DeviceRow::VolumeLimiter,
+            self.has_capability("anc") => DeviceRow::Anc,
+            self.has_capability("equalizer preset") || self.has_capability("equalizer") || self.has_capability("parametric equalizer") => DeviceRow::Equalizer,
+            self.has_capability("microphone volume") => DeviceRow::MicVolume,
+            self.has_capability("microphone noise filter") => DeviceRow::NoiseFilter,
+            self.has_capability("rotate to mute") => DeviceRow::RotateToMute,
+            self.has_capability("microphone mute led brightness") => DeviceRow::MicMuteLedBrightness,
+            self.has_capability("inactive time") => DeviceRow::InactiveTime,
+            self.has_capability("bluetooth when powered on") => DeviceRow::BtWhenPoweredOn,
+            self.has_capability("bluetooth call volume") => DeviceRow::BtCallVolume,
+            self.has_capability("anc startup mode") => DeviceRow::AncStartupMode,
+            self.has_capability("anc button modes") => DeviceRow::AncButtonModes,
+            self.mic_muted.is_some() || self.has_capability("microphone mute status") => DeviceRow::Mic,
+            self.mic_attached.is_some() || self.has_capability("microphone attachment status") => DeviceRow::MicAttached,
         }
-
-        if self.has_capability("notification sound") {
-            rows.push(DeviceRow::NotificationSound);
-        }
-
-        if self.has_capability("voice prompts") {
-            rows.push(DeviceRow::VoicePrompts);
-        }
-
-        if self.has_capability("headset volume") || self.volume_reported.is_some() {
-            rows.push(DeviceRow::Volume);
-        }
-
-        if self.has_capability("volume limiter") {
-            rows.push(DeviceRow::VolumeLimiter);
-        }
-
-        if self.has_capability("anc") {
-            rows.push(DeviceRow::Anc);
-        }
-
-        if self.has_capability("equalizer preset")
-            || self.has_capability("equalizer")
-            || self.has_capability("parametric equalizer")
-        {
-            rows.push(DeviceRow::Equalizer);
-        }
-
-        if self.has_capability("microphone volume") {
-            rows.push(DeviceRow::MicVolume);
-        }
-
-        if self.has_capability("microphone noise filter") {
-            rows.push(DeviceRow::NoiseFilter);
-        }
-
-        if self.has_capability("rotate to mute") {
-            rows.push(DeviceRow::RotateToMute);
-        }
-
-        if self.has_capability("microphone mute led brightness") {
-            rows.push(DeviceRow::MicMuteLedBrightness);
-        }
-
-        if self.has_capability("inactive time") {
-            rows.push(DeviceRow::InactiveTime);
-        }
-
-        if self.has_capability("bluetooth when powered on") {
-            rows.push(DeviceRow::BtWhenPoweredOn);
-        }
-
-        if self.has_capability("bluetooth call volume") {
-            rows.push(DeviceRow::BtCallVolume);
-        }
-
-        if self.has_capability("anc startup mode") {
-            rows.push(DeviceRow::AncStartupMode);
-        }
-
-        if self.has_capability("anc button modes") {
-            rows.push(DeviceRow::AncButtonModes);
-        }
-
-        if self.mic_muted.is_some() || self.has_capability("microphone mute status") {
-            rows.push(DeviceRow::Mic);
-        }
-
-        if self.mic_attached.is_some() || self.has_capability("microphone attachment status") {
-            rows.push(DeviceRow::MicAttached);
-        }
-
         rows
     }
 
@@ -1719,16 +1645,16 @@ impl DeviceEditor {
 
     /// Summary of the active ANC button modes for the list row.
     pub fn anc_button_modes_label(&self) -> String {
-        let mut labels = Vec::new();
-        if self.anc_button_modes.off {
-            labels.push("Off");
-        }
-        if self.anc_button_modes.anc {
-            labels.push("Noise cancelling");
-        }
-        if self.anc_button_modes.ambient {
-            labels.push("Ambient");
-        }
+        let enabled = [
+            self.anc_button_modes.off,
+            self.anc_button_modes.anc,
+            self.anc_button_modes.ambient,
+        ];
+        let labels: Vec<&str> = ButtonModesEditor::LABELS
+            .into_iter()
+            .zip(enabled)
+            .filter_map(|(label, on)| on.then_some(label))
+            .collect();
         if labels.is_empty() {
             "Not configured".to_string()
         } else {
@@ -1909,39 +1835,21 @@ impl DeviceEditor {
     }
 
     fn next(&mut self, total: usize) {
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + 1) % total;
+        navigate_index(&mut self.selected, total, |c, t| (c + 1) % t);
     }
 
     fn previous(&mut self, total: usize) {
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + total - 1) % total;
+        navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t);
     }
 
     fn page_down(&mut self, total: usize) {
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = (current + PAGE_STEP).min(total - 1);
+        navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1));
     }
 
     fn page_up(&mut self, total: usize) {
-        if total == 0 {
-            self.selected = 0;
-            return;
-        }
-        let current = self.selected.min(total - 1);
-        self.selected = current.saturating_sub(PAGE_STEP);
+        navigate_index(&mut self.selected, total, |c, _| {
+            c.saturating_sub(PAGE_STEP)
+        });
     }
 
     /// Apply one key press to the device modal.
