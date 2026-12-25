@@ -1,23 +1,11 @@
 //! Light color picker palette, state and shared layout.
-//!
-//! The picker shows an 8-column by 5-row palette:
-//! row 0 is grayscale, rows 1-4 are light, vivid, dark and deep variants of
-//! red, orange, yellow, green, cyan, blue, violet and magenta. The layout
-//! helper is shared by rendering and mouse hit testing so the grid geometry
-//! cannot drift.
-
 use crate::device_editor::LIGHT_COLOR_ERROR;
 use crate::headset::Rgb;
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
-
-/// Number of palette rows (grayscale plus four hue brightness levels).
 pub(crate) const PICKER_ROWS: usize = 5;
-/// Number of palette columns (eight hues / grayscale steps).
 pub(crate) const PICKER_COLS: usize = 8;
-
 const PICKER_GRID_WIDTH: u16 = PICKER_COLS as u16 * 4;
-
 #[rustfmt::skip]
 const GRAYSCALE: [Rgb; PICKER_COLS] = [
     Rgb::new(0x00, 0x00, 0x00), Rgb::new(0x24, 0x24, 0x24), Rgb::new(0x49, 0x49, 0x49), Rgb::new(0x6d, 0x6d, 0x6d),
@@ -28,15 +16,12 @@ const HUES: [Rgb; PICKER_COLS] = [
     Rgb::new(255, 0, 0), Rgb::new(255, 128, 0), Rgb::new(255, 255, 0), Rgb::new(0, 255, 0),
     Rgb::new(0, 255, 255), Rgb::new(0, 0, 255), Rgb::new(128, 0, 255), Rgb::new(255, 0, 255),
 ];
-
 const fn mix(v: u8, t: u8, p: u16) -> u8 {
     ((v as u16 * (100 - p) + t as u16 * p + 50) / 100) as u8
 }
-
 const fn mix_color(c: Rgb, t: u8, p: u16) -> Rgb {
     Rgb::new(mix(c.r, t, p), mix(c.g, t, p), mix(c.b, t, p))
 }
-
 const fn build_palette() -> [Rgb; PICKER_ROWS * PICKER_COLS] {
     let mut p = [Rgb::new(0, 0, 0); PICKER_ROWS * PICKER_COLS];
     let mut i = 0;
@@ -51,23 +36,15 @@ const fn build_palette() -> [Rgb; PICKER_ROWS * PICKER_COLS] {
     }
     p
 }
-
 static LIGHT_COLOR_PALETTE: [Rgb; PICKER_ROWS * PICKER_COLS] = build_palette();
-
-/// Palette color at `(row, column)`.
 pub(crate) fn palette_color(row: usize, column: usize) -> Rgb {
     LIGHT_COLOR_PALETTE[row * PICKER_COLS + column]
 }
-
 fn squared_distance(a: Rgb, b: Rgb) -> u32 {
     let d = |x: u8, y: u8| u32::from(x.abs_diff(y));
     let (r, g, b) = (d(a.r, b.r), d(a.g, b.g), d(a.b, b.b));
     r * r + g * g + b * b
 }
-
-/// Palette index closest to `color` using squared RGB distance.
-///
-/// Ties pick the first palette entry in row-major order.
 fn nearest_palette_index(color: Rgb) -> usize {
     let mut best = (u32::MAX, 0);
     for (i, &c) in LIGHT_COLOR_PALETTE.iter().enumerate() {
@@ -75,14 +52,11 @@ fn nearest_palette_index(color: Rgb) -> usize {
     }
     best.1
 }
-
-/// Contrasting text color for a swatch background.
 pub(crate) fn contrast_color(color: Rgb) -> Rgb {
     let lum = 299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b);
     let v = if lum < 128_000 { 255 } else { 0 };
     Rgb::new(v, v, v)
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorPickerAction {
     Continue,
@@ -189,7 +163,6 @@ impl ColorPicker {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColorPickerLayout {
     pub(crate) modal: Rect,
@@ -231,7 +204,6 @@ impl ColorPickerLayout {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
