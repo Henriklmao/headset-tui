@@ -284,41 +284,21 @@ pub trait Headset {
     fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError>;
     fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError>;
 }
-macro_rules! command_bool {
-    ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
-        $(
-            fn $name(&self, $arg: bool) -> Command {
-                self.write_command(&[$flag, if $arg { "1" } else { "0" }])
-            }
-        )*
-    };
-}
-macro_rules! command_u8 {
-    ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
-        $(
-            fn $name(&self, $arg: u8) -> Command {
-                self.write_command(&[$flag, &$arg.to_string()])
-            }
-        )*
-    };
-}
-macro_rules! command_enum {
-    ($( $name:ident($arg:ident: $ty:ty) => $flag:literal ),* $(,)?) => {
-        $(
-            fn $name(&self, $arg: $ty) -> Command {
-                self.write_command(&[$flag, $arg.as_arg()])
-            }
-        )*
+macro_rules! commands {
+    ($( $name:ident($arg:ident: $ty:ty) => $args:expr ),* $(,)?) => {
+        $( fn $name(&self, $arg: $ty) -> Command { self.write_command(&$args) } )*
     };
 }
 macro_rules! forward_writes {
     ($( fn $name:ident($arg:ident: $ty:ty) -> $helper:ident; )*) => {
-        $(
-            fn $name(&self, $arg: $ty) -> Result<(), HeadsetError> {
-                Self::run_write_command(self.$helper($arg))
-            }
-        )*
+        $( fn $name(&self, $arg: $ty) -> Result<(), HeadsetError> { Self::run_write_command(self.$helper($arg)) } )*
     };
+}
+fn io_unavailable(err: std::io::Error) -> HeadsetError {
+    HeadsetError::Unavailable(err.to_string())
+}
+fn command_failed(status: std::process::ExitStatus) -> HeadsetError {
+    HeadsetError::CommandFailed(status.code().unwrap_or(-1))
 }
 impl HeadsetControl {
     pub fn new(mode: Mode) -> Self {
@@ -354,54 +334,49 @@ impl HeadsetControl {
     }
     fn write_command(&self, args: &[&str]) -> Command {
         let mut command = self.command();
-        command
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.args(args);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
         command
     }
-    command_bool!(
-        lights_command(on) => "-l",
-        rotate_to_mute_command(on) => "-r",
-        notification_sound_command(on) => "-n",
-        voice_prompts_command(on) => "-v",
-        bt_when_powered_on_command(on) => "--bt-when-powered-on",
-        volume_limiter_command(on) => "--volume-limiter",
-    );
-    command_u8!(
-        volume_command(level) => "--volume",
-        equalizer_preset_command(preset) => "-p",
-        mic_volume_command(level) => "--microphone-volume",
-        mic_mute_led_brightness_command(brightness) => "--microphone-mute-led-brightness",
-        inactive_time_command(minutes) => "-i",
-        bt_call_volume_command(level) => "--bt-call-volume",
-    );
-    command_enum!(
-        anc_command(mode: AncMode) => "--anc",
-        noise_filter_command(filter: NoiseFilter) => "--noise-filter",
-        anc_startup_mode_command(mode: AncStartupMode) => "--anc-startup-mode",
-    );
-    fn light_color_command(&self, color: Rgb) -> Command {
-        self.write_command(&["--light-color", &color.to_hex()])
+    commands! {
+        lights_command(on: bool) => ["-l", if on { "1" } else { "0" }],
+        volume_command(level: u8) => ["--volume", &level.to_string()],
+        anc_command(mode: AncMode) => ["--anc", mode.as_arg()],
+        equalizer_preset_command(preset: u8) => ["-p", &preset.to_string()],
+        mic_volume_command(level: u8) => ["--microphone-volume", &level.to_string()],
+        noise_filter_command(filter: NoiseFilter) => ["--noise-filter", filter.as_arg()],
+        rotate_to_mute_command(on: bool) => ["-r", if on { "1" } else { "0" }],
+        mic_mute_led_brightness_command(brightness: u8) => ["--microphone-mute-led-brightness", &brightness.to_string()],
+        light_color_command(color: Rgb) => ["--light-color", &color.to_hex()],
+        notification_sound_command(on: bool) => ["-n", if on { "1" } else { "0" }],
+        voice_prompts_command(on: bool) => ["-v", if on { "1" } else { "0" }],
+        inactive_time_command(minutes: u8) => ["-i", &minutes.to_string()],
+        bt_when_powered_on_command(on: bool) => ["--bt-when-powered-on", if on { "1" } else { "0" }],
+        bt_call_volume_command(level: u8) => ["--bt-call-volume", &level.to_string()],
+        anc_startup_mode_command(mode: AncStartupMode) => ["--anc-startup-mode", mode.as_arg()],
+        equalizer_command(bands: &[f64]) => ["-e", &equalizer_arg(bands)],
+        parametric_equalizer_command(bands: &[ParametricBand]) => ["--parametric-equalizer", &parametric_arg(bands)],
+        volume_limiter_command(on: bool) => ["--volume-limiter", if on { "1" } else { "0" }],
     }
     fn anc_button_modes_command(&self, modes: AncButtonModes) -> Command {
         let arg = modes.to_arg().unwrap_or_default();
         self.write_command(&["--anc-button-modes", &arg])
     }
-    fn equalizer_command(&self, bands: &[f64]) -> Command {
-        self.write_command(&["-e", &equalizer_arg(bands)])
-    }
-    fn parametric_equalizer_command(&self, bands: &[ParametricBand]) -> Command {
-        self.write_command(&["--parametric-equalizer", &parametric_arg(bands)])
+    fn query_output(mut command: Command) -> Result<Vec<u8>, HeadsetError> {
+        command.arg("-o").arg("json");
+        let output = command.output().map_err(io_unavailable)?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(command_failed(output.status))
+        }
     }
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
-        let status = command
-            .status()
-            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
+        let status = command.status().map_err(io_unavailable)?;
         if status.success() {
             Ok(())
         } else {
-            Err(HeadsetError::CommandFailed(status.code().unwrap_or(-1)))
+            Err(command_failed(status))
         }
     }
 }
@@ -413,44 +388,20 @@ pub fn choose_device<F>(
 where
     F: FnOnce() -> Result<HeadsetStatus, HeadsetError>,
 {
-    if let Some(device) = explicit {
-        return Ok(Some(device));
+    match explicit {
+        Some(device) => Ok(Some(device)),
+        None if mode.is_test() => Ok(probe()?.device_id),
+        None => Ok(None),
     }
-    if mode.is_test() {
-        return Ok(probe()?.device_id);
-    }
-    Ok(None)
 }
 impl Headset for HeadsetControl {
     fn status(&self) -> Result<HeadsetStatus, HeadsetError> {
-        let output = self
-            .command()
-            .arg("-o")
-            .arg("json")
-            .output()
-            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
-        // Non-zero exit is a command failure, not a parse failure.
-        if !output.status.success() {
-            return Err(HeadsetError::CommandFailed(
-                output.status.code().unwrap_or(-1),
-            ));
-        }
-        parse_status(&output.stdout)
+        parse_status(&Self::query_output(self.command())?)
     }
     fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
         // Listing devices never passes -d for the selected device.
-        let output = Self::with_device(self.mode, None)
-            .command()
-            .arg("-o")
-            .arg("json")
-            .output()
-            .map_err(|err| HeadsetError::Unavailable(err.to_string()))?;
-        if !output.status.success() {
-            return Err(HeadsetError::CommandFailed(
-                output.status.code().unwrap_or(-1),
-            ));
-        }
-        parse_devices(&output.stdout)
+        let command = Self::with_device(self.mode, None).command();
+        parse_devices(&Self::query_output(command)?)
     }
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
