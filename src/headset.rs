@@ -487,6 +487,46 @@ pub struct HeadsetControl {
     device: Option<DeviceId>,
 }
 
+macro_rules! command_bool {
+    ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
+        $(
+            fn $name(&self, $arg: bool) -> Command {
+                self.write_command(&[$flag, if $arg { "1" } else { "0" }])
+            }
+        )*
+    };
+}
+
+macro_rules! command_u8 {
+    ($( $name:ident($arg:ident) => $flag:literal ),* $(,)?) => {
+        $(
+            fn $name(&self, $arg: u8) -> Command {
+                self.write_command(&[$flag, &$arg.to_string()])
+            }
+        )*
+    };
+}
+
+macro_rules! command_enum {
+    ($( $name:ident($arg:ident: $ty:ty) => $flag:literal ),* $(,)?) => {
+        $(
+            fn $name(&self, $arg: $ty) -> Command {
+                self.write_command(&[$flag, $arg.as_arg()])
+            }
+        )*
+    };
+}
+
+macro_rules! forward_writes {
+    ($( fn $name:ident($arg:ident: $ty:ty) -> $helper:ident; )*) => {
+        $(
+            fn $name(&self, $arg: $ty) -> Result<(), HeadsetError> {
+                Self::run_write_command(self.$helper($arg))
+            }
+        )*
+    };
+}
+
 impl HeadsetControl {
     pub fn new(mode: Mode) -> Self {
         Self::with_device(mode, None)
@@ -549,64 +589,32 @@ impl HeadsetControl {
         command
     }
 
-    fn lights_command(&self, on: bool) -> Command {
-        self.write_command(&["-l", if on { "1" } else { "0" }])
-    }
+    command_bool!(
+        lights_command(on) => "-l",
+        rotate_to_mute_command(on) => "-r",
+        notification_sound_command(on) => "-n",
+        voice_prompts_command(on) => "-v",
+        bt_when_powered_on_command(on) => "--bt-when-powered-on",
+        volume_limiter_command(on) => "--volume-limiter",
+    );
 
-    fn volume_command(&self, level: u8) -> Command {
-        self.write_command(&["--volume", &level.to_string()])
-    }
+    command_u8!(
+        volume_command(level) => "--volume",
+        equalizer_preset_command(preset) => "-p",
+        mic_volume_command(level) => "--microphone-volume",
+        mic_mute_led_brightness_command(brightness) => "--microphone-mute-led-brightness",
+        inactive_time_command(minutes) => "-i",
+        bt_call_volume_command(level) => "--bt-call-volume",
+    );
 
-    fn anc_command(&self, mode: AncMode) -> Command {
-        self.write_command(&["--anc", mode.as_arg()])
-    }
-
-    fn equalizer_preset_command(&self, preset: u8) -> Command {
-        self.write_command(&["-p", &preset.to_string()])
-    }
-
-    fn mic_volume_command(&self, level: u8) -> Command {
-        self.write_command(&["--microphone-volume", &level.to_string()])
-    }
-
-    fn noise_filter_command(&self, filter: NoiseFilter) -> Command {
-        self.write_command(&["--noise-filter", filter.as_arg()])
-    }
-
-    fn rotate_to_mute_command(&self, on: bool) -> Command {
-        self.write_command(&["-r", if on { "1" } else { "0" }])
-    }
-
-    fn mic_mute_led_brightness_command(&self, brightness: u8) -> Command {
-        self.write_command(&["--microphone-mute-led-brightness", &brightness.to_string()])
-    }
+    command_enum!(
+        anc_command(mode: AncMode) => "--anc",
+        noise_filter_command(filter: NoiseFilter) => "--noise-filter",
+        anc_startup_mode_command(mode: AncStartupMode) => "--anc-startup-mode",
+    );
 
     fn light_color_command(&self, color: Rgb) -> Command {
         self.write_command(&["--light-color", &color.to_hex()])
-    }
-
-    fn notification_sound_command(&self, on: bool) -> Command {
-        self.write_command(&["-n", if on { "1" } else { "0" }])
-    }
-
-    fn voice_prompts_command(&self, on: bool) -> Command {
-        self.write_command(&["-v", if on { "1" } else { "0" }])
-    }
-
-    fn inactive_time_command(&self, minutes: u8) -> Command {
-        self.write_command(&["-i", &minutes.to_string()])
-    }
-
-    fn bt_when_powered_on_command(&self, on: bool) -> Command {
-        self.write_command(&["--bt-when-powered-on", if on { "1" } else { "0" }])
-    }
-
-    fn bt_call_volume_command(&self, level: u8) -> Command {
-        self.write_command(&["--bt-call-volume", &level.to_string()])
-    }
-
-    fn anc_startup_mode_command(&self, mode: AncStartupMode) -> Command {
-        self.write_command(&["--anc-startup-mode", mode.as_arg()])
     }
 
     fn anc_button_modes_command(&self, modes: AncButtonModes) -> Command {
@@ -620,10 +628,6 @@ impl HeadsetControl {
 
     fn parametric_equalizer_command(&self, bands: &[ParametricBand]) -> Command {
         self.write_command(&["--parametric-equalizer", &parametric_arg(bands)])
-    }
-
-    fn volume_limiter_command(&self, on: bool) -> Command {
-        self.write_command(&["--volume-limiter", if on { "1" } else { "0" }])
     }
 
     fn run_write_command(mut command: Command) -> Result<(), HeadsetError> {
@@ -706,80 +710,26 @@ impl Headset for HeadsetControl {
         Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
     }
 
-    fn set_lights(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.lights_command(on))
-    }
-
-    fn set_volume(&self, level: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.volume_command(level))
-    }
-
-    fn set_anc(&self, mode: AncMode) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.anc_command(mode))
-    }
-
-    fn set_equalizer_preset(&self, preset: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.equalizer_preset_command(preset))
-    }
-
-    fn set_mic_volume(&self, level: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.mic_volume_command(level))
-    }
-
-    fn set_noise_filter(&self, filter: NoiseFilter) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.noise_filter_command(filter))
-    }
-
-    fn set_rotate_to_mute(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.rotate_to_mute_command(on))
-    }
-
-    fn set_mic_mute_led_brightness(&self, brightness: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.mic_mute_led_brightness_command(brightness))
-    }
-
-    fn set_light_color(&self, color: Rgb) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.light_color_command(color))
-    }
-
-    fn set_notification_sound(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.notification_sound_command(on))
-    }
-
-    fn set_voice_prompts(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.voice_prompts_command(on))
-    }
-
-    fn set_inactive_time(&self, minutes: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.inactive_time_command(minutes))
-    }
-
-    fn set_bt_when_powered_on(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.bt_when_powered_on_command(on))
-    }
-
-    fn set_bt_call_volume(&self, level: u8) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.bt_call_volume_command(level))
-    }
-
-    fn set_anc_startup_mode(&self, mode: AncStartupMode) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.anc_startup_mode_command(mode))
-    }
-
-    fn set_anc_button_modes(&self, modes: AncButtonModes) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.anc_button_modes_command(modes))
-    }
-
-    fn set_equalizer(&self, bands: &[f64]) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.equalizer_command(bands))
-    }
-
-    fn set_parametric_equalizer(&self, bands: &[ParametricBand]) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.parametric_equalizer_command(bands))
-    }
-
-    fn set_volume_limiter(&self, on: bool) -> Result<(), HeadsetError> {
-        Self::run_write_command(self.volume_limiter_command(on))
+    forward_writes! {
+        fn set_lights(on: bool) -> lights_command;
+        fn set_volume(level: u8) -> volume_command;
+        fn set_anc(mode: AncMode) -> anc_command;
+        fn set_equalizer_preset(preset: u8) -> equalizer_preset_command;
+        fn set_mic_volume(level: u8) -> mic_volume_command;
+        fn set_noise_filter(filter: NoiseFilter) -> noise_filter_command;
+        fn set_rotate_to_mute(on: bool) -> rotate_to_mute_command;
+        fn set_mic_mute_led_brightness(brightness: u8) -> mic_mute_led_brightness_command;
+        fn set_light_color(color: Rgb) -> light_color_command;
+        fn set_notification_sound(on: bool) -> notification_sound_command;
+        fn set_voice_prompts(on: bool) -> voice_prompts_command;
+        fn set_inactive_time(minutes: u8) -> inactive_time_command;
+        fn set_bt_when_powered_on(on: bool) -> bt_when_powered_on_command;
+        fn set_bt_call_volume(level: u8) -> bt_call_volume_command;
+        fn set_anc_startup_mode(mode: AncStartupMode) -> anc_startup_mode_command;
+        fn set_anc_button_modes(modes: AncButtonModes) -> anc_button_modes_command;
+        fn set_equalizer(bands: &[f64]) -> equalizer_command;
+        fn set_parametric_equalizer(bands: &[ParametricBand]) -> parametric_equalizer_command;
+        fn set_volume_limiter(on: bool) -> volume_limiter_command;
     }
 }
 
