@@ -37,109 +37,35 @@ pub const MIC_MUTE_LED_MAX: u8 = 3;
 /// Assumed microphone mute LED brightness used only when the cache has no value.
 pub const DEFAULT_MIC_MUTE_LED_BRIGHTNESS: u8 = 1;
 
-/// Locally remembered device values that cannot always be read back.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DeviceState {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub volume: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub anc: Option<AncMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub equalizer_preset: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lights_on: Option<bool>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_mic_volume"
-    )]
-    pub mic_volume: Option<u8>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_noise_filter"
-    )]
-    pub noise_filter: Option<NoiseFilter>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool"
-    )]
-    pub rotate_to_mute: Option<bool>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_mic_mute_led_brightness"
-    )]
-    pub mic_mute_led_brightness: Option<u8>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_rgb"
-    )]
-    pub light_color: Option<Rgb>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool"
-    )]
-    pub notification_sound: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool"
-    )]
-    pub voice_prompts: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_inactive_time"
-    )]
-    pub inactive_time: Option<u8>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool"
-    )]
-    pub bt_when_powered_on: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_bt_call_volume"
-    )]
-    pub bt_call_volume: Option<u8>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_anc_startup_mode"
-    )]
-    pub anc_startup_mode: Option<AncStartupMode>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_anc_button_modes"
-    )]
-    pub anc_button_modes: Option<AncButtonModes>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool"
-    )]
-    pub volume_limiter: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_equalizer_curve"
-    )]
-    pub equalizer_curve: Option<Vec<f64>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_parametric_equalizer"
-    )]
-    pub parametric_equalizer: Option<Vec<ParametricBand>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_equalizer_mode"
-    )]
-    pub equalizer_mode: Option<EqualizerMode>,
+macro_rules! device_state {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)?) => {
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct DeviceState { $($(#[$attr])* pub $field: $ty,)* }
+    };
+}
+
+device_state! {
+    #[serde(skip_serializing_if = "Option::is_none")] volume: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")] anc: Option<AncMode>,
+    #[serde(skip_serializing_if = "Option::is_none")] equalizer_preset: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")] lights_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_mic_volume")] mic_volume: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_noise_filter")] noise_filter: Option<NoiseFilter>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] rotate_to_mute: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_mic_mute_led_brightness")] mic_mute_led_brightness: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_rgb")] light_color: Option<Rgb>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] notification_sound: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] voice_prompts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_inactive_time")] inactive_time: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] bt_when_powered_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_bt_call_volume")] bt_call_volume: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_anc_startup_mode")] anc_startup_mode: Option<AncStartupMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_anc_button_modes")] anc_button_modes: Option<AncButtonModes>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_bool")] volume_limiter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_equalizer_curve")] equalizer_curve: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_parametric_equalizer")] parametric_equalizer: Option<Vec<ParametricBand>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_equalizer_mode")] equalizer_mode: Option<EqualizerMode>,
 }
 
 /// Deserialize a value tolerantly; invalid values or types become `None`.
