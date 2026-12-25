@@ -35,31 +35,6 @@ const PARAMETRIC_FALLBACK_GAIN_INFO: EqualizerInfo = EqualizerInfo {
 };
 pub const UNSAVED_CHANGES_WARNING: &str = "Unsaved changes — F2 apply, Esc again to discard";
 pub const UNDO_HISTORY_LIMIT: usize = 16;
-fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
-    modifiers.intersects(
-        KeyModifiers::CONTROL
-            | KeyModifiers::ALT
-            | KeyModifiers::SUPER
-            | KeyModifiers::HYPER
-            | KeyModifiers::META,
-    )
-}
-fn navigate_index(selected: &mut usize, total: usize, step: impl FnOnce(usize, usize) -> usize) {
-    *selected = if total == 0 {
-        0
-    } else {
-        step((*selected).min(total - 1), total)
-    };
-}
-fn cycle_index(selected: &mut usize, total: usize, forward: bool) {
-    if total > 0 {
-        *selected = if forward {
-            (*selected + 1) % total
-        } else {
-            (*selected + total - 1) % total
-        };
-    }
-}
 fn push_history<T>(history: &mut Vec<T>, snapshot: T) {
     if history.len() == UNDO_HISTORY_LIMIT {
         history.remove(0);
@@ -163,6 +138,15 @@ macro_rules! impl_methods {
         $( $(#[$meta])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* } )*
     };
 }
+impl_methods! {
+    fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool { modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META) }
+    fn navigate_index(selected: &mut usize, total: usize, step: impl FnOnce(usize, usize) -> usize) {
+        *selected = if total == 0 { 0 } else { step((*selected).min(total - 1), total) };
+    }
+    fn cycle_index(selected: &mut usize, total: usize, forward: bool) {
+        if total > 0 { *selected = if forward { (*selected + 1) % total } else { (*selected + total - 1) % total }; }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProfilePrompt {
     Name { buffer: String },
@@ -234,63 +218,28 @@ impl ProfileOverlay {
         pub(crate) fn selected(&self) -> usize { self.selected }
         pub(crate) fn delete_confirm(&self) -> Option<&str> { self.delete_confirm.as_deref() }
         fn clamp(&mut self, total: usize) { self.selected = if total == 0 { 0 } else { self.selected.min(total - 1) }; }
-    }
-    fn handle_key(&mut self, code: KeyCode, names: &[String]) -> ProfileOverlayAction {
-        let total = names.len();
-        self.clamp(total);
-        if let Some(name) = self.delete_confirm.clone() {
-            return match code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                    self.delete_confirm = None;
-                    ProfileOverlayAction::Delete(name)
-                }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.delete_confirm = None;
-                    ProfileOverlayAction::Continue
-                }
-                _ => ProfileOverlayAction::Continue,
-            };
-        }
-        match code {
-            KeyCode::Up | KeyCode::BackTab => {
-                navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t);
-                ProfileOverlayAction::Continue
+        fn handle_key(&mut self, code: KeyCode, names: &[String]) -> ProfileOverlayAction {
+            let total = names.len();
+            self.clamp(total);
+            if let Some(name) = self.delete_confirm.clone() {
+                let delete = matches!(code, KeyCode::Char('y' | 'Y') | KeyCode::Enter);
+                let cancel = matches!(code, KeyCode::Char('n' | 'N') | KeyCode::Esc);
+                if delete || cancel { self.delete_confirm = None; }
+                return if delete { ProfileOverlayAction::Delete(name) } else { ProfileOverlayAction::Continue };
             }
-            KeyCode::Down | KeyCode::Tab => {
-                navigate_index(&mut self.selected, total, |c, t| (c + 1) % t);
-                ProfileOverlayAction::Continue
+            match code {
+                KeyCode::Up | KeyCode::BackTab => navigate_index(&mut self.selected, total, |c, t| (c + t - 1) % t),
+                KeyCode::Down | KeyCode::Tab => navigate_index(&mut self.selected, total, |c, t| (c + 1) % t),
+                KeyCode::PageUp => navigate_index(&mut self.selected, total, |c, _| c.saturating_sub(PAGE_STEP)),
+                KeyCode::PageDown => navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1)),
+                KeyCode::Home => self.selected = 0,
+                KeyCode::End => self.selected = total.saturating_sub(1),
+                KeyCode::Enter => return names.get(self.selected).map_or(ProfileOverlayAction::Continue, |name| ProfileOverlayAction::Load(name.clone())),
+                KeyCode::Char('d') | KeyCode::Delete => if let Some(name) = names.get(self.selected) { self.delete_confirm = Some(name.clone()); },
+                KeyCode::Esc => return ProfileOverlayAction::Close,
+                _ => {}
             }
-            KeyCode::PageUp => {
-                navigate_index(&mut self.selected, total, |c, _| {
-                    c.saturating_sub(PAGE_STEP)
-                });
-                ProfileOverlayAction::Continue
-            }
-            KeyCode::PageDown => {
-                navigate_index(&mut self.selected, total, |c, t| (c + PAGE_STEP).min(t - 1));
-                ProfileOverlayAction::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                ProfileOverlayAction::Continue
-            }
-            KeyCode::End => {
-                self.selected = total.saturating_sub(1);
-                ProfileOverlayAction::Continue
-            }
-            KeyCode::Enter => match names.get(self.selected) {
-                Some(name) => ProfileOverlayAction::Load(name.clone()),
-                None => ProfileOverlayAction::Continue,
-            },
-            KeyCode::Char('d') | KeyCode::Delete => match names.get(self.selected) {
-                Some(name) => {
-                    self.delete_confirm = Some(name.clone());
-                    ProfileOverlayAction::Continue
-                }
-                None => ProfileOverlayAction::Continue,
-            },
-            KeyCode::Esc => ProfileOverlayAction::Close,
-            _ => ProfileOverlayAction::Continue,
+            ProfileOverlayAction::Continue
         }
     }
 }
@@ -522,50 +471,28 @@ pub(crate) struct DecimalInput {
     fresh: bool,
 }
 impl DecimalInput {
-    pub(crate) fn new(buffer: impl Into<String>) -> Self {
-        Self {
-            buffer: buffer.into(),
-            fresh: true,
-        }
-    }
-    pub(crate) fn buffer(&self) -> &str {
-        &self.buffer
-    }
-    pub(crate) fn push(&mut self, character: char) -> Result<(), String> {
-        let current = if self.fresh { "" } else { self.buffer.as_str() };
-        if !character.is_ascii_digit() {
-            match character {
-                '-' if current.is_empty() => {}
-                '-' => return Err("'-' is only allowed at the start".to_string()),
-                '.' if current.contains('.') => {
-                    return Err("Only one decimal point is allowed".to_string());
-                }
-                '.' => {}
-                _ => {
-                    return Err(format!(
-                        "Invalid character '{character}' — use digits, '-' and '.'"
-                    ));
+    impl_methods! {
+        pub(crate) fn new(buffer: impl Into<String>) -> Self { Self { buffer: buffer.into(), fresh: true } }
+        pub(crate) fn buffer(&self) -> &str { &self.buffer }
+        pub(crate) fn push(&mut self, character: char) -> Result<(), String> {
+            let current = if self.fresh { "" } else { self.buffer.as_str() };
+            if !character.is_ascii_digit() {
+                match character {
+                    '-' if current.is_empty() => {}
+                    '-' => return Err("'-' is only allowed at the start".to_string()),
+                    '.' if current.contains('.') => return Err("Only one decimal point is allowed".to_string()),
+                    '.' => {}
+                    _ => return Err(format!("Invalid character '{character}' — use digits, '-' and '.'")),
                 }
             }
+            if self.fresh { self.buffer.clear(); self.fresh = false; }
+            self.buffer.push(character);
+            Ok(())
         }
-        if self.fresh {
-            self.buffer.clear();
-            self.fresh = false;
+        pub(crate) fn backspace(&mut self) { self.buffer.pop(); self.fresh = false; }
+        pub(crate) fn parse(&self, label: &str) -> Result<f64, String> {
+            self.buffer.trim().parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| format!("Invalid {label} value"))
         }
-        self.buffer.push(character);
-        Ok(())
-    }
-    pub(crate) fn backspace(&mut self) {
-        self.buffer.pop();
-        self.fresh = false;
-    }
-    pub(crate) fn parse(&self, label: &str) -> Result<f64, String> {
-        self.buffer
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| format!("Invalid {label} value"))
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -828,105 +755,56 @@ pub struct DeviceEditor {
     pub message: Option<String>,
 }
 impl DeviceEditor {
-    pub fn new(
-        device_name: impl Into<String>,
-        capabilities: Vec<String>,
-        mic_muted: Option<bool>,
-        mic_attached: Option<bool>,
-        lights_on: bool,
-    ) -> Self {
-        Self {
-            device_name: device_name.into(),
-            capabilities,
-            mic_muted,
-            mic_attached,
-            lights_on,
-            light_color: None,
-            notification_sound: false,
-            voice_prompts: false,
-            volume: DEFAULT_VOLUME,
-            volume_reported: None,
-            volume_limiter: false,
-            anc_mode: AncMode::default(),
-            equalizer_presets: Vec::new(),
-            equalizer_presets_count: None,
-            equalizer_preset: 0,
-            mic_volume: DEFAULT_MIC_VOLUME,
-            noise_filter: NoiseFilter::default(),
-            rotate_to_mute: false,
-            mic_mute_led_brightness: DEFAULT_MIC_MUTE_LED_BRIGHTNESS,
-            inactive_time: 0,
-            bt_when_powered_on: false,
-            bt_call_volume: DEFAULT_BT_CALL_VOLUME,
-            anc_startup_mode: AncStartupMode::default(),
-            anc_button_modes: AncButtonModes::default(),
-            equalizer_info: None,
-            equalizer_preset_curves: Vec::new(),
-            equalizer_curve: None,
-            parametric_equalizer: None,
-            equalizer_mode: None,
-            numeric_edit: None,
-            view: DeviceView::List,
-            color_picker: None,
-            selected: 0,
-            profile_context: Box::new(ProfileContext::default()),
-            message: None,
+    impl_methods! {
+        pub fn new(device_name: impl Into<String>, capabilities: Vec<String>, mic_muted: Option<bool>, mic_attached: Option<bool>, lights_on: bool) -> Self {
+            Self {
+                device_name: device_name.into(), capabilities, mic_muted, mic_attached, lights_on,
+                light_color: None, notification_sound: false, voice_prompts: false, volume: DEFAULT_VOLUME, volume_reported: None,
+                volume_limiter: false, anc_mode: AncMode::default(), equalizer_presets: Vec::new(), equalizer_presets_count: None, equalizer_preset: 0,
+                mic_volume: DEFAULT_MIC_VOLUME, noise_filter: NoiseFilter::default(), rotate_to_mute: false,
+                mic_mute_led_brightness: DEFAULT_MIC_MUTE_LED_BRIGHTNESS, inactive_time: 0, bt_when_powered_on: false,
+                bt_call_volume: DEFAULT_BT_CALL_VOLUME, anc_startup_mode: AncStartupMode::default(), anc_button_modes: AncButtonModes::default(),
+                equalizer_info: None, equalizer_preset_curves: Vec::new(), equalizer_curve: None, parametric_equalizer: None, equalizer_mode: None,
+                numeric_edit: None, view: DeviceView::List, color_picker: None, selected: 0, profile_context: Box::new(ProfileContext::default()), message: None,
+            }
         }
-    }
-    pub fn from_state(state: &UiState) -> Self {
-        let mut editor = Self::new(
-            state.device_name.clone(),
-            state.capabilities.clone(),
-            state.mic_muted,
-            state.mic_attached,
-            state.lights_on,
-        );
-        editor.volume = state.current_volume();
-        editor.volume_reported = state.reported_volume;
-        editor.volume_limiter = state.device_state.volume_limiter.unwrap_or(false);
-        editor.anc_mode = state.current_anc();
-        editor.equalizer_presets = state.equalizer_presets.clone();
-        editor.equalizer_presets_count = state.equalizer_presets_count;
-        editor.equalizer_preset = state.device_state.equalizer_preset.unwrap_or(0);
-        editor.mic_volume = state.current_mic_volume();
-        editor.noise_filter = state.current_noise_filter();
-        editor.rotate_to_mute = state.current_rotate_to_mute();
-        editor.mic_mute_led_brightness = state.current_mic_mute_led_brightness();
-        editor.inactive_time = state
-            .device_state
-            .inactive_time
-            .unwrap_or(0)
-            .min(INACTIVE_TIME_MAX);
-        editor.bt_when_powered_on = state.device_state.bt_when_powered_on.unwrap_or(false);
-        editor.bt_call_volume = state
-            .device_state
-            .bt_call_volume
-            .unwrap_or(DEFAULT_BT_CALL_VOLUME)
-            .min(BT_CALL_VOLUME_MAX);
-        editor.anc_startup_mode = state.device_state.anc_startup_mode.unwrap_or_default();
-        editor.anc_button_modes = state.device_state.anc_button_modes.unwrap_or_default();
-        editor.light_color = state.device_state.light_color;
-        editor.notification_sound = state.device_state.notification_sound.unwrap_or(false);
-        editor.voice_prompts = state.device_state.voice_prompts.unwrap_or(false);
-        editor.equalizer_info = state.equalizer_info;
-        editor.equalizer_preset_curves = state.equalizer_preset_curves.clone();
-        editor.equalizer_curve = state.device_state.equalizer_curve.clone();
-        editor.parametric_equalizer = state.device_state.parametric_equalizer.clone();
-        editor.equalizer_mode = state.device_state.equalizer_mode;
-        editor.profile_context.device_key = device_key(state.device_id);
-        editor
-    }
-    pub fn configure_profiles(
-        &mut self,
-        device_key: impl Into<String>,
-        path: &Path,
-    ) -> Vec<String> {
-        self.profile_context.device_key = device_key.into();
-        self.profile_context.path = Some(path.to_path_buf());
-        let loaded = eq_profiles::load(path);
-        self.profile_context.profiles = loaded.profiles;
-        self.profile_context.writable = loaded.writable;
-        loaded.warnings
+        pub fn from_state(state: &UiState) -> Self {
+            let mut editor = Self::new(state.device_name.clone(), state.capabilities.clone(), state.mic_muted, state.mic_attached, state.lights_on);
+            editor.volume = state.current_volume();
+            editor.volume_reported = state.reported_volume;
+            editor.volume_limiter = state.device_state.volume_limiter.unwrap_or(false);
+            editor.anc_mode = state.current_anc();
+            editor.equalizer_presets = state.equalizer_presets.clone();
+            editor.equalizer_presets_count = state.equalizer_presets_count;
+            editor.equalizer_preset = state.device_state.equalizer_preset.unwrap_or(0);
+            editor.mic_volume = state.current_mic_volume();
+            editor.noise_filter = state.current_noise_filter();
+            editor.rotate_to_mute = state.current_rotate_to_mute();
+            editor.mic_mute_led_brightness = state.current_mic_mute_led_brightness();
+            editor.inactive_time = state.device_state.inactive_time.unwrap_or(0).min(INACTIVE_TIME_MAX);
+            editor.bt_when_powered_on = state.device_state.bt_when_powered_on.unwrap_or(false);
+            editor.bt_call_volume = state.device_state.bt_call_volume.unwrap_or(DEFAULT_BT_CALL_VOLUME).min(BT_CALL_VOLUME_MAX);
+            editor.anc_startup_mode = state.device_state.anc_startup_mode.unwrap_or_default();
+            editor.anc_button_modes = state.device_state.anc_button_modes.unwrap_or_default();
+            editor.light_color = state.device_state.light_color;
+            editor.notification_sound = state.device_state.notification_sound.unwrap_or(false);
+            editor.voice_prompts = state.device_state.voice_prompts.unwrap_or(false);
+            editor.equalizer_info = state.equalizer_info;
+            editor.equalizer_preset_curves = state.equalizer_preset_curves.clone();
+            editor.equalizer_curve = state.device_state.equalizer_curve.clone();
+            editor.parametric_equalizer = state.device_state.parametric_equalizer.clone();
+            editor.equalizer_mode = state.device_state.equalizer_mode;
+            editor.profile_context.device_key = device_key(state.device_id);
+            editor
+        }
+        pub fn configure_profiles(&mut self, device_key: impl Into<String>, path: &Path) -> Vec<String> {
+            self.profile_context.device_key = device_key.into();
+            self.profile_context.path = Some(path.to_path_buf());
+            let loaded = eq_profiles::load(path);
+            self.profile_context.profiles = loaded.profiles;
+            self.profile_context.writable = loaded.writable;
+            loaded.warnings
+        }
     }
     /// Replace the in-memory profile store for tests.
     #[cfg(test)]
@@ -943,98 +821,45 @@ impl DeviceEditor {
         fn profile_names(&self) -> Vec<String> { self.profile_context.profiles.profiles_for(&self.profile_context.device_key).map(|profiles| profiles.keys().cloned().collect()).unwrap_or_default() }
         fn profile_exists(&self, name: &str) -> bool { self.profile_context.profiles.get(&self.profile_context.device_key, name).is_some() }
     }
-    fn save_profile(&mut self, name: &str, profile: EqProfile) {
-        let Some(path) = self.profile_context.path.clone() else {
-            self.message =
-                Some("Could not save profile: profiles file is not configured".to_string());
-            return;
-        };
-        if !self.profile_context.writable {
-            self.message = Some(format!(
-                "Could not save profile \"{name}\": profiles file is invalid or unreadable; left untouched"
-            ));
-            return;
-        }
-        let mut updated = self.profile_context.profiles.clone();
-        updated.insert(&self.profile_context.device_key, name.to_string(), profile);
-        match eq_profiles::save_to_path(&path, &updated) {
-            Ok(()) => {
-                self.profile_context.profiles = updated;
-                self.message = Some(format!("Saved profile \"{name}\""));
-            }
-            Err(error) => {
-                self.message = Some(format!("Could not save profile \"{name}\": {error}"));
+    impl_methods! {
+        fn save_profile(&mut self, name: &str, profile: EqProfile) {
+            let Some(path) = self.profile_context.path.clone() else { self.message = Some("Could not save profile: profiles file is not configured".to_string()); return; };
+            if !self.profile_context.writable { self.message = Some(format!("Could not save profile \"{name}\": profiles file is invalid or unreadable; left untouched")); return; }
+            let mut updated = self.profile_context.profiles.clone();
+            updated.insert(&self.profile_context.device_key, name.to_string(), profile);
+            match eq_profiles::save_to_path(&path, &updated) {
+                Ok(()) => { self.profile_context.profiles = updated; self.message = Some(format!("Saved profile \"{name}\"")); }
+                Err(error) => self.message = Some(format!("Could not save profile \"{name}\": {error}")),
             }
         }
-    }
-    fn save_custom_profile(&mut self, editor: &CustomEqEditor, name: &str) {
-        let profile = EqProfile::Custom(editor.bands.clone());
-        match validate_custom_profile(name, &profile, &editor.info) {
-            Ok(bands) => self.save_profile(name, EqProfile::Custom(bands)),
-            Err(error) => self.message = Some(error),
-        }
-    }
-    fn save_parametric_profile(&mut self, editor: &ParametricEditor, name: &str) {
-        let profile = EqProfile::Parametric(editor.bands.clone());
-        match validate_parametric_profile(name, &profile, editor.info.as_ref()) {
-            Ok(bands) => self.save_profile(name, EqProfile::Parametric(bands)),
-            Err(error) => self.message = Some(error),
-        }
-    }
-    fn delete_profile(&mut self, name: &str) {
-        let Some(path) = self.profile_context.path.clone() else {
-            self.message =
-                Some("Could not delete profile: profiles file is not configured".to_string());
-            return;
-        };
-        if !self.profile_context.writable {
-            self.message = Some(format!(
-                "Could not delete profile \"{name}\": profiles file is invalid or unreadable; left untouched"
-            ));
-            return;
-        }
-        let mut updated = self.profile_context.profiles.clone();
-        if updated
-            .remove(&self.profile_context.device_key, name)
-            .is_none()
-        {
-            return;
-        }
-        match eq_profiles::save_to_path(&path, &updated) {
-            Ok(()) => {
-                self.profile_context.profiles = updated;
-                self.message = Some(format!("Deleted profile \"{name}\""));
-            }
-            Err(error) => {
-                self.message = Some(format!("Could not delete profile \"{name}\": {error}"));
+        fn save_custom_profile(&mut self, editor: &CustomEqEditor, name: &str) {
+            let profile = EqProfile::Custom(editor.bands.clone());
+            match validate_custom_profile(name, &profile, &editor.info) {
+                Ok(bands) => self.save_profile(name, EqProfile::Custom(bands)),
+                Err(error) => self.message = Some(error),
             }
         }
-    }
-    fn handle_custom_profile_prompt_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
-        profile_prompt_key!(self, editor, code, save_custom_profile);
-    }
-    fn handle_parametric_profile_prompt_key(
-        &mut self,
-        editor: &mut ParametricEditor,
-        code: KeyCode,
-    ) {
-        profile_prompt_key!(self, editor, code, save_parametric_profile);
-    }
-    fn handle_custom_profile_overlay_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) {
-        profile_overlay_key!(self, editor, code, validate_custom_profile, &editor.info);
-    }
-    fn handle_parametric_profile_overlay_key(
-        &mut self,
-        editor: &mut ParametricEditor,
-        code: KeyCode,
-    ) {
-        profile_overlay_key!(
-            self,
-            editor,
-            code,
-            validate_parametric_profile,
-            editor.info.as_ref()
-        );
+        fn save_parametric_profile(&mut self, editor: &ParametricEditor, name: &str) {
+            let profile = EqProfile::Parametric(editor.bands.clone());
+            match validate_parametric_profile(name, &profile, editor.info.as_ref()) {
+                Ok(bands) => self.save_profile(name, EqProfile::Parametric(bands)),
+                Err(error) => self.message = Some(error),
+            }
+        }
+        fn delete_profile(&mut self, name: &str) {
+            let Some(path) = self.profile_context.path.clone() else { self.message = Some("Could not delete profile: profiles file is not configured".to_string()); return; };
+            if !self.profile_context.writable { self.message = Some(format!("Could not delete profile \"{name}\": profiles file is invalid or unreadable; left untouched")); return; }
+            let mut updated = self.profile_context.profiles.clone();
+            if updated.remove(&self.profile_context.device_key, name).is_none() { return; }
+            match eq_profiles::save_to_path(&path, &updated) {
+                Ok(()) => { self.profile_context.profiles = updated; self.message = Some(format!("Deleted profile \"{name}\"")); }
+                Err(error) => self.message = Some(format!("Could not delete profile \"{name}\": {error}")),
+            }
+        }
+        fn handle_custom_profile_prompt_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) { profile_prompt_key!(self, editor, code, save_custom_profile); }
+        fn handle_parametric_profile_prompt_key(&mut self, editor: &mut ParametricEditor, code: KeyCode) { profile_prompt_key!(self, editor, code, save_parametric_profile); }
+        fn handle_custom_profile_overlay_key(&mut self, editor: &mut CustomEqEditor, code: KeyCode) { profile_overlay_key!(self, editor, code, validate_custom_profile, &editor.info); }
+        fn handle_parametric_profile_overlay_key(&mut self, editor: &mut ParametricEditor, code: KeyCode) { profile_overlay_key!(self, editor, code, validate_parametric_profile, editor.info.as_ref()); }
     }
     impl_methods! {
         pub fn view(&self) -> &DeviceView { &self.view }
@@ -1551,186 +1376,90 @@ impl DeviceEditor {
             )
         }
     }
-    fn begin_numeric_edit(&mut self, row: DeviceRow) -> DeviceOutcome {
-        let Some(value) = self.numeric_value(row) else {
-            return DeviceOutcome::Continue;
-        };
-        self.numeric_edit = Some(NumericEdit {
-            row,
-            buffer: value.to_string(),
-            // Let the first typed digit replace the prefilled value.
-            fresh: true,
-        });
-        self.message = None;
-        DeviceOutcome::Continue
-    }
-    fn handle_numeric_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
-        let Some(edit) = self.numeric_edit.clone() else {
-            return DeviceOutcome::Continue;
-        };
-        match key.code {
-            KeyCode::Char(character) if character.is_ascii_digit() => {
-                let buffer = if edit.fresh {
-                    String::new()
-                } else {
-                    edit.buffer.clone()
-                };
-                let candidate = format!("{buffer}{character}");
-                match candidate.parse::<u16>() {
-                    Ok(value) if value <= u16::from(edit.max()) => {
-                        self.numeric_edit = Some(NumericEdit {
-                            row: edit.row,
-                            buffer: candidate,
-                            fresh: false,
-                        });
-                        self.message = None;
-                    }
-                    _ => {
-                        self.numeric_edit = Some(NumericEdit {
-                            row: edit.row,
-                            buffer: edit.buffer.clone(),
-                            fresh: false,
-                        });
-                        self.message = Some(edit.validation_message());
-                    }
-                }
-                DeviceOutcome::Continue
-            }
-            KeyCode::Backspace => {
-                let mut buffer = edit.buffer;
-                buffer.pop();
-                self.numeric_edit = Some(NumericEdit {
-                    row: edit.row,
-                    buffer,
-                    fresh: false,
-                });
-                self.message = None;
-                DeviceOutcome::Continue
-            }
-            KeyCode::Enter => match edit.buffer.parse::<u16>() {
-                Ok(value) if value <= u16::from(edit.max()) => {
-                    let level = value as u8;
-                    self.numeric_edit = None;
-                    self.message = None;
-                    if level == self.numeric_value(edit.row).unwrap_or(0) {
-                        DeviceOutcome::Continue
-                    } else {
-                        Self::numeric_outcome(edit.row, level)
-                    }
-                }
-                _ => {
-                    self.message = Some(edit.validation_message());
+    impl_methods! {
+        fn begin_numeric_edit(&mut self, row: DeviceRow) -> DeviceOutcome {
+            let Some(value) = self.numeric_value(row) else { return DeviceOutcome::Continue; };
+            self.numeric_edit = Some(NumericEdit { row, buffer: value.to_string(), fresh: true });
+            self.message = None;
+            DeviceOutcome::Continue
+        }
+        fn handle_numeric_edit(&mut self, key: KeyEvent) -> DeviceOutcome {
+            let Some(edit) = self.numeric_edit.clone() else { return DeviceOutcome::Continue; };
+            match key.code {
+                KeyCode::Char(character) if character.is_ascii_digit() => {
+                    let buffer = if edit.fresh { String::new() } else { edit.buffer.clone() };
+                    let candidate = format!("{buffer}{character}");
+                    let valid = candidate.parse::<u16>().is_ok_and(|value| value <= u16::from(edit.max()));
+                    if valid { self.message = None; }
+                    let buffer = if valid { candidate } else { self.message = Some(edit.validation_message()); edit.buffer.clone() };
+                    self.numeric_edit = Some(NumericEdit { row: edit.row, buffer, fresh: false });
                     DeviceOutcome::Continue
                 }
-            },
-            KeyCode::Esc => {
-                self.numeric_edit = None;
-                self.message = None;
-                DeviceOutcome::Continue
+                KeyCode::Backspace => {
+                    let mut buffer = edit.buffer;
+                    buffer.pop();
+                    self.numeric_edit = Some(NumericEdit { row: edit.row, buffer, fresh: false });
+                    self.message = None;
+                    DeviceOutcome::Continue
+                }
+                KeyCode::Enter => match edit.buffer.parse::<u16>() {
+                    Ok(value) if value <= u16::from(edit.max()) => {
+                        let level = value as u8;
+                        self.numeric_edit = None;
+                        self.message = None;
+                        if level == self.numeric_value(edit.row).unwrap_or(0) { DeviceOutcome::Continue } else { Self::numeric_outcome(edit.row, level) }
+                    }
+                    _ => { self.message = Some(edit.validation_message()); DeviceOutcome::Continue }
+                },
+                KeyCode::Esc => { self.numeric_edit = None; self.message = None; DeviceOutcome::Continue }
+                _ => DeviceOutcome::Continue,
             }
-            _ => DeviceOutcome::Continue,
         }
     }
 }
-fn default_parametric_band(info: Option<&EqualizerInfo>) -> ParametricBand {
-    ParametricBand {
-        freq: 1000,
-        gain: info.map_or(0.0, |info| info.clamp_gain(info.baseline)),
-        q: 1.0,
-        kind: ParametricKind::Peaking,
+impl_methods! {
+    fn default_parametric_band(info: Option<&EqualizerInfo>) -> ParametricBand { ParametricBand { freq: 1000, gain: info.map_or(0.0, |info| info.clamp_gain(info.baseline)), q: 1.0, kind: ParametricKind::Peaking } }
+    fn step_frequency(freq: u16, direction: i8) -> u16 {
+        let ratio = 2f64.powf(1.0 / 12.0);
+        let raw = if direction > 0 { (f64::from(freq) * ratio).round() } else { (f64::from(freq) / ratio).round() };
+        let mut next = raw.clamp(f64::from(PARAMETRIC_FREQ_MIN), f64::from(PARAMETRIC_FREQ_MAX)) as u16;
+        if direction > 0 && freq < PARAMETRIC_FREQ_MAX && next <= freq { next = freq.saturating_add(1).min(PARAMETRIC_FREQ_MAX); }
+        if direction < 0 && freq > PARAMETRIC_FREQ_MIN && next >= freq { next = freq.saturating_sub(1).max(PARAMETRIC_FREQ_MIN); }
+        next
     }
-}
-fn step_frequency(freq: u16, direction: i8) -> u16 {
-    let ratio = 2f64.powf(1.0 / 12.0);
-    let raw = if direction > 0 {
-        (f64::from(freq) * ratio).round()
-    } else {
-        (f64::from(freq) / ratio).round()
-    };
-    let mut next = raw.clamp(
-        f64::from(PARAMETRIC_FREQ_MIN),
-        f64::from(PARAMETRIC_FREQ_MAX),
-    ) as u16;
-    if direction > 0 && freq < PARAMETRIC_FREQ_MAX && next <= freq {
-        next = freq.saturating_add(1).min(PARAMETRIC_FREQ_MAX);
+    fn coarse_frequency(freq: u16, direction: i8) -> u16 {
+        let raw = if direction > 0 { u32::from(freq).saturating_mul(2) } else { (f64::from(freq) / 2.0).round() as u32 };
+        raw.clamp(u32::from(PARAMETRIC_FREQ_MIN), u32::from(PARAMETRIC_FREQ_MAX)) as u16
     }
-    if direction < 0 && freq > PARAMETRIC_FREQ_MIN && next >= freq {
-        next = freq.saturating_sub(1).max(PARAMETRIC_FREQ_MIN);
+    fn normalize_q(value: f64) -> f64 {
+        let rounded = (value * 100.0).round() / 100.0;
+        let clamped = rounded.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX);
+        if clamped == 0.0 { 0.0 } else { clamped }
     }
-    next
-}
-fn coarse_frequency(freq: u16, direction: i8) -> u16 {
-    let raw = if direction > 0 {
-        u32::from(freq).saturating_mul(2)
-    } else {
-        (f64::from(freq) / 2.0).round() as u32
-    };
-    raw.clamp(
-        u32::from(PARAMETRIC_FREQ_MIN),
-        u32::from(PARAMETRIC_FREQ_MAX),
-    ) as u16
-}
-fn normalize_q(value: f64) -> f64 {
-    let rounded = (value * 100.0).round() / 100.0;
-    let clamped = rounded.clamp(PARAMETRIC_Q_MIN, PARAMETRIC_Q_MAX);
-    if clamped == 0.0 { 0.0 } else { clamped }
-}
-fn adjust_q(q: f64, direction: i8, coarse: bool) -> f64 {
-    let factor = if coarse { 2.0 } else { 1.1 };
-    let value = if direction > 0 {
-        q * factor
-    } else {
-        q / factor
-    };
-    normalize_q(value)
-}
-fn new_band_frequency(bands: &[ParametricBand], selected: usize) -> u16 {
-    let Some(current) = bands.get(selected) else {
-        return 1000;
-    };
-    let mut nearest: Option<(u32, u16, usize)> = None;
-    for (index, band) in bands.iter().enumerate() {
-        if index == selected {
-            continue;
+    fn adjust_q(q: f64, direction: i8, coarse: bool) -> f64 {
+        let factor = if coarse { 2.0 } else { 1.1 };
+        let value = if direction > 0 { q * factor } else { q / factor };
+        normalize_q(value)
+    }
+    fn new_band_frequency(bands: &[ParametricBand], selected: usize) -> u16 {
+        let Some(current) = bands.get(selected) else { return 1000; };
+        let mut nearest: Option<(u32, u16, usize)> = None;
+        for (index, band) in bands.iter().enumerate() {
+            if index == selected { continue; }
+            let candidate = (u32::from(band.freq.abs_diff(current.freq)), band.freq, index);
+            if nearest.is_none_or(|existing| candidate < existing) { nearest = Some(candidate); }
         }
-        let candidate = (
-            u32::from(band.freq.abs_diff(current.freq)),
-            band.freq,
-            index,
-        );
-        if nearest.is_none_or(|existing| candidate < existing) {
-            nearest = Some(candidate);
-        }
+        let Some((_, neighbor_freq, _)) = nearest else { return 1000; };
+        let midpoint = (f64::from(current.freq) * f64::from(neighbor_freq)).sqrt().round() as u32;
+        let midpoint = midpoint.clamp(u32::from(PARAMETRIC_FREQ_MIN), u32::from(PARAMETRIC_FREQ_MAX)) as u16;
+        if midpoint != current.freq { return midpoint; }
+        if current.freq < PARAMETRIC_FREQ_MAX { current.freq.saturating_add(1).max(PARAMETRIC_FREQ_MIN) } else { current.freq.saturating_sub(1).min(PARAMETRIC_FREQ_MAX) }
     }
-    let Some((_, neighbor_freq, _)) = nearest else {
-        return 1000;
-    };
-    let midpoint = (f64::from(current.freq) * f64::from(neighbor_freq))
-        .sqrt()
-        .round() as u32;
-    let midpoint = midpoint.clamp(
-        u32::from(PARAMETRIC_FREQ_MIN),
-        u32::from(PARAMETRIC_FREQ_MAX),
-    ) as u16;
-    if midpoint != current.freq {
-        return midpoint;
+    fn format_number(value: f64) -> String { if value == 0.0 { "0".to_string() } else { value.to_string() } }
+    fn normalize_f64(value: f64) -> f64 {
+        let rounded = (value * 1e9).round() / 1e9;
+        if rounded == 0.0 { 0.0 } else { rounded }
     }
-    if current.freq < PARAMETRIC_FREQ_MAX {
-        current.freq.saturating_add(1).max(PARAMETRIC_FREQ_MIN)
-    } else {
-        current.freq.saturating_sub(1).min(PARAMETRIC_FREQ_MAX)
-    }
-}
-fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_string()
-    } else {
-        value.to_string()
-    }
-}
-fn normalize_f64(value: f64) -> f64 {
-    let rounded = (value * 1e9).round() / 1e9;
-    if rounded == 0.0 { 0.0 } else { rounded }
 }
 #[cfg(test)]
 mod tests {
