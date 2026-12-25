@@ -11,48 +11,29 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// One selectable row in the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Row {
-    DefaultSidetone,
-    Presets,
-    Key(KeyField),
-    Save,
-    Cancel,
-}
+#[rustfmt::skip]
+pub enum Row { DefaultSidetone, Presets, Key(KeyField), Save, Cancel }
 
 /// What the event loop should do after the editor handled a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditorOutcome {
-    Continue,
-    Save(Config),
-    Cancel,
-}
+#[rustfmt::skip]
+pub enum EditorOutcome { Continue, Save(Config), Cancel }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct EditState {
-    active: bool,
-    fresh: bool,
-    buffer: String,
-}
+#[rustfmt::skip]
+struct EditState { active: bool, fresh: bool, buffer: String }
 
 #[derive(Clone, Copy)]
-enum EditKind {
-    Sidetone,
-    Presets,
-}
+#[rustfmt::skip]
+enum EditKind { Sidetone, Presets }
 
 /// State of the modal configuration form.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigEditor {
-    pub config: Config,
-    /// Configuration loaded when the editor opened, used for dirty tracking.
-    pub original: Config,
-    selected: usize,
-    edits: [EditState; 2],
-    capturing_key: Option<KeyField>,
-    pub message: Option<String>,
-}
+#[rustfmt::skip]
+pub struct ConfigEditor { pub config: Config, pub original: Config, selected: usize, edits: [EditState; 2], capturing_key: Option<KeyField>, pub message: Option<String> }
 
 macro_rules! getters { ($($vis:vis fn $name:ident(&self) -> $ret:ty = |$this:ident| $body:expr;)*) => { $($vis fn $name(&self) -> $ret { let $this = self; $body })* }; }
+macro_rules! editor_fields { ($($field:ident: $value:expr),* $(,)?) => { Self { $($field: $value),* } }; }
 macro_rules! early { ($($cond:expr => $body:expr),* $(,)?) => { $(if $cond { return $body; })* }; }
 
 impl ConfigEditor {
@@ -68,25 +49,14 @@ impl ConfigEditor {
         let original = config.clone();
         let message = config.keys.conflict().map(|conflict| conflict.to_string());
 
-        Self {
-            config,
-            original,
-            selected: 0,
-            edits: [EditState::default(), EditState::default()],
-            capturing_key: None,
-            message,
-        }
+        editor_fields! { config: config, original: original, selected: 0, edits: [EditState::default(), EditState::default()], capturing_key: None, message: message }
     }
 
     getters! {
-        pub fn selected(&self) -> usize = |this| this.selected;
-        pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
-        pub fn is_editing_sidetone(&self) -> bool = |this| this.edits[0].active;
-        pub fn sidetone_buffer(&self) -> &str = |this| &this.edits[0].buffer;
-        pub fn is_editing_presets(&self) -> bool = |this| this.edits[1].active;
-        pub fn presets_buffer(&self) -> &str = |this| &this.edits[1].buffer;
-        pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key;
-        pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
+        pub fn selected(&self) -> usize = |this| this.selected; pub fn selected_row(&self) -> Row = |this| Self::rows().get(this.selected).copied().unwrap_or(Row::DefaultSidetone);
+        pub fn is_editing_sidetone(&self) -> bool = |this| this.edits[0].active; pub fn sidetone_buffer(&self) -> &str = |this| &this.edits[0].buffer;
+        pub fn is_editing_presets(&self) -> bool = |this| this.edits[1].active; pub fn presets_buffer(&self) -> &str = |this| &this.edits[1].buffer;
+        pub fn capturing_key(&self) -> Option<KeyField> = |this| this.capturing_key; pub fn is_dirty(&self) -> bool = |this| this.config != this.original;
     }
 
     fn goto(&mut self, index: usize) -> EditorOutcome {
@@ -102,26 +72,17 @@ impl ConfigEditor {
 
     fn page(&mut self, up: bool) -> EditorOutcome {
         let last = Self::rows().len() - 1;
-        let current = self.selected.min(last);
-        let target = if up {
-            current.saturating_sub(PAGE_STEP)
-        } else {
-            current + PAGE_STEP
-        };
-        self.goto(target.min(last))
+        let cur = self.selected.min(last);
+        let step = PAGE_STEP as isize * (1 - 2 * up as isize);
+        self.goto((cur as isize + step).clamp(0, last as isize) as usize)
     }
 
     /// Apply one key press to the form.
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorOutcome {
-        match (
-            self.edits[0].active,
-            self.edits[1].active,
-            self.capturing_key.is_some(),
-        ) {
-            (true, _, _) => return self.handle_edit(key, EditKind::Sidetone),
-            (_, true, _) => return self.handle_edit(key, EditKind::Presets),
-            (_, _, true) => return self.handle_capture(key),
-            _ => {}
+        early! {
+            self.edits[0].active => self.handle_edit(key, EditKind::Sidetone),
+            self.edits[1].active => self.handle_edit(key, EditKind::Presets),
+            self.capturing_key.is_some() => self.handle_capture(key),
         }
         match key.code {
             KeyCode::Up | KeyCode::BackTab => self.step(-1),
@@ -139,8 +100,7 @@ impl ConfigEditor {
                 if character == ' ' && matches!(self.selected_row(), Row::Save | Row::Cancel) {
                     self.activate()
                 } else {
-                    self.type_character(character);
-                    EditorOutcome::Continue
+                    self.type_character(character)
                 }
             }
             _ => EditorOutcome::Continue,
@@ -202,23 +162,13 @@ impl ConfigEditor {
     /// Returns whether the binding was applied. A reserved key leaves the
     /// configuration untouched and keeps the error visible.
     fn bind_key(&mut self, field: KeyField, key: KeyBinding) -> bool {
-        match self.config.keys.assign_or_swap(field, key) {
-            Ok(swapped) => {
-                // A different field may still carry a conflict loaded from an
-                // older config, so re-check the whole set.
-                self.message = self
-                    .config
-                    .keys
-                    .conflict()
-                    .map(|conflict| conflict.to_string())
-                    .or_else(|| swapped.map(|other| format!("Swapped with {}", other.name())));
-                true
-            }
-            Err(conflict) => {
-                self.message = Some(conflict.to_string());
-                false
-            }
-        }
+        let result = self.config.keys.assign_or_swap(field, key);
+        let msg = self.config.keys.conflict().map(|c| c.to_string());
+        self.message = match &result {
+            Ok(swapped) => msg.or_else(|| swapped.map(|o| format!("Swapped with {}", o.name()))),
+            Err(conflict) => Some(conflict.to_string()),
+        };
+        result.is_ok()
     }
 
     fn handle_capture(&mut self, key: KeyEvent) -> EditorOutcome {
@@ -237,9 +187,8 @@ impl ConfigEditor {
     }
 
     fn handle_edit(&mut self, key: KeyEvent, kind: EditKind) -> EditorOutcome {
-        if matches!(kind, EditKind::Presets) && key.kind == KeyEventKind::Release {
-            return EditorOutcome::Continue;
-        }
+        let release = key.kind == KeyEventKind::Release;
+        early! { release && matches!(kind, EditKind::Presets) => EditorOutcome::Continue }
         match key.code {
             KeyCode::Char(character) => self.edit_char(kind, character),
             KeyCode::Backspace => self.edit_release(kind, false),
