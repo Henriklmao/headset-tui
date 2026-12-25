@@ -35,102 +35,81 @@ const MAIN_MIN_HEIGHT: u16 = 3;
 /// Message shown when the terminal is below the minimum supported size.
 pub const TOO_SMALL_MESSAGE: &str = "Terminal too small — need at least 40x12";
 
-/// Wrap the verbose capabilities summary to `width` terminal columns.
-///
-/// An empty capability list yields no lines. Every returned line fits within
-/// `width`, splitting individual capability names if they are too long.
 fn wrap_capabilities(capabilities: &[String], width: usize) -> Vec<String> {
     if capabilities.is_empty() {
         return Vec::new();
     }
-
     let width = width.max(1);
     let indent = "    ";
     let mut lines: Vec<String> = Vec::new();
     let mut current = format!("  Capabilities ({}):", capabilities.len());
-    let mut first_line = true;
     let mut has_item = false;
-
     for (index, capability) in capabilities.iter().enumerate() {
-        let mut item = capability.trim().to_string();
-        if index + 1 < capabilities.len() {
-            item.push(',');
-        }
+        let suffix = if index + 1 < capabilities.len() {
+            ","
+        } else {
+            ""
+        };
+        let item = format!("{}{suffix}", capability.trim());
         let item_chars: Vec<char> = item.chars().collect();
-
-        let separator = if has_item || first_line { " " } else { "" };
-        let available = width.saturating_sub(current.chars().count() + separator.chars().count());
+        let available = width.saturating_sub(current.chars().count() + 1);
         if item_chars.len() <= available {
-            current.push_str(separator);
+            current.push(' ');
             current.push_str(&item);
             has_item = true;
             continue;
         }
-
-        if has_item || first_line {
-            lines.push(std::mem::take(&mut current));
-            current = indent.to_string();
-            first_line = false;
-        }
-
+        lines.push(std::mem::take(&mut current));
+        current = indent.to_string();
         let available = width.saturating_sub(current.chars().count());
         if item_chars.len() <= available {
             current.push_str(&item);
             has_item = true;
             continue;
         }
-
         let mut position = 0;
         while position < item_chars.len() {
             if current.chars().count() >= width {
                 lines.push(std::mem::take(&mut current));
-                current = indent.to_string();
-                if current.chars().count() >= width {
-                    current.clear();
-                }
+                current = if width > 4 {
+                    indent.to_string()
+                } else {
+                    String::new()
+                };
             }
             let available = width.saturating_sub(current.chars().count());
-            if available == 0 {
-                lines.push(std::mem::take(&mut current));
-                continue;
-            }
             let end = (position + available).min(item_chars.len());
-            let chunk: String = item_chars[position..end].iter().collect();
-            current.push_str(&chunk);
+            current.extend(item_chars[position..end].iter().copied());
             position = end;
             if position < item_chars.len() {
                 lines.push(std::mem::take(&mut current));
-                current = indent.to_string();
-                if current.chars().count() >= width {
-                    current.clear();
-                }
+                current = if width > 4 {
+                    indent.to_string()
+                } else {
+                    String::new()
+                };
             }
         }
         has_item = true;
     }
-
     if has_item || !current.trim().is_empty() {
         lines.push(current.trim_end().to_string());
     }
-
-    let mut clamped = Vec::new();
-    for line in lines {
-        clamped.extend(wrap_message(&line, width));
-    }
-    clamped
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_message(&line, width))
+        .collect()
 }
 
-fn draw_too_small(f: &mut Frame, area: ratatui::layout::Rect, theme: &Theme) {
-    let width = usize::from(area.width.max(1));
-    let wrapped = wrap_message(TOO_SMALL_MESSAGE, width);
+fn draw_too_small(f: &mut Frame, area: Rect, theme: &Theme) {
+    let wrapped = wrap_message(TOO_SMALL_MESSAGE, usize::from(area.width.max(1)));
     let height = (wrapped.len() as u16).min(area.height);
     let y = area.y + area.height.saturating_sub(height) / 2;
-    let rect = ratatui::layout::Rect::new(area.x, y, area.width, height);
     let text: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
     let paragraph = Paragraph::new(text)
         .alignment(Alignment::Center)
         .style(theme.warning());
-    f.render_widget(paragraph, rect);
+    f.render_widget(paragraph, Rect::new(area.x, y, area.width, height));
 }
 
 struct Overlays<'a> {
@@ -141,119 +120,45 @@ struct Overlays<'a> {
     theme: &'a Theme,
 }
 
-pub fn draw_with_modal(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: None,
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
+macro_rules! draw_wrapper {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident($($arg:ident: $ty:ty),*) => $($field:ident: $value:expr),* $(,)?
+    ) => {
+        $(#[$meta])*
+        pub fn $name(
+            f: &mut Frame,
+            state: &UiState,
+            keys: &KeyConfig,
+            $($arg: $ty,)*
+            theme: &Theme,
+        ) {
+            draw_with_overlays(f, state, keys, Overlays { $($field: $value,)* theme });
+        }
+    };
 }
 
-/// Draw the main screen with the optional configuration modal and help
-/// overlay.
-#[allow(dead_code)]
-pub fn draw_with_help(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    show_help: bool,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: show_help.then_some(0),
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the help overlay at a saved scroll offset.
-pub fn draw_with_help_scroll(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    scroll: usize,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: Some(scroll),
-            device: None,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the optional device controls modal.
-pub fn draw_with_device(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    editor: Option<&ConfigEditor>,
-    device: Option<&DeviceEditor>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor,
-            help_scroll: None,
-            device,
-            picker: None,
-            theme,
-        },
-    );
-}
-
-/// Draw the main screen with the headset picker modal.
-pub fn draw_with_picker(
-    f: &mut Frame,
-    state: &UiState,
-    keys: &KeyConfig,
-    picker: Option<&DevicePicker>,
-    theme: &Theme,
-) {
-    draw_with_overlays(
-        f,
-        state,
-        keys,
-        Overlays {
-            editor: None,
-            help_scroll: None,
-            device: None,
-            picker,
-            theme,
-        },
-    );
-}
+draw_wrapper!(
+    fn draw_with_modal(editor: Option<&ConfigEditor>) =>
+        editor: editor, help_scroll: None, device: None, picker: None,
+);
+draw_wrapper!(
+    #[allow(dead_code)]
+    fn draw_with_help(editor: Option<&ConfigEditor>, show_help: bool) =>
+        editor: editor, help_scroll: show_help.then_some(0), device: None, picker: None,
+);
+draw_wrapper!(
+    fn draw_with_help_scroll(editor: Option<&ConfigEditor>, scroll: usize) =>
+        editor: editor, help_scroll: Some(scroll), device: None, picker: None,
+);
+draw_wrapper!(
+    fn draw_with_device(editor: Option<&ConfigEditor>, device: Option<&DeviceEditor>) =>
+        editor: editor, help_scroll: None, device: device, picker: None,
+);
+draw_wrapper!(
+    fn draw_with_picker(picker: Option<&DevicePicker>) =>
+        editor: None, help_scroll: None, device: None, picker: picker,
+);
 
 fn overlay_footer_budget(area_height: u16, picker_open: bool) -> usize {
     let inner_height = area_height.saturating_sub(2);
@@ -614,19 +519,19 @@ fn draw_with_overlays(f: &mut Frame, state: &UiState, keys: &KeyConfig, overlays
     footer::draw_footer(f, chunks[3], &footer_lines, theme);
 }
 
-/// Logical lines of the key help overlay before width-aware wrapping.
-pub fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> {
-    help::help_overlay_lines(keys, presets)
+macro_rules! delegate_help {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $path:path;)*) => {
+        $(
+            pub fn $name($($arg: $ty),*) -> $ret {
+                $path($($arg),*)
+            }
+        )*
+    };
 }
-
-/// Number of wrapped help overlay lines at `terminal_width`.
-pub fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize {
-    help::wrapped_help_line_count(keys, presets, terminal_width)
-}
-
-/// Number of help overlay lines visible at `terminal_height`.
-pub fn help_visible_lines(total: usize, terminal_height: u16) -> usize {
-    help::visible_help_lines(total, terminal_height)
+delegate_help! {
+    fn help_overlay_lines(keys: &KeyConfig, presets: &[u8; 5]) -> Vec<String> => help::help_overlay_lines;
+    fn help_overlay_line_count(keys: &KeyConfig, presets: &[u8; 5], terminal_width: u16) -> usize => help::wrapped_help_line_count;
+    fn help_visible_lines(total: usize, terminal_height: u16) -> usize => help::visible_help_lines;
 }
 
 #[cfg(test)]
