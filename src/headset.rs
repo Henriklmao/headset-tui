@@ -407,7 +407,7 @@ impl Headset for HeadsetControl {
     fn devices(&self) -> Result<Vec<DeviceSummary>, HeadsetError> {
         // Listing devices never passes -d for the selected device.
         let command = Self::with_device(self.mode, None).command();
-        parse_devices(&Self::query_output(command)?)
+        parse_devices_for_mode(&Self::query_output(command)?, self.mode)
     }
     fn set_sidetone(&self, level: u8) -> Result<(), HeadsetError> {
         Self::run_write_command(self.write_command(&["-s", &level.to_string()]))
@@ -537,14 +537,15 @@ pub fn parse_status(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let device = output.devices.first().ok_or(HeadsetError::NoDevice)?;
     Ok(status_from_device(device))
 }
+fn is_mock_name(vendor: &str, product: &str) -> bool {
+    vendor == "HeadsetControl" || product == "Test Device"
+}
 fn parse_status_prefer_mock(json: &[u8]) -> Result<HeadsetStatus, HeadsetError> {
     let output: HeadsetControlOutput = serde_json::from_slice(json).map_err(parse_error)?;
-    let is_mock = |device: &&Device| device.vendor == "HeadsetControl" || device.product == "Test Device";
     let device = output
         .devices
         .iter()
-        .find(is_mock)
-        .or_else(|| output.devices.first())
+        .find(|device| is_mock_name(&device.vendor, &device.product))
         .ok_or(HeadsetError::NoDevice)?;
     Ok(status_from_device(device))
 }
@@ -610,6 +611,20 @@ pub fn parse_devices(json: &[u8]) -> Result<Vec<DeviceSummary>, HeadsetError> {
         })
         .collect();
     Ok(summaries)
+}
+fn parse_devices_for_mode(
+    json: &[u8],
+    mode: Mode,
+) -> Result<Vec<DeviceSummary>, HeadsetError> {
+    let devices = parse_devices(json)?;
+    if mode.is_test() {
+        Ok(devices
+            .into_iter()
+            .filter(|device| is_mock_name(&device.vendor, &device.product))
+            .collect())
+    } else {
+        Ok(devices)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadsetError {
@@ -1673,6 +1688,21 @@ mod tests {
         assert_eq!(status.battery_level, 42);
         assert_eq!(status.device_name, "Test Device");
         assert_eq!(parse_status(json).unwrap().device_name, "Real Headset");
+        assert_eq!(
+            parse_status_prefer_mock(br#"{"devices": []}"#).unwrap_err(),
+            HeadsetError::NoDevice
+        );
+    }
+
+    #[test]
+    fn test_mode_device_list_hides_connected_real_devices() {
+        let test_devices = parse_devices_for_mode(MULTI_DEVICE_FIXTURE.as_bytes(), Mode::Test).unwrap();
+        let normal_devices = parse_devices_for_mode(MULTI_DEVICE_FIXTURE.as_bytes(), Mode::Normal).unwrap();
+
+        assert_eq!(test_devices.len(), 1);
+        assert_eq!(test_devices[0].product, "Test Device");
+        assert_eq!(test_devices[0].vendor, "HeadsetControl");
+        assert_eq!(normal_devices.len(), 3);
     }
 
     #[test]
