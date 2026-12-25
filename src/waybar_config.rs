@@ -82,22 +82,13 @@ pub fn install_default() -> Result<Option<(Outcome, PathBuf)>, Error> {
         return Ok(None);
     };
     let terminal = detect_terminal()?;
-    let outcome = install_in_file(&path, &terminal)?;
-    Ok(Some((outcome, path)))
+    Ok(Some((install_in_file(&path, &terminal)?, path)))
 }
-
 fn find_config() -> Result<Option<PathBuf>, Error> {
-    let base = dirs::config_dir().ok_or(Error::NoHome)?;
-    let waybar = base.join("waybar");
-    for name in ["config.jsonc", "config.json", "config"] {
-        let candidate = waybar.join(name);
-        if candidate.is_file() {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
+    let waybar = dirs::config_dir().ok_or(Error::NoHome)?.join("waybar");
+    let candidates = ["config.jsonc", "config.json", "config"].map(|name| waybar.join(name));
+    Ok(candidates.into_iter().find(|path| path.is_file()))
 }
-
 fn has_executable(name: &str) -> bool {
     let Some(paths) = env::var_os("PATH") else {
         return false;
@@ -164,100 +155,64 @@ fn module_definition(terminal: &str) -> String {
     )
 }
 
+fn line_indent(gap: &str) -> Option<String> {
+    let tail = gap.rsplit_once('\n')?.1;
+    let end = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+    Some(tail[..end].to_string())
+}
 /// Edit `path` in place with the module definition for `terminal`.
 pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     validate_terminal(terminal)?;
-
     // Follow symlinks so a dotfiles-managed config keeps its symlink.
     let canonical = fs::canonicalize(path)?;
     let input = fs::read_to_string(&canonical)?;
     let (tokens, matching, analysis) = parse_document(&input)?;
     let root_has_members = analysis.root_close > analysis.root_open + 1;
-
-    let mut edits: Vec<Edit> = Vec::new();
-    let mut added_definition = false;
-    let mut added_to_modules_right = false;
-
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    let (mut added_definition, mut added_to_modules_right) = (false, false);
     if !analysis.has_definition {
         added_definition = true;
         let block = module_definition(terminal);
-        let text = if root_has_members {
-            format!("\n{block},")
-        } else {
-            format!("\n{block}\n")
-        };
-        edits.push(Edit {
-            position: tokens[analysis.root_open].end,
-            text,
-        });
+        let sep = if root_has_members { "," } else { "\n" };
+        let text = format!("\n{block}{sep}");
+        edits.push((tokens[analysis.root_open].end, text));
     }
-
     if let Some(open_index) = analysis.modules_right
         && !analysis.contains_module
     {
         added_to_modules_right = true;
         let open = tokens[open_index];
-        let close_index = matching
-            .get(open_index)
-            .and_then(|value| *value)
-            .ok_or_else(|| Error::InvalidJsonc("unclosed modules-right array".to_string()))?;
-        let empty = open_index + 1 >= close_index;
-        let next_start = tokens
-            .get(open_index + 1)
-            .map_or(open.end, |token| token.start);
+        let close = close_for(&matching, open_index, "unclosed modules-right array")?;
+        let empty = open_index + 1 >= close;
+        let next = tokens.get(open_index + 1);
+        let next_start = next.map_or(open.end, |t| t.start);
         let gap = input.get(open.end..next_start.max(open.end)).unwrap_or("");
-        let indent = gap.rfind('\n').map(|newline| {
-            gap[newline + 1..]
-                .chars()
-                .take_while(|character| matches!(character, ' ' | '\t'))
-                .collect::<String>()
-        });
-
-        let text = match (empty, indent) {
-            (true, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\""),
-            (true, None) => format!("\"{MODULE_NAME}\""),
-            (false, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\","),
-            (false, None) => format!("\"{MODULE_NAME}\", "),
-        };
-        edits.push(Edit {
-            position: open.end,
-            text,
-        });
+        let indent = line_indent(gap);
+        let text = match_map! { (empty, indent);
+        (true, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\""), (true, None) => format!("\"{MODULE_NAME}\""),
+        (false, Some(indent)) => format!("\n{indent}\"{MODULE_NAME}\","), (false, None) => format!("\"{MODULE_NAME}\", ") };
+        edits.push((open.end, text));
     }
-
-    if edits.is_empty() {
-        return Ok(Outcome::AlreadyConfigured);
-    }
-
+    skip_if!(edits.is_empty() => return Ok(Outcome::AlreadyConfigured));
     let mut updated = input;
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.position));
-    for edit in edits {
-        updated.insert_str(edit.position, &edit.text);
+    edits.sort_by_key(|(position, _)| std::cmp::Reverse(*position));
+    for (position, text) in edits {
+        updated.insert_str(position, &text);
     }
-
-    // Refuse to write a config that our own scanner cannot read back.
     parse_document(&updated)?;
     write_atomic(&canonical, &updated)?;
-
+    let has_modules_right = analysis.modules_right.is_some();
     Ok(Outcome::Updated {
         added_definition,
         added_to_modules_right,
-        has_modules_right: analysis.modules_right.is_some(),
+        has_modules_right,
     })
 }
-
-struct Edit {
-    position: usize,
-    text: String,
-}
-
 fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
     let metadata = fs::metadata(path)?;
-    let backup = with_suffix(path, ".bak");
-    fs::copy(path, &backup)?;
-
+    fs::copy(path, with_suffix(path, ".bak"))?;
     let temporary = with_suffix(path, &format!(".tmp.{}", std::process::id()));
-    let result = (|| -> Result<(), io::Error> {
+    let result = (|| -> io::Result<()> {
         let mut file = fs::File::create(&temporary)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
@@ -265,13 +220,11 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
         fs::set_permissions(&temporary, metadata.permissions())?;
         fs::rename(&temporary, path)
     })();
-
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result.map_err(Error::Io)
 }
-
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
