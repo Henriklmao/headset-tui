@@ -60,6 +60,8 @@ impl EqProfiles {
 fn_table! {
     fn named(name: &str, reason: impl std::fmt::Display) -> String { format!("Profile \"{name}\": {reason}") }
     fn sanitize(text: &str) -> String { text.escape_debug().to_string() }
+    fn create_new_temp_file(path: &Path) -> io::Result<fs::File> { OpenOptions::new().write(true).create_new(true).open(path) }
+    fn invalid_path_error() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid profiles path") }
     pub fn validate_profile_name(input: &str) -> Result<String, String> {
         let name = input.trim();
         bail!(input.chars().any(char::is_control) => "Profile name cannot contain control characters".to_string());
@@ -174,61 +176,33 @@ fn temp_path_for(parent: &Path, file_name: &std::ffi::OsStr, counter: u64) -> Pa
     temp_name.push(format!(".tmp.{}.{counter}", std::process::id()));
     parent.join(temp_name)
 }
-
-fn create_new_temp_file(path: &Path) -> io::Result<fs::File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-/// Atomically write profiles to `path`, creating parent directories.
-///
-/// The content is written to a fresh temporary file in the same directory
-/// (created with `create_new`, never following or truncating a pre-existing
-/// path), synced, and renamed over the target. On failure only the temporary
-/// file created by this call is removed and any existing target is left
-/// untouched.
 pub fn save_to_path(path: &Path, profiles: &EqProfiles) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    parent.iter().try_for_each(fs::create_dir_all)?;
     let content = toml::to_string_pretty(profiles).map_err(io::Error::other)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid profiles path"))?;
-
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = path.file_name() else {
+        return Err(invalid_path_error());
+    };
     let mut attempts = 0u64;
     let (temp_path, mut file) = loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = temp_path_for(parent, file_name, counter);
         match create_new_temp_file(&candidate) {
             Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
-                attempts += 1;
-                continue;
-            }
-            Err(err) => return Err(err),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => attempts += 1,
+            Err(e) => return Err(e),
         }
     };
-
-    let result = (|| -> io::Result<()> {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)
-    })();
-
+    let result = file.write_all(content.as_bytes());
+    let result = result.and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp_path, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
     result
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
