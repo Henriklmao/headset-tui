@@ -16,63 +16,42 @@ use std::path::{Path, PathBuf};
 pub const MODULE_NAME: &str = "custom/headsetcontrol";
 
 const BINARY_PATH: &str = "/usr/bin/headset-tui";
+const NO_TERMINAL: &str = "neither alacritty nor kitty was found and $TERMINAL is not set";
 macro_rules! match_map { ($v:expr; $($p:pat $(if $g:expr)? => $e:expr),+ $(,)?) => { match $v { $($p $(if $g)? => $e),+ } }; }
 macro_rules! decl { ($($item:item)*) => { $($item)* }; }
 macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
 
-/// Result of an installation run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// The module definition and `modules-right` entry already exist.
-    AlreadyConfigured,
-    /// The configuration file was changed.
-    Updated {
-        added_definition: bool,
-        added_to_modules_right: bool,
-        has_modules_right: bool,
-    },
+decl! {
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum Outcome { AlreadyConfigured, Updated { added_definition: bool, added_to_modules_right: bool, has_modules_right: bool } }
+    impl Outcome { fn updated((added_definition, added_to_modules_right, has_modules_right): (bool, bool, bool)) -> Self { Self::Updated { added_definition, added_to_modules_right, has_modules_right } } }
+    #[derive(Debug)] pub enum Error { Io(io::Error), InvalidJsonc(String), InvalidTerminal, NoHome, NoTerminal }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, String, Other }
+    #[derive(Debug, Clone, Copy)] struct Token { kind: Kind, start: usize, end: usize }
+    #[derive(Default)] struct Analysis { root_open: usize, root_close: usize, has_definition: bool, modules_right: Option<usize>, contains_module: bool }
+    impl Analysis { fn new(root_close: usize) -> Self { Self { root_close, ..Default::default() } } }
+    type Parsed = (Vec<Token>, Vec<Option<usize>>, Analysis);
+    struct Member { key: String, value_index: usize }
+    struct Parser<'a> { input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>] }
+    impl<'a> Parser<'a> { fn new(input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>]) -> Self { Self { input, tokens, matching } } }
 }
-
-/// Errors that can happen while installing the Waybar configuration.
-#[derive(Debug)]
-pub enum Error {
-    Io(io::Error),
-    InvalidJsonc(String),
-    InvalidTerminal,
-    NoHome,
-    NoTerminal,
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(err) => write!(f, "{err}"),
-            Error::InvalidJsonc(message) => write!(f, "invalid Waybar config: {message}"),
-            Error::InvalidTerminal => write!(f, "the terminal command contains unsafe characters"),
-            Error::NoHome => write!(f, "could not determine the configuration directory"),
-            Error::NoTerminal => write!(
-                f,
-                "neither alacritty nor kitty was found and $TERMINAL is not set"
-            ),
-        }
+        match_map! { self;
+        Self::Io(err) => write!(f, "{err}"), Self::InvalidJsonc(message) => write!(f, "invalid Waybar config: {message}"),
+        Self::InvalidTerminal => write!(f, "the terminal command contains unsafe characters"), Self::NoHome => write!(f, "could not determine the configuration directory"),
+        Self::NoTerminal => write!(f, "{NO_TERMINAL}"), }
     }
 }
-
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(err) => Some(err),
-            _ => None,
-        }
+        match_map! { self; Self::Io(err) => Some(err), _ => None }
     }
 }
-
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
-        Error::Io(err)
+        Self::Io(err)
     }
 }
-
 /// Find the Waybar config and install the module into it.
 ///
 /// Returns `Ok(None)` when no Waybar config exists. In that case nothing is
@@ -90,16 +69,11 @@ fn find_config() -> Result<Option<PathBuf>, Error> {
     Ok(candidates.into_iter().find(|path| path.is_file()))
 }
 fn has_executable(name: &str) -> bool {
-    let Some(paths) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&paths).any(|directory| {
-        let candidate = directory.join(name);
-        fs::metadata(&candidate)
-            .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
+    env::var_os("PATH").is_some_and(|paths| {
+        env::split_paths(&paths)
+            .any(|dir| fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && is_executable(&m)))
     })
 }
-
 #[cfg(unix)]
 fn is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -112,11 +86,8 @@ fn is_executable(_metadata: &fs::Metadata) -> bool {
 }
 
 fn detect_terminal() -> Result<String, Error> {
-    if has_executable("alacritty") {
-        return Ok("alacritty -e".to_string());
-    }
-    if has_executable("kitty") {
-        return Ok("kitty".to_string());
+    for (name, command) in [("alacritty", "alacritty -e"), ("kitty", "kitty")] {
+        skip_if!(has_executable(name) => return Ok(command.to_string()));
     }
     if let Some(terminal) = env::var_os("TERMINAL") {
         let terminal = terminal.to_string_lossy().trim().to_string();
@@ -127,34 +98,16 @@ fn detect_terminal() -> Result<String, Error> {
     }
     Err(Error::NoTerminal)
 }
-
 fn validate_terminal(terminal: &str) -> Result<(), Error> {
-    if terminal
-        .chars()
-        .any(|character| character.is_control() || matches!(character, '"' | '\\'))
-    {
-        Err(Error::InvalidTerminal)
-    } else {
-        Ok(())
-    }
+    let is_bad = |c: char| c.is_control() || matches!(c, '"' | '\\');
+    let bad = terminal.chars().any(is_bad);
+    (!bad).then_some(()).ok_or(Error::InvalidTerminal)
 }
-
 fn module_definition(terminal: &str) -> String {
     format!(
-        "  \"{MODULE_NAME}\": {{
-    \"exec\": \"{BINARY_PATH} --waybar-status\",
-    \"return-type\": \"json\",
-    \"interval\": 10,
-    \"format\": \"{{text}}\",
-    \"tooltip\": true,
-    \"on-click\": \"{terminal} {BINARY_PATH}\",
-    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",
-    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",
-    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\"
-  }}"
+        "  \"{MODULE_NAME}\": {{\n    \"exec\": \"{BINARY_PATH} --waybar-status\",\n    \"return-type\": \"json\",\n    \"interval\": 10,\n    \"format\": \"{{text}}\",\n    \"tooltip\": true,\n    \"on-click\": \"{terminal} {BINARY_PATH}\",\n    \"on-right-click\": \"bash -c '{BINARY_PATH} --toggle-sidetone &'\",\n    \"on-scroll-up\": \"bash -c '{BINARY_PATH} --increase 1 &'\",\n    \"on-scroll-down\": \"bash -c '{BINARY_PATH} --decrease 1 &'\",\n  }}"
     )
 }
-
 fn line_indent(gap: &str) -> Option<String> {
     let tail = gap.rsplit_once('\n')?.1;
     let end = tail.len() - tail.trim_start_matches([' ', '\t']).len();
@@ -202,11 +155,8 @@ pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     parse_document(&updated)?;
     write_atomic(&canonical, &updated)?;
     let has_modules_right = analysis.modules_right.is_some();
-    Ok(Outcome::Updated {
-        added_definition,
-        added_to_modules_right,
-        has_modules_right,
-    })
+    let flags = (added_definition, added_to_modules_right, has_modules_right);
+    Ok(Outcome::updated(flags))
 }
 fn write_atomic(path: &Path, content: &str) -> Result<(), Error> {
     let metadata = fs::metadata(path)?;
@@ -230,18 +180,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     PathBuf::from(name)
 }
-
-decl! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, String, Other }
-    #[derive(Debug, Clone, Copy)] struct Token { kind: Kind, start: usize, end: usize }
-    #[derive(Default)] struct Analysis { root_open: usize, root_close: usize, has_definition: bool, modules_right: Option<usize>, contains_module: bool }
-    impl Analysis { fn new(root_close: usize) -> Self { Self { root_close, ..Default::default() } } }
-    type Parsed = (Vec<Token>, Vec<Option<usize>>, Analysis);
-    struct Member { key: String, value_index: usize }
-    struct Parser<'a> { input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>] }
-    impl<'a> Parser<'a> { fn new(input: &'a str, tokens: &'a [Token], matching: &'a [Option<usize>]) -> Self { Self { input, tokens, matching } } }
-}
-
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidJsonc(message.into())
 }
