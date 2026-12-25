@@ -1,26 +1,13 @@
 //! Safe, user-level Waybar configuration installer.
-//!
-//! The package installation hook runs as root and therefore must never touch
-//! a user's Waybar configuration. Instead, this module implements
-//! `headset-tui --install-waybar-config`, which is run by the user, edits the
-//! user's own config file atomically, keeps a `.bak` copy, and never kills or
-//! restarts Waybar processes.
-
-use std::env;
-use std::fmt;
-use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// Waybar module name used in `modules-*` arrays and the root config object.
+use std::{env, fmt, fs, io};
 pub const MODULE_NAME: &str = "custom/headsetcontrol";
-
 const BINARY_PATH: &str = "/usr/bin/headset-tui";
 const NO_TERMINAL: &str = "neither alacritty nor kitty was found and $TERMINAL is not set";
 macro_rules! match_map { ($v:expr; $($p:pat $(if $g:expr)? => $e:expr),+ $(,)?) => { match $v { $($p $(if $g)? => $e),+ } }; }
 macro_rules! decl { ($($item:item)*) => { $($item)* }; }
 macro_rules! skip_if { ($($cond:expr => $action:expr);+ $(;)?) => { $(if $cond { $action; })+ }; }
-
 decl! {
     #[derive(Debug, Clone, PartialEq, Eq)] pub enum Outcome { AlreadyConfigured, Updated { added_definition: bool, added_to_modules_right: bool, has_modules_right: bool } }
     impl Outcome { fn updated((added_definition, added_to_modules_right, has_modules_right): (bool, bool, bool)) -> Self { Self::Updated { added_definition, added_to_modules_right, has_modules_right } } }
@@ -52,10 +39,6 @@ impl From<io::Error> for Error {
         Self::Io(err)
     }
 }
-/// Find the Waybar config and install the module into it.
-///
-/// Returns `Ok(None)` when no Waybar config exists. In that case nothing is
-/// created or changed.
 pub fn install_default() -> Result<Option<(Outcome, PathBuf)>, Error> {
     let Some(path) = find_config()? else {
         return Ok(None);
@@ -79,12 +62,10 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
-
 #[cfg(not(unix))]
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
-
 fn detect_terminal() -> Result<String, Error> {
     for (name, command) in [("alacritty", "alacritty -e"), ("kitty", "kitty")] {
         skip_if!(has_executable(name) => return Ok(command.to_string()));
@@ -113,7 +94,6 @@ fn line_indent(gap: &str) -> Option<String> {
     let end = tail.len() - tail.trim_start_matches([' ', '\t']).len();
     Some(tail[..end].to_string())
 }
-/// Edit `path` in place with the module definition for `terminal`.
 pub fn install_in_file(path: &Path, terminal: &str) -> Result<Outcome, Error> {
     validate_terminal(terminal)?;
     // Follow symlinks so a dotfiles-managed config keeps its symlink.
