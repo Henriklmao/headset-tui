@@ -11,6 +11,31 @@ use ratatui::{
 };
 
 use super::Theme;
+macro_rules! span {
+    ($text:expr, $kind:ident) => {
+        FooterSpan {
+            text: $text.into(),
+            kind: FooterSpanKind::$kind,
+        }
+    };
+}
+macro_rules! spans { ($($text:expr => $kind:ident);+ $(;)?) => { vec![$(span!($text, $kind)),+] }; }
+macro_rules! action {
+    ($keys:expr, $label:literal, $group:ident) => {
+        action($keys, $label, FooterGroup::$group)
+    };
+}
+macro_rules! arrow_action {
+    ($arrow:literal, $special:ident, $keys:expr, $label:literal, $group:ident) => {
+        action_with_arrow(
+            $arrow,
+            KeyBinding::Special(SpecialKey::$special),
+            $keys,
+            $label,
+            FooterGroup::$group,
+        )
+    };
+}
 
 /// Maximum number of footer rows the main layout reserves.
 pub(super) const MAX_FOOTER_LINES: usize = 4;
@@ -60,13 +85,6 @@ pub(super) struct FooterSpan {
 }
 
 impl FooterSpan {
-    fn new(text: impl Into<String>, kind: FooterSpanKind) -> Self {
-        Self {
-            text: text.into(),
-            kind,
-        }
-    }
-
     fn width(&self) -> usize {
         self.text.chars().count()
     }
@@ -122,44 +140,20 @@ impl FooterActions {
         let presets = state.presets.map(|value| value.min(SIDETONE_MAX));
         Self {
             sidetone: vec![
-                action_with_arrow(
-                    "↓",
-                    KeyBinding::Special(SpecialKey::Down),
-                    keys.dec10,
-                    "-10",
-                    FooterGroup::Secondary,
-                ),
-                action_with_arrow(
-                    "←",
-                    KeyBinding::Special(SpecialKey::Left),
-                    keys.dec1,
-                    "-1",
-                    FooterGroup::Primary,
-                ),
-                action_with_arrow(
-                    "→",
-                    KeyBinding::Special(SpecialKey::Right),
-                    keys.inc1,
-                    "+1",
-                    FooterGroup::Primary,
-                ),
-                action_with_arrow(
-                    "↑",
-                    KeyBinding::Special(SpecialKey::Up),
-                    keys.inc10,
-                    "+10",
-                    FooterGroup::Secondary,
-                ),
-                action(keys.full, "full", FooterGroup::Secondary),
-                action(keys.none, "none", FooterGroup::Secondary),
+                arrow_action!("↓", Down, keys.dec10, "-10", Secondary),
+                arrow_action!("←", Left, keys.dec1, "-1", Primary),
+                arrow_action!("→", Right, keys.inc1, "+1", Primary),
+                arrow_action!("↑", Up, keys.inc10, "+10", Secondary),
+                action!(keys.full, "full", Secondary),
+                action!(keys.none, "none", Secondary),
             ],
             app: vec![
-                action(keys.verbose, "verbose", FooterGroup::Extra),
-                action(keys.config, "config", FooterGroup::Primary),
-                action(keys.device, "device", FooterGroup::Primary),
-                action(keys.device_select, "headset", FooterGroup::Extra),
-                action(keys.help, "help", FooterGroup::Core),
-                action(keys.quit, "quit", FooterGroup::Core),
+                action!(keys.verbose, "verbose", Extra),
+                action!(keys.config, "config", Primary),
+                action!(keys.device, "device", Primary),
+                action!(keys.device_select, "headset", Extra),
+                action!(keys.help, "help", Core),
+                action!(keys.quit, "quit", Core),
             ],
             preset_values: format_presets(&presets),
         }
@@ -180,16 +174,11 @@ impl FooterActions {
     }
 
     fn primary_actions(&self) -> Vec<&FooterAction> {
-        let mut actions = Vec::new();
-        for action in self
-            .sidetone
+        self.sidetone
             .iter()
             .chain(self.app.iter())
             .filter(|action| action.group == FooterGroup::Primary)
-        {
-            actions.push(action);
-        }
-        actions
+            .collect()
     }
 
     fn secondary_actions(&self) -> Vec<&FooterAction> {
@@ -211,11 +200,10 @@ fn action_with_arrow(
     label: &'static str,
     group: FooterGroup,
 ) -> FooterAction {
-    let arrow = arrow.to_string();
     let configured = configured.normalised();
     let configured_label = key_label(configured);
     let keys = if configured == arrow_binding.normalised() || configured_label == arrow {
-        arrow
+        arrow.to_string()
     } else {
         format!("{arrow}/{configured_label}")
     };
@@ -231,21 +219,14 @@ fn action(binding: KeyBinding, label: &'static str, group: FooterGroup) -> Foote
 }
 
 fn action_spans(action: &FooterAction) -> Vec<FooterSpan> {
-    vec![
-        FooterSpan::new(action.keys.clone(), FooterSpanKind::Key),
-        FooterSpan::new(format!(" {}", action.label), FooterSpanKind::Label),
-    ]
-}
-
-fn separator_span(separator: &str) -> FooterSpan {
-    FooterSpan::new(separator, FooterSpanKind::Separator)
+    spans!(action.keys.clone() => Key; format!(" {}", action.label) => Label)
 }
 
 fn line_from_actions(actions: &[&FooterAction], separator: &str) -> FooterLine {
     let mut spans = Vec::new();
     for (index, action) in actions.iter().enumerate() {
         if index > 0 {
-            spans.push(separator_span(separator));
+            spans.push(span!(separator, Separator));
         }
         spans.extend(action_spans(action));
     }
@@ -254,13 +235,10 @@ fn line_from_actions(actions: &[&FooterAction], separator: &str) -> FooterLine {
 
 fn sidetone_line(actions: &FooterActions, separator: &str) -> FooterLine {
     let actions: Vec<&FooterAction> = actions.sidetone.iter().collect();
-    let mut spans = vec![FooterSpan::new(
-        format!("{:<width$}", "Sidetone", width = HEADING_WIDTH),
-        FooterSpanKind::Label,
-    )];
+    let mut spans = spans!(format!("{:<width$}", "Sidetone", width = HEADING_WIDTH) => Label);
     for (index, action) in actions.iter().enumerate() {
         if index > 0 {
-            spans.push(separator_span(separator));
+            spans.push(span!(separator, Separator));
         }
         spans.extend(action_spans(action));
     }
@@ -268,14 +246,11 @@ fn sidetone_line(actions: &FooterActions, separator: &str) -> FooterLine {
 }
 
 fn presets_line(actions: &FooterActions) -> FooterLine {
-    FooterLine::from_spans(vec![
-        FooterSpan::new(
-            format!("{:<width$}", "Presets", width = HEADING_WIDTH),
-            FooterSpanKind::Label,
-        ),
-        FooterSpan::new("1-5:", FooterSpanKind::Key),
-        FooterSpan::new(format!(" {}", actions.preset_values), FooterSpanKind::Label),
-    ])
+    FooterLine::from_spans(spans!(
+        format!("{:<width$}", "Presets", width = HEADING_WIDTH) => Label;
+        "1-5:" => Key;
+        format!(" {}", actions.preset_values) => Label
+    ))
 }
 
 fn wide_lines(actions: &FooterActions) -> Vec<FooterLine> {
@@ -315,7 +290,7 @@ fn pack_actions(actions: &[&FooterAction], separator: &str, width: usize) -> Vec
         if let Some(line) = current.as_mut() {
             let separator_width = separator.chars().count();
             if line.width() + separator_width + next_width <= width {
-                line.spans.push(separator_span(separator));
+                line.spans.push(span!(separator, Separator));
                 line.spans.extend(next.spans);
                 continue;
             }
@@ -476,7 +451,7 @@ impl FooterHint {
 
 impl FooterLine {
     fn from_muted_text(text: String) -> Self {
-        Self::from_spans(vec![FooterSpan::new(text, FooterSpanKind::Label)])
+        Self::from_spans(spans!(text => Label))
     }
 }
 
