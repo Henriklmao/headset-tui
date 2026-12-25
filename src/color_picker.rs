@@ -23,58 +23,38 @@ const PICKER_GAP_WIDTH: u16 = 1;
 const PICKER_GRID_WIDTH: u16 =
     1 + PICKER_COLS as u16 * PICKER_GLYPH_WIDTH + (PICKER_COLS as u16 - 1) * PICKER_GAP_WIDTH;
 
+#[rustfmt::skip]
 const GRAYSCALE: [Rgb; PICKER_COLS] = [
-    Rgb::new(0x00, 0x00, 0x00),
-    Rgb::new(0x24, 0x24, 0x24),
-    Rgb::new(0x49, 0x49, 0x49),
-    Rgb::new(0x6d, 0x6d, 0x6d),
-    Rgb::new(0x92, 0x92, 0x92),
-    Rgb::new(0xb6, 0xb6, 0xb6),
-    Rgb::new(0xdb, 0xdb, 0xdb),
-    Rgb::new(0xff, 0xff, 0xff),
+    Rgb::new(0x00, 0x00, 0x00), Rgb::new(0x24, 0x24, 0x24), Rgb::new(0x49, 0x49, 0x49), Rgb::new(0x6d, 0x6d, 0x6d),
+    Rgb::new(0x92, 0x92, 0x92), Rgb::new(0xb6, 0xb6, 0xb6), Rgb::new(0xdb, 0xdb, 0xdb), Rgb::new(0xff, 0xff, 0xff),
 ];
-
+#[rustfmt::skip]
 const HUES: [Rgb; PICKER_COLS] = [
-    Rgb::new(255, 0, 0),
-    Rgb::new(255, 128, 0),
-    Rgb::new(255, 255, 0),
-    Rgb::new(0, 255, 0),
-    Rgb::new(0, 255, 255),
-    Rgb::new(0, 0, 255),
-    Rgb::new(128, 0, 255),
-    Rgb::new(255, 0, 255),
+    Rgb::new(255, 0, 0), Rgb::new(255, 128, 0), Rgb::new(255, 255, 0), Rgb::new(0, 255, 0),
+    Rgb::new(0, 255, 255), Rgb::new(0, 0, 255), Rgb::new(128, 0, 255), Rgb::new(255, 0, 255),
 ];
 
-const fn mix_channel(value: u8, target: u8, target_percent: u16) -> u8 {
-    ((value as u16 * (100 - target_percent) + target as u16 * target_percent + 50) / 100) as u8
+const fn mix(v: u8, t: u8, p: u16) -> u8 {
+    ((v as u16 * (100 - p) + t as u16 * p + 50) / 100) as u8
 }
 
-const fn mix_color(color: Rgb, target: u8, target_percent: u16) -> Rgb {
-    Rgb::new(
-        mix_channel(color.r, target, target_percent),
-        mix_channel(color.g, target, target_percent),
-        mix_channel(color.b, target, target_percent),
-    )
+const fn mix_color(c: Rgb, t: u8, p: u16) -> Rgb {
+    Rgb::new(mix(c.r, t, p), mix(c.g, t, p), mix(c.b, t, p))
 }
 
 const fn build_palette() -> [Rgb; PICKER_ROWS * PICKER_COLS] {
-    let mut palette = [Rgb::new(0, 0, 0); PICKER_ROWS * PICKER_COLS];
-    let mut column = 0;
-    while column < PICKER_COLS {
-        palette[column] = GRAYSCALE[column];
-        column += 1;
+    let mut p = [Rgb::new(0, 0, 0); PICKER_ROWS * PICKER_COLS];
+    let mut i = 0;
+    while i < PICKER_COLS {
+        let hue = HUES[i];
+        p[i] = GRAYSCALE[i];
+        p[PICKER_COLS + i] = mix_color(hue, 255, 50);
+        p[2 * PICKER_COLS + i] = hue;
+        p[3 * PICKER_COLS + i] = mix_color(hue, 0, 35);
+        p[4 * PICKER_COLS + i] = mix_color(hue, 0, 65);
+        i += 1;
     }
-
-    column = 0;
-    while column < PICKER_COLS {
-        let hue = HUES[column];
-        palette[PICKER_COLS + column] = mix_color(hue, 255, 50);
-        palette[2 * PICKER_COLS + column] = hue;
-        palette[3 * PICKER_COLS + column] = mix_color(hue, 0, 35);
-        palette[4 * PICKER_COLS + column] = mix_color(hue, 0, 65);
-        column += 1;
-    }
-    palette
+    p
 }
 
 static LIGHT_COLOR_PALETTE: [Rgb; PICKER_ROWS * PICKER_COLS] = build_palette();
@@ -84,37 +64,28 @@ pub(crate) fn palette_color(row: usize, column: usize) -> Rgb {
     LIGHT_COLOR_PALETTE[row * PICKER_COLS + column]
 }
 
-fn squared_distance(left: Rgb, right: Rgb) -> u32 {
-    let dr = u32::from(left.r.abs_diff(right.r));
-    let dg = u32::from(left.g.abs_diff(right.g));
-    let db = u32::from(left.b.abs_diff(right.b));
-    dr * dr + dg * dg + db * db
+fn squared_distance(a: Rgb, b: Rgb) -> u32 {
+    let d = |x: u8, y: u8| u32::from(x.abs_diff(y));
+    let (r, g, b) = (d(a.r, b.r), d(a.g, b.g), d(a.b, b.b));
+    r * r + g * g + b * b
 }
 
 /// Palette index closest to `color` using squared RGB distance.
 ///
 /// Ties pick the first palette entry in row-major order.
 fn nearest_palette_index(color: Rgb) -> usize {
-    let mut best_index = 0;
-    let mut best_distance = u32::MAX;
-    for (index, candidate) in LIGHT_COLOR_PALETTE.iter().copied().enumerate() {
-        let distance = squared_distance(color, candidate);
-        if distance < best_distance {
-            best_index = index;
-            best_distance = distance;
-        }
+    let mut best = (u32::MAX, 0);
+    for (i, &c) in LIGHT_COLOR_PALETTE.iter().enumerate() {
+        best = best.min((squared_distance(color, c), i));
     }
-    best_index
+    best.1
 }
 
 /// Contrasting text color for a swatch background.
 pub(crate) fn contrast_color(color: Rgb) -> Rgb {
-    let luminance = 299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b);
-    if luminance >= 128_000 {
-        Rgb::new(0, 0, 0)
-    } else {
-        Rgb::new(255, 255, 255)
-    }
+    let lum = 299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b);
+    let v = if lum < 128_000 { 255 } else { 0 };
+    Rgb::new(v, v, v)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
