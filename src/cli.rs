@@ -1,14 +1,6 @@
-//! Command line parsing.
-
 use crate::headset::{DeviceId, SIDETONE_MAX};
 use std::fmt;
 
-/// Runtime mode.
-///
-/// `Test` keeps every side effect away from a real setup: it uses
-/// HeadsetControl's simulated device, a separate config file and a separate
-/// sidetone state file, so any feature can be tried without hardware and
-/// without touching the user's real configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -16,12 +8,8 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Suffix appended to config and state files in test mode.
     pub fn suffix(self) -> &'static str {
-        match self {
-            Mode::Normal => "",
-            Mode::Test => ".test",
-        }
+        if self.is_test() { ".test" } else { "" }
     }
 
     pub fn is_test(self) -> bool {
@@ -29,42 +17,22 @@ impl Mode {
     }
 }
 
-/// What the user asked the binary to do.
+#[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Tui,
-    WaybarStatus,
-    ToggleSidetone,
-    Increase(u8),
-    Decrease(u8),
-    SetSidetone(u8),
-    EqProfile(String),
-    ListEqProfiles,
-    Config,
-    InstallWaybarConfig,
-    Help,
-}
+pub enum Command { Tui, WaybarStatus, ToggleSidetone, Increase(u8), Decrease(u8), SetSidetone(u8), EqProfile(String), ListEqProfiles, Config, InstallWaybarConfig, Help }
 
+#[rustfmt::skip]
 impl Command {
-    /// The flag that selects this command, if it has one (`Tui` is the default).
     pub fn flag(&self) -> Option<&'static str> {
         match self {
-            Command::Tui => None,
-            Command::WaybarStatus => Some("--waybar-status"),
-            Command::ToggleSidetone => Some("--toggle-sidetone"),
-            Command::Increase(_) => Some("--increase"),
-            Command::Decrease(_) => Some("--decrease"),
-            Command::SetSidetone(_) => Some("--set-sidetone"),
-            Command::EqProfile(_) => Some("--eq-profile"),
-            Command::ListEqProfiles => Some("--list-eq-profiles"),
-            Command::Config => Some("--config"),
-            Command::InstallWaybarConfig => Some("--install-waybar-config"),
-            Command::Help => Some("--help"),
+            Self::Tui => None, Self::WaybarStatus => Some("--waybar-status"), Self::ToggleSidetone => Some("--toggle-sidetone"),
+            Self::Increase(_) => Some("--increase"), Self::Decrease(_) => Some("--decrease"), Self::SetSidetone(_) => Some("--set-sidetone"),
+            Self::EqProfile(_) => Some("--eq-profile"), Self::ListEqProfiles => Some("--list-eq-profiles"), Self::Config => Some("--config"),
+            Self::InstallWaybarConfig => Some("--install-waybar-config"), Self::Help => Some("--help"),
         }
     }
 }
 
-/// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub mode: Mode,
@@ -72,70 +40,37 @@ pub struct Cli {
     pub device: Option<DeviceId>,
 }
 
-/// Why a command line could not be parsed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseError {
-    /// An argument that this binary does not know.
-    UnknownArgument(String),
-    /// More than one command was requested (e.g. `--config --waybar-status`).
-    ConflictingCommands(Vec<&'static str>),
-    /// A command that requires a value was given without one.
-    MissingValue(&'static str),
-    /// A command value was not a number in the allowed range.
-    InvalidValue {
-        flag: &'static str,
-        value: String,
-        min: u8,
-        max: u8,
-    },
-    /// A device ID was not a valid hex `VID:PID` pair.
-    InvalidDevice(String),
-    /// An equalizer profile name was empty, too long or contained controls.
-    InvalidProfileName {
-        flag: &'static str,
-        value: String,
-        reason: String,
-    },
-    /// Two different device IDs were requested.
+macro_rules! parse_errors {
+    ($($variant:ident $(($type:ty))? $( { $($field:ident: $field_ty:ty),+ $(,)? } )?),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum ParseError { $($variant $(($type))? $( { $($field: $field_ty),+ } )?),+ }
+    };
+}
+
+parse_errors! {
+    UnknownArgument(String), ConflictingCommands(Vec<&'static str>), MissingValue(&'static str),
+    InvalidValue { flag: &'static str, value: String, min: u8, max: u8 },
+    InvalidDevice(String), InvalidProfileName { flag: &'static str, value: String, reason: String },
     ConflictingDevices { first: DeviceId, second: DeviceId },
+}
+
+macro_rules! arms {
+    ($value:expr => { $($pattern:pat => $arm:expr),+ $(,)? }) => {
+        match $value { $($pattern => $arm,)+ }
+    };
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ParseError::UnknownArgument(argument) => {
-                write!(f, "unknown argument '{argument}'")
-            }
-            ParseError::ConflictingCommands(flags) => {
-                write!(f, "conflicting commands: {}", flags.join(", "))
-            }
-            ParseError::MissingValue(flag) => write!(f, "missing value for {flag}"),
-            ParseError::InvalidValue {
-                flag,
-                value,
-                min,
-                max,
-            } => write!(
-                f,
-                "invalid value '{value}' for {flag}: expected a number between {min} and {max}"
-            ),
-            ParseError::InvalidDevice(value) => write!(
-                f,
-                "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"
-            ),
-            ParseError::InvalidProfileName {
-                flag,
-                value,
-                reason,
-            } => write!(
-                f,
-                "invalid value '{}' for {flag}: {reason}",
-                value.escape_debug()
-            ),
-            ParseError::ConflictingDevices { first, second } => {
-                write!(f, "conflicting --device values: {first}, {second}")
-            }
-        }
+        arms!(self => {
+            Self::UnknownArgument(arg) => write!(f, "unknown argument '{arg}'"),
+            Self::ConflictingCommands(flags) => write!(f, "conflicting commands: {}", flags.join(", ")),
+            Self::MissingValue(flag) => write!(f, "missing value for {flag}"),
+            Self::InvalidValue { flag, value, min, max } => write!(f, "invalid value '{value}' for {flag}: expected a number between {min} and {max}"),
+            Self::InvalidDevice(value) => write!(f, "invalid device '{value}': expected VID:PID in hex (e.g. 1038:12ad)"),
+            Self::InvalidProfileName { flag, value, reason } => write!(f, "invalid value '{}' for {flag}: {reason}", value.escape_debug()),
+            Self::ConflictingDevices { first, second } => write!(f, "conflicting --device values: {first}, {second}"),
+        })
     }
 }
 
