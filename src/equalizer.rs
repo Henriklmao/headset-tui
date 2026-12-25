@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::str::FromStr;
+use std::{f64::consts::PI, fmt, str::FromStr};
 
 /// Equalizer metadata reported by HeadsetControl.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12,9 +11,7 @@ pub struct EqualizerInfo {
     pub max: f64,
 }
 
-macro_rules! equalizer_info {
-    ($($fields:tt)*) => { EqualizerInfo { $($fields)* } };
-}
+macro_rules! equalizer_info { ($($fields:tt)*) => { EqualizerInfo { $($fields)* } }; }
 
 impl EqualizerInfo {
     pub fn new(bands: u8, baseline: f64, step: f64, min: f64, max: f64) -> Option<Self> {
@@ -39,9 +36,7 @@ impl EqualizerInfo {
         let snapped = self.baseline + ((clamped - self.baseline) / self.step).round() * self.step;
         let snapped = snapped.clamp(self.min, self.max);
         let q = (snapped * 1e9).round() / 1e9;
-        let normalized = if snapped.is_finite() { q } else { snapped };
-        let normalized = normalized.clamp(self.min, self.max);
-        if normalized == 0.0 { 0.0 } else { normalized }
+        (if snapped.is_finite() { q } else { snapped }).clamp(self.min, self.max) + 0.0
     }
 }
 
@@ -81,14 +76,11 @@ macro_rules! parametric_kind_cycle {
             }
             pub fn next(self) -> Self {
                 let kinds = [$(Self::$variant),+];
-                let index = kinds.iter().position(|kind| *kind == self).unwrap_or(0);
-                kinds[(index + 1) % kinds.len()]
+                kinds[(self as usize + 1) % kinds.len()]
             }
             pub fn previous(self) -> Self {
                 let kinds = [$(Self::$variant),+];
-                let len = kinds.len();
-                let index = kinds.iter().position(|kind| *kind == self).unwrap_or(0);
-                kinds[(index + len - 1) % len]
+                kinds[(self as usize + kinds.len() - 1) % kinds.len()]
             }
         }
     };
@@ -111,23 +103,17 @@ pub const DISPLAY_SAMPLE_RATE: f64 = 48_000.0;
 
 const RESPONSE_DB_FLOOR: f64 = -120.0;
 const RESPONSE_DB_CEILING: f64 = 120.0;
-const RESPONSE_MIN_FREQUENCY: f64 = 1e-3;
+const MIN_FREQ: f64 = 1e-3;
+const NYQUIST: f64 = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
 
-macro_rules! coeffs {
-    ($b0:expr; $b1:expr; $b2:expr; $a0:expr; $a1:expr; $a2:expr) => {
-        ($b0, $b1, $b2, $a0, $a1, $a2)
-    };
-}
+macro_rules! coeffs { ($($e:expr);*) => { ($($e),*) }; }
 
 fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     use ParametricKind::*;
-    let fs = DISPLAY_SAMPLE_RATE;
-    let nyquist = fs * 0.5 * 0.999;
     if band.freq == 0 || !band.gain.is_finite() || !band.q.is_finite() || band.q <= 0.0 {
         return 0.0;
     }
-    let f0 = f64::from(band.freq).clamp(RESPONSE_MIN_FREQUENCY, nyquist);
-    let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+    let w0 = 2.0 * PI * f64::from(band.freq).clamp(MIN_FREQ, NYQUIST) / DISPLAY_SAMPLE_RATE;
     let (s, c) = w0.sin_cos();
     let al = s / (2.0 * band.q.max(f64::MIN_POSITIVE));
     let a = 10f64.powf(band.gain / 40.0);
@@ -144,25 +130,19 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
         Peaking => coeffs!(1.0 + al * a; t; 1.0 - al * a; 1.0 + al / a; t; 1.0 - al / a),
         Notch => coeffs!(1.0; t; 1.0; 1.0 + al; t; 1.0 - al),
         LowShelf => coeffs!(
-            a * ((a + 1.0) - (a - 1.0) * c + 2.0 * sa * al); 2.0 * a * ((a - 1.0) - (a + 1.0) * c);
-            a * ((a + 1.0) - (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) + (a - 1.0) * c + 2.0 * sa * al;
-            -2.0 * ((a - 1.0) + (a + 1.0) * c); (a + 1.0) + (a - 1.0) * c - 2.0 * sa * al
+            a * ((a + 1.0) - (a - 1.0) * c + 2.0 * sa * al); 2.0 * a * ((a - 1.0) - (a + 1.0) * c); a * ((a + 1.0) - (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) + (a - 1.0) * c + 2.0 * sa * al; -2.0 * ((a - 1.0) + (a + 1.0) * c); (a + 1.0) + (a - 1.0) * c - 2.0 * sa * al
         ),
         HighShelf => coeffs!(
-            a * ((a + 1.0) + (a - 1.0) * c + 2.0 * sa * al); -2.0 * a * ((a - 1.0) + (a + 1.0) * c);
-            a * ((a + 1.0) + (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) - (a - 1.0) * c + 2.0 * sa * al;
-            2.0 * ((a - 1.0) - (a + 1.0) * c); (a + 1.0) - (a - 1.0) * c - 2.0 * sa * al
+            a * ((a + 1.0) + (a - 1.0) * c + 2.0 * sa * al); -2.0 * a * ((a - 1.0) + (a + 1.0) * c); a * ((a + 1.0) + (a - 1.0) * c - 2.0 * sa * al); (a + 1.0) - (a - 1.0) * c + 2.0 * sa * al; 2.0 * ((a - 1.0) - (a + 1.0) * c); (a + 1.0) - (a - 1.0) * c - 2.0 * sa * al
         ),
     };
     if !a0.is_finite() || a0.abs() < 1e-12 {
         return 0.0;
     }
     let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
-    let f = freq.clamp(RESPONSE_MIN_FREQUENCY, nyquist);
-    let w = 2.0 * std::f64::consts::PI * f / fs;
+    let w = 2.0 * PI * freq.clamp(MIN_FREQ, NYQUIST) / DISPLAY_SAMPLE_RATE;
     let (sin_w, cos_w) = w.sin_cos();
-    let cos_2w = (2.0 * w).cos();
-    let sin_2w = (2.0 * w).sin();
+    let (cos_2w, sin_2w) = ((2.0 * w).cos(), (2.0 * w).sin());
     let num_re = b0 + b1 * cos_w + b2 * cos_2w;
     let num_im = -(b1 * sin_w + b2 * sin_2w);
     let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
@@ -170,10 +150,6 @@ fn response_band_db(band: &ParametricBand, freq: f64) -> f64 {
     let num_sq = num_re * num_re + num_im * num_im;
     let den_sq = den_re * den_re + den_im * den_im;
     response_db_from_squared(num_sq, den_sq)
-}
-
-fn db_bound(high: bool) -> f64 {
-    [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][high as usize]
 }
 
 fn response_db_from_squared(num_sq: f64, den_sq: f64) -> f64 {
@@ -185,25 +161,24 @@ fn response_db_from_squared(num_sq: f64, den_sq: f64) -> f64 {
     }
     let ratio_sq = num_sq / den_sq;
     if !ratio_sq.is_finite() {
-        return db_bound(num_sq > den_sq);
+        return [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][(num_sq > den_sq) as usize];
     }
     if ratio_sq <= 1e-12 {
         return RESPONSE_DB_FLOOR;
     }
     let db = 10.0 * ratio_sq.log10();
     if !db.is_finite() {
-        return db_bound(ratio_sq > 1.0);
+        return [RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING][(ratio_sq > 1.0) as usize];
     }
     db.clamp(RESPONSE_DB_FLOOR, RESPONSE_DB_CEILING)
 }
 
 pub fn parametric_response(bands: &[ParametricBand], sample_frequencies: &[f64]) -> Vec<f64> {
-    let hi = DISPLAY_SAMPLE_RATE * 0.5 * 0.999;
-    let lo = RESPONSE_MIN_FREQUENCY;
+    let lo = MIN_FREQ;
     let floor = RESPONSE_DB_FLOOR;
     let response_at = |sample: &f64| {
         let ok = sample.is_finite() && *sample > 0.0;
-        let freq = if ok { sample.clamp(lo, hi) } else { lo };
+        let freq = if ok { sample.clamp(lo, NYQUIST) } else { lo };
         let total: f64 = bands.iter().map(|b| response_band_db(b, freq)).sum();
         if total.is_finite() { total } else { floor }
     };
@@ -267,22 +242,19 @@ pub fn parametric_arg(bands: &[ParametricBand]) -> String {
     bands.iter().map(format_band).collect::<Vec<_>>().join(";")
 }
 
-/// Validate and normalize a custom equalizer curve against device metadata.
+macro_rules! msg { ($($t:tt)*) => { format!($($t)*) }; }
+
 pub fn validate_equalizer_curve(values: &[f64], info: &EqualizerInfo) -> Result<Vec<f64>, String> {
     if values.iter().any(|value| !value.is_finite()) {
         return Err("Equalizer gains must be finite numbers".to_string());
     }
     if values.len() != info.bands as usize {
-        return Err(format!(
-            "Equalizer needs {} bands, got {}",
-            info.bands,
-            values.len()
-        ));
+        let (need, got) = (info.bands, values.len());
+        return Err(msg!("Equalizer needs {need} bands, got {got}"));
     }
     Ok(values.iter().map(|value| info.snap_gain(*value)).collect())
 }
 
-/// Validate a parametric equalizer band list before invoking HeadsetControl.
 pub fn validate_parametric_bands(
     bands: &[ParametricBand],
     info: Option<&EqualizerInfo>,
@@ -291,38 +263,28 @@ pub fn validate_parametric_bands(
         return Err("Parametric equalizer needs at least one band".to_string());
     }
     if bands.len() > 16 {
-        return Err(format!(
-            "Parametric equalizer supports at most 16 bands, got {}",
-            bands.len()
-        ));
+        let got = bands.len();
+        let text = msg!("Parametric equalizer supports at most 16 bands, got {got}");
+        return Err(text);
     }
-
-    let (min, max) = info.map_or((-12.0, 12.0), |info| (info.min, info.max));
-    for (index, band) in bands.iter().enumerate() {
-        let number = index + 1;
+    let (lo, hi) = info.map_or((-12.0, 12.0), |info| (info.min, info.max));
+    for (n, band) in (1..).zip(bands) {
         if !band.gain.is_finite() {
-            return Err(format!("Band {number}: gain must be a finite number"));
+            return Err(msg!("Band {n}: gain must be a finite number"));
         }
-        if band.gain < min || band.gain > max {
-            return Err(format!(
-                "Band {number}: gain must be between {min} and {max} dB"
-            ));
+        if band.gain < lo || band.gain > hi {
+            return Err(msg!("Band {n}: gain must be between {lo} and {hi} dB"));
         }
         if !(20..=20_000).contains(&band.freq) {
-            return Err(format!(
-                "Band {number}: frequency must be between 20 and 20000 Hz"
-            ));
+            return Err(msg!("Band {n}: frequency must be between 20 and 20000 Hz"));
         }
         if !band.q.is_finite() || band.q <= 0.0 || band.q > 20.0 {
-            return Err(format!(
-                "Band {number}: Q must be greater than 0 and at most 20"
-            ));
+            return Err(msg!("Band {n}: Q must be greater than 0 and at most 20"));
         }
     }
     Ok(())
 }
 
-/// Validate a single parametric band.
 #[allow(dead_code)]
 pub fn validate_parametric_band(
     band: &ParametricBand,
