@@ -1,17 +1,10 @@
-use crate::device_editor::{
-    CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor, ParametricField, ProfileOverlay,
-    ProfilePrompt,
-};
+use super::{Theme, footer::FooterHint, modal::wrap_message};
+use crate::device_editor::{CustomEqEditor, DeviceEditor, EqualizerHub, ParametricEditor};
+use crate::device_editor::{ParametricField, ProfileOverlay, ProfilePrompt};
 use crate::equalizer::{ParametricBand, parametric_response};
-use ratatui::{
-    layout::Rect,
-    style::{Modifier, Style},
-    text::{Line, Span},
-};
-
-use super::Theme;
-use super::footer::FooterHint;
-use super::modal::wrap_message;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 macro_rules! hints { ($($kind:ident $text:literal);* $(;)?) => { vec![$(FooterHint::$kind($text)),*] }; }
 macro_rules! str_table { ($($text:literal);* $(;)?) => { &[$($text),*] }; }
 macro_rules! markers { ($($label:literal => $freq:expr),* $(,)?) => { [$(($label, $freq)),*] }; }
@@ -29,7 +22,17 @@ macro_rules! label_rows {
         usize::from($m.col_width >= 2) + usize::from($m.col_width >= 5)
     };
 }
-
+pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
+const CUSTOM_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "↑/↓ gain"; "PgUp/PgDn ±5"; "Home/End"; "Enter edit gain"; "r/R reset"; "F5/F6 profiles"];
+const PARAMETRIC_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "Tab/ShiftTab field"; "↑/↓ adjust"; "PgUp/PgDn coarse"; "Home/End"; "Enter edit/type"; "Space type"; "a add"; "d del"; "s sort"; "F5/F6 profiles"];
+const FREQ_MIN: f64 = 20.0;
+const FREQ_MAX: f64 = 20_000.0;
+const RESP_MIN_WIDTH: usize = 36;
+const RESP_MIN_ROWS: usize = 4;
+const RESP_MAX_ROWS: usize = 8;
+const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+const BAR_WIDTHS: [usize; 12] = [1, 1, 1, 3, 3, 3, 3, 3, 5, 5, 5, 5];
+struct_fields!(EqScale; min: f64; max: f64; baseline: f64);
 fn fmt_num(value: f64) -> String {
     let value = if value == 0.0 { 0.0 } else { value };
     value.to_string()
@@ -66,22 +69,6 @@ fn prompt_lines(p: Option<&ProfilePrompt>, width: usize, theme: &Theme) -> Vec<L
     }
     lines
 }
-const FREQ_MIN: f64 = 20.0;
-const FREQ_MAX: f64 = 20_000.0;
-/// Minimum inner modal width (columns) for the Braille frequency response
-/// curve. Narrower terminals fall back to the band bar chart or compact index
-/// row, keeping 40-column layouts stable.
-const RESP_MIN_WIDTH: usize = 36;
-/// Minimum plot height in rows; each Braille cell holds 4 vertical subcells.
-const RESP_MIN_ROWS: usize = 4;
-/// Maximum plot height in rows for the response curve.
-const RESP_MAX_ROWS: usize = 8;
-
-/// Braille dot bit masks indexed by horizontal subcell (left/right) and
-/// vertical subcell (top to bottom) within one 2x4 cell.
-const BRAILLE_DOTS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-const BAR_WIDTHS: [usize; 12] = [1, 1, 1, 3, 3, 3, 3, 3, 5, 5, 5, 5];
-
 fn equalizer_header(mut text: String, narrow: Option<String>, dirty: bool, width: usize) -> String {
     if !fits(&text, width) {
         text = narrow.unwrap_or(text);
@@ -154,7 +141,6 @@ pub(super) fn format_eq_frequency(freq: u16, width: usize) -> Option<String> {
     }
     cands.into_iter().find(|c| fits(c, width))
 }
-struct_fields!(EqScale; min: f64; max: f64; baseline: f64);
 fn eq_chart_lines(
     gains: &[f64],
     freqs: Option<&[u16]>,
@@ -315,10 +301,6 @@ fn band_row(total: usize, selected: usize, width: usize, theme: &Theme) -> Line<
     let spans = (0..total).map(|index| styled_span!(center_eq_text(&(index + 1).to_string(), col_width) => band_style(theme, index, selected, false)));
     Line::from(spans.collect::<Vec<_>>())
 }
-pub(super) const EQUALIZER_HUB_NOTE: &str = "HeadsetControl has no active-mode readback";
-const CUSTOM_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "↑/↓ gain"; "PgUp/PgDn ±5"; "Home/End"; "Enter edit gain"; "r/R reset"; "F5/F6 profiles"];
-const PARAMETRIC_FOOTER_DETAILS: &[&str] = str_table!["←/→ band"; "Tab/ShiftTab field"; "↑/↓ adjust"; "PgUp/PgDn coarse"; "Home/End"; "Enter edit/type"; "Space type"; "a add"; "d del"; "s sort"; "F5/F6 profiles"];
-
 pub(super) fn equalizer_hub_shows_note(has_message: bool) -> bool {
     !has_message
 }
@@ -350,7 +332,6 @@ pub(super) fn custom_footer_hints(custom: &CustomEqEditor) -> Vec<FooterHint> {
 pub(super) fn parametric_footer_hints(param: &ParametricEditor) -> Vec<FooterHint> {
     call!(editor_footer_hints; param.is_editing(); PARAMETRIC_FOOTER_DETAILS; param.profile_prompt(); param.profile_overlay())
 }
-
 pub(super) fn equalizer_hub_lines(
     inner: Rect,
     editor: &DeviceEditor,
