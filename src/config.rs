@@ -320,75 +320,36 @@ pub fn cache_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".cache")
 }
 
-/// Path builder for a config file inside `dir`.
-pub fn config_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("config{}.toml", mode.suffix()))
+macro_rules! path_in {
+    ($($name:ident: $pattern:literal;)+) => {
+        $(pub fn $name(dir: &Path, mode: Mode) -> PathBuf {
+            dir.join(format!($pattern, mode.suffix()))
+        })+
+    };
 }
 
-/// Path builder for a sidetone state file inside `dir`.
-pub fn state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-sidetone-state{}", mode.suffix()))
+path_in! {
+    config_path_in: "config{}.toml";
+    state_path_in: "headset-tui-sidetone-state{}";
+    level_path_in: "headset-tui-sidetone-level{}";
+    lights_state_path_in: "headset-tui-lights-state{}";
+    device_state_path_in: "headset-tui-device-state{}";
+    profiles_path_in: "profiles{}.toml";
 }
 
-/// Path builder for the last-set sidetone level inside `dir`.
-pub fn level_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-sidetone-level{}", mode.suffix()))
+macro_rules! runtime_path {
+    ($($name:ident = $parent:ident($builder:ident);)+) => {
+        $(pub fn $name(mode: Mode) -> PathBuf { $builder(&$parent(), mode) })+
+    };
 }
 
-/// Legacy file path builder for the remembered lights state.
-///
-/// Only used as a read-only fallback; new writes go into the per-device state
-/// file from [`device_state_path_in`].
-pub fn lights_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-lights-state{}", mode.suffix()))
-}
-
-/// Path builder for the per-device state cache inside `dir`.
-pub fn device_state_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("headset-tui-device-state{}", mode.suffix()))
-}
-
-/// Path builder for the named equalizer profiles file inside `dir`.
-pub fn profiles_path_in(dir: &Path, mode: Mode) -> PathBuf {
-    dir.join(format!("profiles{}.toml", mode.suffix()))
-}
-
-/// Config file used at runtime.
-///
-/// Test mode uses `config.test.toml`, so `--config --test` never touches the
-/// real configuration.
-pub fn config_path(mode: Mode) -> PathBuf {
-    config_path_in(&config_dir(), mode)
-}
-
-/// Named equalizer profiles file used at runtime.
-///
-/// Test mode uses `profiles.test.toml`, mirroring [`config_path`].
-pub fn profiles_path(mode: Mode) -> PathBuf {
-    profiles_path_in(&config_dir(), mode)
-}
-
-/// Sidetone toggle state file used at runtime.
-pub fn state_path(mode: Mode) -> PathBuf {
-    state_path_in(&cache_dir(), mode)
-}
-
-/// File that remembers the sidetone level this app set last.
-pub fn level_path(mode: Mode) -> PathBuf {
-    level_path_in(&cache_dir(), mode)
-}
-
-/// Legacy file that remembered whether the headset lights were last set on.
-///
-/// Only read as a fallback when migrating to the per-device cache; new writes
-/// store `lights_on` in [`device_state_path`].
-pub fn lights_state_path(mode: Mode) -> PathBuf {
-    lights_state_path_in(&cache_dir(), mode)
-}
-
-/// Cache file for per-device values (volume, ANC, equalizer preset, lights).
-pub fn device_state_path(mode: Mode) -> PathBuf {
-    device_state_path_in(&cache_dir(), mode)
+runtime_path! {
+    config_path = config_dir(config_path_in);
+    profiles_path = config_dir(profiles_path_in);
+    state_path = cache_dir(state_path_in);
+    level_path = cache_dir(level_path_in);
+    lights_state_path = cache_dir(lights_state_path_in);
+    device_state_path = cache_dir(device_state_path_in);
 }
 
 /// Load the configuration, creating it with defaults when it does not exist.
