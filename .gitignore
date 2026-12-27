@@ -3,3 +3,5 @@
 *.gz
 *.zst
 /headset-tui-git
+/PKGBUILD
+/.SRCINFO
